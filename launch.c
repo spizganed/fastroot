@@ -22,7 +22,7 @@ typedef struct { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align
 
 // The seccomp filter of an app kills a program with SIGSYS when it makes a call that is not allowed. proot answers ENOSYS. So do we,
 // from the first instruction. The handler stays installed when the loader runs. launch prints the number when FR_DEBUG is set.
-static int dbg_on;
+static int dbg_on, novdso;
 static void on_sys(int sig, char *si, char *uc) {
   (void)sig;
   if (dbg_on) {
@@ -36,6 +36,7 @@ static void on_sys(int sig, char *si, char *uc) {
 }
 
 // FR_DEBUG: on SIGILL, SIGSEGV or SIGBUS print the signal, the pc and the line of /proc/self/maps that holds the pc.
+static char altstack[65536];
 static void on_crash(int sig, char *si, char *uc) {
   (void)si;
   u64 pc = *(u64 *)(uc + 184 + 31 * 8 + 8); /* regs[31] = sp, then pc */
@@ -71,8 +72,10 @@ void start_c(u64 *sp) {
   u64 *aux = (u64 *)(ep + 1);
   if (argc < 2) die("usage: launch <ld.so> <args>\n");
   for (char **e = envp; *e; e++) if (e[0][0] == 'F' && e[0][1] == 'R' && e[0][2] == '_' && e[0][3] == 'D' && e[0][4] == 'E') dbg_on = 1;
+  for (char **e = envp; *e; e++) if (e[0][0] == 'F' && e[0][1] == 'R' && e[0][2] == '_' && e[0][3] == 'N' && e[0][4] == 'O' && e[0][5] == 'V') novdso = 1; /* FR_NOVDSO */
   { u64 act[4] = {(u64)on_sys, 4 | 0x40000000, 0, 0}; sc(134, 31, (long)act, 0, 8, 0, 0); } /* rt_sigaction(SIGSYS) */
-  if (dbg_on) { u64 act[4] = {(u64)on_crash, 4 | 0x40000000, 0, 0}; sc(134, 4, (long)act, 0, 8, 0, 0); sc(134, 11, (long)act, 0, 8, 0, 0); sc(134, 7, (long)act, 0, 8, 0, 0); }
+  if (dbg_on) { u64 ss[3] = {(u64)altstack, 0, sizeof altstack}; sc(132, (long)ss, 0, 0, 0, 0, 0); /* sigaltstack: a stack overflow can still be reported */
+    u64 act[4] = {(u64)on_crash, 4 | 0x40000000 | 0x08000000, 0, 0}; sc(134, 4, (long)act, 0, 8, 0, 0); sc(134, 11, (long)act, 0, 8, 0, 0); sc(134, 7, (long)act, 0, 8, 0, 0); }
   long fd = sc(56, -100, (long)argv[1], 0x80000, 0, 0, 0); /* openat O_RDONLY|O_CLOEXEC */
   if (fd < 0) die("launch: cannot open the loader\n");
   static char buf[PAGE];
@@ -116,6 +119,7 @@ void start_c(u64 *sp) {
   for (u64 i = 0; i < na; i++) {
     u64 t = aux[2 * i];
     if (t == 3 || t == 4 || t == 5 || t == 7 || t == 9 || t == 31) continue;
+    if (t == 33 && novdso) continue; /* AT_SYSINFO_EHDR */
     *w++ = t; *w++ = aux[2 * i + 1];
   }
   *w++ = 3; *w++ = 0; /* AT_PHDR: set below */

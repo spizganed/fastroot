@@ -35,18 +35,18 @@ It is off by default. The app cannot `execve` a file of its data folder (SELinux
 The seccomp filter of an app kills a call that it blocks (SIGSYS); the launcher and the shim answer ENOSYS, like proot.
 The shim also answers for `getuid` and friends (the root user), `ioctl` TCGETS2 (blocked in an app), `SO_PEERCRED`, unix socket paths and binds.
 
-Works in the app: bash, node, agentd starts and answers `pt sessions`.
-**Does not work yet in the app (works with `run-as`):**
-- `python3` crashes at start (SIGSEGV or SIGILL), also with no shim. Not found yet.
-- The tmux server dies at the first `accept` with "Function not implemented". agentd needs tmux, so the app does not run on fastroot yet.
+Works in the app: agentd, tmux sessions, bash, node, python3, git. The agentd protocol tests give the same result as with proot (5 of 16 fail with both).
+Two causes took long to find: python and gcc are not PIE and want the addresses at 0x400000, so the launcher is linked at 0x1000000000;
+and the app filter answers ENOSYS for `accept` (202), which the hook turns into `accept4`.
 Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each hooked call with its pid, exits with the module and offset, crashes), `probe.c` (lists the calls the app filter blocks: 18, 42, 51, 58), `t5.c` (pty test).
 
 ## Open
 
-- Find why python3 crashes in the app, and why `accept` gives ENOSYS there. Both only happen inside the app process, not with `run-as`.
 - Netlink: `node -e "os.networkInterfaces()"` fails. Android blocks netlink for apps and proot fakes it. Tailscale and Syncthing need this too.
-- Hard links: `ln` works as proot `--link2symlink` does (the file moves to `.l2s.NAME.dddd`, both names are symlinks). The hidden file stays when the last name goes. `st_nlink` is 1.
-- Static programs (Go, busybox): with `FR_PROOT` set (a program, see `proot-wrapper.sh`), `execve` of a static ELF runs `<FR_PROOT> <path> <args>`. The program runs under proot and is slow. Its children are not under the shim.
+- Other legacy calls that the app filter answers with ENOSYS may exist (accept was one). `probe.c` finds only the calls that kill a process.
+- Static programs (Go, busybox): with `FR_PROOT` set, `execve` of a static ELF runs it under proot (the app writes the wrapper). Not tested in the app.
+- Hard links: `ln` works as proot `--link2symlink` does. The hidden file stays when the last name goes. `st_nlink` is 1.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
 - AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.
-- Not tested: Syncthing, tailscaled, the Go netlink loop, Debian, Fedora, Alpine, threads under load.
+- Not tested: Syncthing, tailscaled, the desktop, Debian, Fedora, Alpine, threads under load, the speed of a real agent session.
+- The app switch is a file (`files/fastroot-on`). A Settings switch and a decision to make it the default come after more tests.

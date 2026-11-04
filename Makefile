@@ -21,4 +21,4 @@ install-app: libfastroot.so fastroot-launch
 	mkdir -p $(JNI) && cp libfastroot.so $(JNI)/libfastroot.so && cp fastroot-launch $(JNI)/libfastroot-launch.so && chmod 755 $(JNI)/libfastroot*.so
 
 fastroot-launch: launch.c
-	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -Wl,-z,norelro -o $@ launch.c
+	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -Wl,-z,norelro -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c

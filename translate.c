@@ -425,6 +425,7 @@ int fr_hook(long *r, char *scr) {
     }
     break;
   }
+  case 202: r[0] = sc(242, r[0], r[1], r[2], 0, 0, 0); return 1;  /* accept: the app filter answers ENOSYS for it, accept4 works */
   case 29: {                                                    /* ioctl: the app does not allow the termios2 calls of glibc 2.42, the old ones work */
     uint32_t cmd = (uint32_t)r[1];
     if (cmd == 0x802c542a) {                                      /* TCGETS2 -> TCGETS; the speeds come from the flags */
