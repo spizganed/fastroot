@@ -2,6 +2,8 @@
 // "svc #0" with a known path syscall number becomes "b stub". The stub calls fr_hook. Licence: AGPL-3.0-or-later.
 #define _GNU_SOURCE
 #include <link.h>
+#include <signal.h>
+#include <ucontext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +12,7 @@
 #include "scan.h"
 
 // aarch64 syscalls that take a path. Add the calls that the translator handles.
-static const int PATHNR[] = {5, 8, 11, 14, 17, 27, 33, 34, 35, 36, 37, 38, 43, 45, 48, 49, 53, 54, 56, 78, 79, 88, 221, 276, 291, 437, 439};
+static const int PATHNR[] = {29, 93, 94, 209, 200, 203, 18, 42, 51, 58, 99, 293, 159, 158, 80, 55, 143, 144, 145, 146, 147, 148, 149, 150, 174, 175, 176, 177, 5, 8, 11, 14, 17, 27, 33, 34, 35, 36, 37, 38, 43, 45, 48, 49, 53, 54, 56, 78, 79, 88, 221, 276, 291, 437, 439};
 #define NPATH (sizeof PATHNR / sizeof *PATHNR)
 #define MAXSITES 4096
 #define STUB_SIZE 24
@@ -20,6 +22,7 @@ extern char fr_stub_tmpl[], fr_stub_end[];
 extern void fr_common(void);
 __attribute__((visibility("hidden"))) uint64_t fr_mask[8]; /* bit nr: the syscall takes a path */
 static int patched;
+extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[2400], fr_bind_v[16][128], fr_bind_h[16][256]; extern int fr_nbind; extern long fr_uid;
 extern char fr_proot[600], fr_env_proot[700], fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[1200], fr_shim[600], fr_libpath[1200];
 extern size_t fr_rootlen;
 
@@ -60,11 +63,61 @@ static long raw_sc(long n, long a, long b, long c, long d, long e, long f) {
 
 static void dbg(const char *m) { if (!getenv("FR_DEBUG")) return; size_t n = 0; while (m[n]) n++; register long x0 __asm__("x0") = 2, x1 __asm__("x1") = (long)m, x2 __asm__("x2") = n, x8 __asm__("x8") = 64; __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory"); }
 
+// The seccomp filter of an app kills a program that uses a call it does not allow (SIGSYS). proot answers ENOSYS for them. So does this.
+extern void fr_tw(const char *m, size_t n);
+extern void fr_tw(const char *m, size_t n);
+static int sys_debug;
+static void on_sigsys(int sig, siginfo_t *si, void *uc_) {
+  ucontext_t *uc = uc_;
+  if (sys_debug) {
+    char m[40] = "fastroot: ENOSYS for syscall "; size_t k = 29; int v = si->si_syscall; char d[12]; int dn = 0;
+    do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+    while (dn) m[k++] = d[--dn];
+    m[k++] = '\n';
+    fr_tw(m, k);
+  }
+  uc->uc_mcontext.regs[0] = -38; /* ENOSYS */
+}
+
+static void mcopy_str(char *m, size_t *k, const char *s) { while (*s) m[(*k)++] = *s++; }
+// FR_TRACE: print where a process crashes (pc and lr as offsets in libc, and the fault address).
+static void hex(char *m, size_t *k, unsigned long v) { for (int sh = 60; sh >= 0; sh -= 4) m[(*k)++] = "0123456789abcdef"[(v >> sh) & 15]; }
+static void on_segv(int sig, siginfo_t *si, void *uc_) {
+  ucontext_t *uc = uc_;
+  char m[200] = "SEGV pc="; size_t k = 8;
+  hex(m, &k, uc->uc_mcontext.pc); mcopy_str(m, &k, " pc-libc="); hex(m, &k, uc->uc_mcontext.pc - fr_libc_lo);
+  mcopy_str(m, &k, " lr-libc="); hex(m, &k, uc->uc_mcontext.regs[30] - fr_libc_lo);
+  mcopy_str(m, &k, " addr="); hex(m, &k, (unsigned long)si->si_addr); m[k++] = '\n';
+  raw_sc(64, 2, (long)m, k, 0, 0, 0);
+  raw_sc(94, 139, 0, 0, 0, 0, 0);
+}
+
+struct where { unsigned long a; char *buf; int n; int found; };
+static int where_cb(struct dl_phdr_info *i, size_t sz, void *u) {
+  struct where *w = u;
+  for (int k = 0; k < i->dlpi_phnum; k++) {
+    const Elf64_Phdr *ph = &i->dlpi_phdr[k];
+    if (ph->p_type != PT_LOAD) continue;
+    unsigned long lo = i->dlpi_addr + ph->p_vaddr;
+    if (w->a >= lo && w->a < lo + ph->p_memsz) {
+      const char *nm = i->dlpi_name; const char *sl = nm; for (const char *q = nm; *q; q++) if (*q == '/') sl = q + 1;
+      if (!*sl) sl = "main";
+      int n = 0; while (sl[n] && n < w->n - 12) { w->buf[n] = sl[n]; n++; }
+      w->buf[n++] = '+'; unsigned long off = w->a - i->dlpi_addr;
+      for (int sh = 28; sh >= 0; sh -= 4) w->buf[n++] = "0123456789abcdef"[(off >> sh) & 15];
+      w->buf[n] = 0; w->found = 1; return 1;
+    }
+  }
+  return 0;
+}
+static const char *where(unsigned long a, char *buf, int n) { struct where w = {a, buf, n, 0}; dl_iterate_phdr(where_cb, &w); return w.found ? buf : NULL; }
+
 static uint32_t br(uint32_t op, const void *from, const void *to) {
   return op | ((uint32_t)(((intptr_t)to - (intptr_t)from) >> 2) & 0x3ffffff);
 }
 
 static void patch_obj(struct dl_phdr_info *info) {
+  int is_libc = strstr(info->dlpi_name, "libc.so") != NULL;
   static uint32_t *sites[MAXSITES];
   int n = 0;
   uintptr_t lo = ~0UL, hi = 0;
@@ -77,6 +130,7 @@ static void patch_obj(struct dl_phdr_info *info) {
     for (size_t j = 0; j < ph->p_filesz / 4 && n < MAXSITES; j++)
       if (code[j] == FR_SVC0 && is_path(fr_site_nr(code, j))) sites[n++] = &code[j];
   }
+  if (is_libc) fr_libc_lo = lo;
   if (!n) return;
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %s: %d sites, text %lx-%lx\n", info->dlpi_name, n, (unsigned long)lo, (unsigned long)hi);
   size_t len = (32 + (size_t)n * STUB_SIZE + 0xfff) & ~0xfffUL;
@@ -124,6 +178,25 @@ __attribute__((constructor)) static void fr_init(void) {
   memcpy(fr_root, root, fr_rootlen);
   strcpy(fr_shim, shim); strcpy(fr_libpath, lib);
   fr_trace = getenv("FR_TRACE") != NULL;
+  if (fr_trace) { const char *tv = getenv("FR_TRACE"); snprintf(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof fr_trace_file) strcpy(fr_trace_file, tv); }
+  sys_debug = getenv("FR_DEBUG") != NULL;
+  struct sigaction sa; memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_sigsys; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
+  sigaction(SIGSYS, &sa, NULL);
+  if (getenv("FR_TRACE")) { fr_where = where; struct sigaction sg; memset(&sg, 0, sizeof sg); sg.sa_sigaction = on_segv; sg.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sg, NULL); sigaction(SIGBUS, &sg, NULL); sigaction(SIGILL, &sg, NULL); }
+  fr_uid = getuid();
+  const char *bi = getenv("FR_BINDS");
+  if (bi && strlen(bi) < 2300) snprintf(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=%s", bi);
+  while (bi && *bi && fr_nbind < 16) { /* "virt=host;virt=host" */
+    const char *eq = strchr(bi, '='), *end = strchr(bi, ';');
+    if (!end) end = bi + strlen(bi);
+    if (eq && eq < end && (size_t)(eq - bi) < sizeof fr_bind_v[0] && (size_t)(end - eq - 1) < sizeof fr_bind_h[0]) {
+      memcpy(fr_bind_v[fr_nbind], bi, eq - bi); memcpy(fr_bind_h[fr_nbind], eq + 1, end - eq - 1); fr_nbind++;
+    }
+    bi = *end ? end + 1 : end;
+  }
+  const char *la = getenv("FR_LAUNCH");
+  if (la && strlen(la) < sizeof fr_launch) { strcpy(fr_launch, la); snprintf(fr_env_launch, sizeof fr_env_launch, "FR_LAUNCH=%s", la); }
   const char *pr = getenv("FR_PROOT");
   if (pr && strlen(pr) < sizeof fr_proot) { strcpy(fr_proot, pr); snprintf(fr_env_proot, sizeof fr_env_proot, "FR_PROOT=%s", pr); }
   const char *exe = getenv("FR_EXE");

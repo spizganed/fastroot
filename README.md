@@ -27,13 +27,26 @@ Set `FR_ROOT` (the root directory), `FR_SHIM` (the path of `libfastroot.so`) and
 
 `make` needs `aarch64-linux-gnu-gcc`. `make test` runs a small test with `qemu-aarch64-static`.
 
+## In the app (Dev app, 2026-11-04)
+
+`Userland.kt` starts fastroot instead of proot when the file `files/fastroot-on` exists, the APK has `libfastroot.so` and
+`libfastroot-launch.so` (`make -C tools/fastroot install-app` puts them in `jniLibs`), and the system has a glibc loader.
+It is off by default. The app cannot `execve` a file of its data folder (SELinux), so `launch.c` maps the loader and jumps to it.
+The seccomp filter of an app kills a call that it blocks (SIGSYS); the launcher and the shim answer ENOSYS, like proot.
+The shim also answers for `getuid` and friends (the root user), `ioctl` TCGETS2 (blocked in an app), `SO_PEERCRED`, unix socket paths and binds.
+
+Works in the app: bash, node, agentd starts and answers `pt sessions`.
+**Does not work yet in the app (works with `run-as`):**
+- `python3` crashes at start (SIGSEGV or SIGILL), also with no shim. Not found yet.
+- The tmux server dies at the first `accept` with "Function not implemented". agentd needs tmux, so the app does not run on fastroot yet.
+Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each hooked call with its pid, exits with the module and offset, crashes), `probe.c` (lists the calls the app filter blocks: 18, 42, 51, 58), `t5.c` (pty test).
+
 ## Open
 
+- Find why python3 crashes in the app, and why `accept` gives ENOSYS there. Both only happen inside the app process, not with `run-as`.
 - Netlink: `node -e "os.networkInterfaces()"` fails. Android blocks netlink for apps and proot fakes it. Tailscale and Syncthing need this too.
 - Hard links: `ln` works as proot `--link2symlink` does (the file moves to `.l2s.NAME.dddd`, both names are symlinks). The hidden file stays when the last name goes. `st_nlink` is 1.
-- Static programs (Go, busybox): with `FR_PROOT` set (a program, see `proot-wrapper.sh`), `execve` of a static ELF runs `<FR_PROOT> <path> <args>`. The program runs under proot and is slow. Its children are not under the shim. Without `FR_PROOT` it sees the Android root.
+- Static programs (Go, busybox): with `FR_PROOT` set (a program, see `proot-wrapper.sh`), `execve` of a static ELF runs `<FR_PROOT> <path> <args>`. The program runs under proot and is slow. Its children are not under the shim.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
-- Fake root: `ls -l` shows the uid of the app. `getuid` is not changed.
-- A `bind` list: only `/proc`, `/dev` and `/sys` pass through. `/sdcard` and `/tmp` are not bound.
-- AT_EXECFN and `/proc/self/maps` show real paths.
-- Not tested: Syncthing, tailscaled, the Go netlink loop, Debian, Fedora, Alpine (musl), threads under load.
+- AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.
+- Not tested: Syncthing, tailscaled, the Go netlink loop, Debian, Fedora, Alpine, threads under load.

@@ -14,3 +14,11 @@ test: all
 	FR_DEBUG=1 QEMU_SET_ENV=LD_PRELOAD=./libfastroot.so,FR_DEBUG=1 QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static ./t
 clean:
 	rm -f scan libfastroot.so t
+
+# The app ships the shim as a native library (Android starts and loads files only from there).
+JNI = ../../app/src/main/jniLibs/arm64-v8a
+install-app: libfastroot.so fastroot-launch
+	mkdir -p $(JNI) && cp libfastroot.so $(JNI)/libfastroot.so && cp fastroot-launch $(JNI)/libfastroot-launch.so && chmod 755 $(JNI)/libfastroot*.so
+
+fastroot-launch: launch.c
+	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -Wl,-z,norelro -o $@ launch.c

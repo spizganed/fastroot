@@ -1,0 +1,135 @@
+// fastroot launcher: runs a loader (ld.so, a static-PIE ELF) without execve of its file. Usage: launch <ld.so> <args...>.
+// An app may not execve a file of its data folder (SELinux), but it may map it with PROT_EXEC. The launcher lives in the
+// native library folder of the app, where execve is allowed. It maps the loader, builds the stack as the kernel does for
+// "ld.so args" and jumps to the entry. No libc. Licence: AGPL-3.0-or-later.
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef unsigned short u16;
+
+static long sc(long n, long a, long b, long c, long d, long e, long f) {
+  register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e,
+                x5 __asm__("x5") = f, x8 __asm__("x8") = n;
+  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+  return x0;
+}
+static void die(const char *m) {
+  u64 n = 0; while (m[n]) n++;
+  sc(64, 2, (long)m, n, 0, 0, 0); sc(94, 127, 0, 0, 0, 0, 0);
+}
+
+typedef struct { unsigned char ident[16]; u16 type, machine; u32 version; u64 entry, phoff, shoff; u32 flags; u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx; } Ehdr;
+typedef struct { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align; } Phdr;
+
+// The seccomp filter of an app kills a program with SIGSYS when it makes a call that is not allowed. proot answers ENOSYS. So do we,
+// from the first instruction. The handler stays installed when the loader runs. launch prints the number when FR_DEBUG is set.
+static int dbg_on;
+static void on_sys(int sig, char *si, char *uc) {
+  (void)sig;
+  if (dbg_on) {
+    char m[40] = "launch: ENOSYS for syscall "; u64 k = 27; int v = *(int *)(si + 24); char d[12]; int dn = 0;
+    do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+    while (dn) m[k++] = d[--dn];
+    m[k++] = '\n';
+    sc(64, 2, (long)m, k, 0, 0, 0);
+  }
+  *(long *)(uc + 184) = -38;
+}
+
+// FR_DEBUG: on SIGILL, SIGSEGV or SIGBUS print the signal, the pc and the line of /proc/self/maps that holds the pc.
+static void on_crash(int sig, char *si, char *uc) {
+  (void)si;
+  u64 pc = *(u64 *)(uc + 184 + 31 * 8 + 8); /* regs[31] = sp, then pc */
+  static char m[200]; const char *hd = "launch: signal "; u64 k = 0; while (hd[k]) { m[k] = hd[k]; k++; }
+  m[k++] = '0' + sig / 10; m[k++] = '0' + sig % 10; m[k++] = ' '; m[k++] = 'p'; m[k++] = 'c'; m[k++] = '=';
+  for (int sh = 60; sh >= 0; sh -= 4) m[k++] = "0123456789abcdef"[(pc >> sh) & 15];
+  m[k++] = '\n';
+  sc(64, 2, (long)m, k, 0, 0, 0);
+  long fd = sc(56, -100, (long)"/proc/self/maps", 0, 0, 0, 0);
+  static char buf[65536];
+  long n = fd >= 0 ? sc(63, fd, (long)buf, sizeof buf - 1, 0, 0, 0) : 0;
+  for (long i = 0, ls = 0; i < n; i++) {
+    if (buf[i] != '\n') continue;
+    u64 lo = 0, hi = 0; long j = ls;
+    for (; j < i && buf[j] != '-'; j++) lo = lo * 16 + (buf[j] <= '9' ? buf[j] - '0' : buf[j] - 'a' + 10);
+    for (j++; j < i && buf[j] != ' '; j++) hi = hi * 16 + (buf[j] <= '9' ? buf[j] - '0' : buf[j] - 'a' + 10);
+    if (pc >= lo && pc < hi) { sc(64, 2, (long)buf + ls, i - ls + 1, 0, 0, 0); break; }
+    ls = i + 1;
+  }
+  sc(94, 128 + sig, 0, 0, 0, 0, 0);
+}
+
+#define PAGE 4096UL
+#define PROT_R 1
+#define PROT_W 2
+#define PROT_X 4
+
+void start_c(u64 *sp) {
+  long argc = (long)sp[0];
+  char **argv = (char **)(sp + 1);
+  char **envp = argv + argc + 1;
+  char **ep = envp; while (*ep) ep++;
+  u64 *aux = (u64 *)(ep + 1);
+  if (argc < 2) die("usage: launch <ld.so> <args>\n");
+  for (char **e = envp; *e; e++) if (e[0][0] == 'F' && e[0][1] == 'R' && e[0][2] == '_' && e[0][3] == 'D' && e[0][4] == 'E') dbg_on = 1;
+  { u64 act[4] = {(u64)on_sys, 4 | 0x40000000, 0, 0}; sc(134, 31, (long)act, 0, 8, 0, 0); } /* rt_sigaction(SIGSYS) */
+  if (dbg_on) { u64 act[4] = {(u64)on_crash, 4 | 0x40000000, 0, 0}; sc(134, 4, (long)act, 0, 8, 0, 0); sc(134, 11, (long)act, 0, 8, 0, 0); sc(134, 7, (long)act, 0, 8, 0, 0); }
+  long fd = sc(56, -100, (long)argv[1], 0x80000, 0, 0, 0); /* openat O_RDONLY|O_CLOEXEC */
+  if (fd < 0) die("launch: cannot open the loader\n");
+  static char buf[PAGE];
+  if (sc(67, fd, (long)buf, PAGE, 0, 0, 0) < (long)sizeof(Ehdr)) die("launch: short read\n"); /* pread64 */
+  Ehdr *eh = (Ehdr *)buf;
+  if (eh->ident[0] != 0x7f || eh->ident[1] != 'E' || eh->machine != 183 || eh->type != 3) die("launch: the loader is not an aarch64 PIE\n");
+  Phdr *ph = (Phdr *)(buf + eh->phoff);
+  u64 lo = ~0UL, hi = 0, al = PAGE;
+  for (int i = 0; i < eh->phnum; i++) {
+    if (ph[i].type != 1) continue;
+    u64 a = ph[i].vaddr & ~(PAGE - 1), b = (ph[i].vaddr + ph[i].memsz + PAGE - 1) & ~(PAGE - 1);
+    if (a < lo) lo = a;
+    if (b > hi) hi = b;
+    if (ph[i].align > al) al = ph[i].align;
+  }
+  long m = sc(222, 0, hi - lo + al, 0, 0x22, -1, 0); /* a span with room to align the base */
+  if (m < 0 && m > -4096) die("launch: no address space\n");
+  u64 base = (((u64)m + al - 1) & ~(al - 1)) - lo;
+  for (int i = 0; i < eh->phnum; i++) {
+    if (ph[i].type != 1) continue;
+    int prot = (ph[i].flags & 4 ? PROT_R : 0) | (ph[i].flags & 2 ? PROT_W : 0) | (ph[i].flags & 1 ? PROT_X : 0);
+    u64 a = base + (ph[i].vaddr & ~(PAGE - 1)), off = ph[i].offset & ~(PAGE - 1), len = ph[i].filesz + (ph[i].vaddr & (PAGE - 1));
+    if (len && (u64)sc(222, a, len, prot, 0x12 /* PRIVATE|FIXED */, fd, off) != a) die("launch: mmap failed\n");
+    if (ph[i].memsz > ph[i].filesz) {
+      u64 end = base + ph[i].vaddr + ph[i].filesz, pg = (end + PAGE - 1) & ~(PAGE - 1), top = (base + ph[i].vaddr + ph[i].memsz + PAGE - 1) & ~(PAGE - 1);
+      if ((ph[i].flags & 2) && pg > end) { char *z = (char *)end; for (u64 k = 0; k < pg - end; k++) z[k] = 0; }
+      if (top > pg && (u64)sc(222, pg, top - pg, prot | PROT_W, 0x32 /* PRIVATE|FIXED|ANON */, -1, 0) != pg) die("launch: bss failed\n");
+    }
+  }
+  sc(57, fd, 0, 0, 0, 0, 0);
+  /* The new stack goes below this one: argc, argv[1..], env, auxv with the entries of the loader. */
+  u64 na = 0; while (aux[2 * na]) na++;
+  u64 words = 1 + (argc - 1) + 1 + (u64)(ep - envp) + 1 + 2 * (na + 7);
+  u64 *nsp = (u64 *)(((u64)sp - 16384 - words * 8) & ~15UL);
+  u64 *w = nsp;
+  *w++ = argc - 1;
+  for (long i = 1; i < argc; i++) *w++ = (u64)argv[i];
+  *w++ = 0;
+  for (char **e = envp; *e; e++) *w++ = (u64)*e;
+  *w++ = 0;
+  for (u64 i = 0; i < na; i++) {
+    u64 t = aux[2 * i];
+    if (t == 3 || t == 4 || t == 5 || t == 7 || t == 9 || t == 31) continue;
+    *w++ = t; *w++ = aux[2 * i + 1];
+  }
+  *w++ = 3; *w++ = 0; /* AT_PHDR: set below */
+  u64 phdr_va = 0;
+  for (int i = 0; i < eh->phnum; i++) if (ph[i].type == 1) { phdr_va = base + ph[i].vaddr - ph[i].offset + eh->phoff; break; }
+  w[-1] = phdr_va;
+  *w++ = 4; *w++ = eh->phentsize;
+  *w++ = 5; *w++ = eh->phnum;
+  *w++ = 7; *w++ = 0;
+  *w++ = 9; *w++ = base + eh->entry;
+  *w++ = 31; *w++ = (u64)argv[1];
+  *w++ = 0; *w++ = 0;
+  __asm__ volatile("mov sp, %0\n\tmov x0, xzr\n\tbr %1" : : "r"(nsp), "r"(base + eh->entry) : "memory");
+  for (;;) { }
+}
+
+__asm__(".globl _start\n_start:\n\tmov x0, sp\n\tbl start_c\n");

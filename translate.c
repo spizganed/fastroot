@@ -16,8 +16,28 @@ char fr_root[256];
 size_t fr_rootlen;
 char fr_env_root[300], fr_env_shim[600], fr_env_lib[1200]; /* "NAME=value", added to the env of every exec */
 char fr_shim[600], fr_libpath[1200];
+const char *(*fr_where)(unsigned long, char *, int); /* trace only: the module and offset of an address (patch.c) */
+unsigned long fr_libc_lo; /* trace only: the start of the text of libc */
+char fr_env_trace[320];
+char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
+char fr_env_binds[2400];
 char fr_proot[600], fr_env_proot[700]; /* FR_PROOT: a program that runs a static program under proot: <it> <path in the root> <args> */
-char fr_trace; /* FR_TRACE=1: print the path calls to stderr */
+#define MAXBIND 16
+char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/storage/emulated/0;..." : a path of the root that is a path of the phone */
+int fr_nbind;
+long fr_uid; /* the real uid of the app: the root sees it as 0 */
+static uint32_t fid[2][3]; /* the fake ids: [uid, gid][real, effective, saved] */
+char fr_trace;
+char fr_trace_file[300]; /* FR_TRACE=<file>: the trace goes to this file (a daemon has no stderr) */
+void fr_tw(const char *m, size_t n);
+static void tw(const char *m, size_t n) { fr_tw(m, n); }
+void fr_tw(const char *m, size_t n) {
+  long fd = 2;
+  if (fr_trace_file[0]) fd = sc(56, -100, (long)fr_trace_file, 0x441 /* WRONLY|CREAT|APPEND */, 0666, 0, 0);
+  if (fd < 0) return;
+  sc(64, fd, (long)m, n, 0, 0, 0);
+  if (fr_trace_file[0]) sc(57, fd, 0, 0, 0, 0, 0);
+} /* FR_TRACE=1: print the path calls to stderr */
 char fr_exe[512]; /* the virtual path of the running program: /proc/self/exe shows the loader otherwise */
 
 static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
@@ -46,7 +66,7 @@ static void tnum(const char *tag, long v) { /* FR_TRACE: print a tag and a numbe
   m[k++] = ' '; if (v < 0) { m[k++] = '-'; v = -v; }
   char d[24]; int dn = 0; do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
   while (dn) m[k++] = d[--dn];
-  m[k++] = '\n'; sc(64, 2, (long)m, k, 0, 0, 0);
+  m[k++] = '\n'; tw(m, k);
 }
 static int force_abs; /* set by link: no "leave it as it is" for a relative path */
 static int keep_l2s; /* set by execve: stop at a --link2symlink link, so the program keeps its name (a multicall binary needs it) */
@@ -68,6 +88,15 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
     }
   }
   if (p[0] == '/') {
+    for (int i = 0; i < fr_nbind; i++) {
+      size_t vl = slen(fr_bind_v[i]);
+      if (pre(p, fr_bind_v[i]) && (!p[vl] || p[vl] == '/')) {
+        size_t hl = slen(fr_bind_h[i]), tl = slen(p + vl);
+        if (hl + tl >= PATHMAX) return -ENAMETOOLONG_;
+        mcopy(out, fr_bind_h[i], hl); mcopy(out + hl, p + vl, tl + 1);
+        return 0;
+      }
+    }
     if (passthru(p) || underroot(p)) return 1;
     mcopy(out, fr_root, fr_rootlen); len = fr_rootlen;
   } else {
@@ -148,19 +177,20 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   size_t argc = 0, envc = 0;
   while (argv && argv[argc]) argc++;
   while (envp && envp[envc]) envc++;
-  size_t len = ((argc + envc + 64) * 8 + 24576 + 4095) & ~4095UL;
+  size_t len = ((argc + envc + 80) * 8 + 24576 + 4095) & ~4095UL;
   long m = sc(222, 0, len, 3, 0x22, -1, 0); /* mmap: PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
   if (m < 0 && m > -4096) return m;
   char *area = (char *)m, *end = area + len;
   char **a = (char **)area;               /* the new argv is the window a[s .. s+na): room in front for 40 words */
   char **e = a + argc + 48;               /* the new env */
-  char *pool = (char *)(e + envc + 8);
+  char *pool = (char *)(e + envc + 16);
   size_t s = 40, na = argc;
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
   for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=")) e[ne++] = envp[i];
-  const char *want[4] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_proot};
-  for (int k = 0; k < (fr_proot[0] ? 4 : 3); k++) { /* the env of the child keeps the FR_ variables */
+  const char *want[7] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_proot, fr_env_binds, fr_env_launch, fr_env_trace};
+  for (int k = 0; k < 7; k++) {
+    if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
     for (size_t i = 0; i < envc; i++) { size_t j = 0; while (j <= nl && envp[i][j] == want[k][j]) j++; if (j > nl) have = 1; }
@@ -207,7 +237,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
       if (interp) {
         char *prog = put(&pool, end, real, slen(real));
         char *iv = put(&pool, end, interp, slen(interp));
-        if (!prog || !iv || s < 7) { ret = -E2BIG_; break; }
+        if (!prog || !iv || s < 8) { ret = -E2BIG_; break; }
         long r2 = resolve(AT_FDCWD, iv, 1, out2, rest, lnk);
         if (r2 < 0) { ret = r2; break; }
         const char *lv = r2 == 1 ? iv : out2;
@@ -225,10 +255,11 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         }
         char *argv0 = a[s] ? a[s] : (char *)"";
         a[s] = prog;
-        char *t[7] = {loader, (char *)"--library-path", fr_libpath, (char *)"--preload", fr_shim, (char *)"--argv0", argv0};
-        s -= 7; na += 7;
-        for (int k = 0; k < 7; k++) a[s + k] = t[k];
-        path = loader;
+        char *t[8] = {fr_launch, loader, (char *)"--library-path", fr_libpath, (char *)"--preload", fr_shim, (char *)"--argv0", argv0};
+        int first = fr_launch[0] ? 0 : 1; /* without a launcher the kernel runs the loader */
+        s -= 8 - first; na += 8 - first;
+        for (int k = first; k < 8; k++) a[s + k - first] = t[k];
+        path = first ? loader : fr_launch;
         break;
       }
     }
@@ -277,35 +308,82 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   return r;
 }
 
+// st_uid and st_gid (two words in a row): the files of the app belong to root.
+static void fake_owner(uint32_t *ug) { if (ug[0] == (uint32_t)fr_uid) ug[0] = 0; if (ug[1] == (uint32_t)fr_uid || ug[1] == (uint32_t)(fr_uid & 0xffff) ) ug[1] = 0; }
+
 // Called with x0..x15 of the site in r and 16 KiB of scratch. Returns 1 when the call is done (the result is in r[0]), 0 to run the svc.
 int fr_hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
   long nr = r[8], e;
   force_abs = keep_l2s = 0;
   if (fr_trace) { /* nr, then the first string argument that looks like a path */
-    char m[600]; size_t k = 0; long v = nr; char d[8]; int dn = 0;
+    char m[640]; size_t k = 0; long v = sc(172, 0, 0, 0, 0, 0, 0); char d[12]; int dn = 0;
+    do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+    while (dn) m[k++] = d[--dn];
+    m[k++] = ':'; v = nr; dn = 0;
     do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
     while (dn) m[k++] = d[--dn];
     m[k++] = ' ';
+    int pathcall = nr == 56 || nr == 79 || nr == 78 || nr == 48 || nr == 291 || nr == 439 || nr == 437 || nr == 35 || nr == 34 || nr == 33 || nr == 53 || nr == 88 || nr == 37 || nr == 38 || nr == 276 || nr == 36 || nr == 5 || nr == 8 || nr == 11 || nr == 14 || nr == 43 || nr == 45 || nr == 49 || nr == 221 || nr == 27;
     int ai = nr == 36 ? 2 : (nr == 5 || nr == 8 || nr == 11 || nr == 14 || nr == 43 || nr == 45 || nr == 49 || nr == 17 || nr == 221) ? 0 : 1;
-    const char *pp = nr == 17 ? 0 : (const char *)r[ai];
+    const char *pp = !pathcall ? 0 : (const char *)r[ai];
     for (int i = 0; pp && i < 500 && pp[i]; i++) m[k++] = pp[i];
     m[k++] = '\n';
-    sc(64, 2, (long)m, k, 0, 0, 0);
+    tw(m, k);
   }
 #define TR(pi, dfd, follow, buf) do { if (r[pi]) { e = resolve(dfd, (const char *)r[pi], follow, buf, rest, lnk); \
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
   switch (nr) {
+  case 93: case 94:                                              /* exit exit_group: trace only */
+    if (fr_trace) {
+      char m[96] = "exit "; size_t k = 5; long code = r[0] & 0xff; char d[8]; int dn = 0;
+      do { d[dn++] = '0' + code % 10; code /= 10; } while (code);
+      while (dn) m[k++] = d[--dn];
+      mcopy(m + k, " lr=0x", 6); k += 6;
+      unsigned long lr = *(unsigned long *)((char *)r + 16912) & 0x7fffffffffUL; /* the return address is signed (PAC): keep the 39 address bits */
+      for (int sh = 60; sh >= 0; sh -= 4) m[k++] = "0123456789abcdef"[(lr >> sh) & 15];
+      if (fr_where) { const char *w = fr_where(lr, m + k + 1, 90); if (w) { m[k++] = ' '; while (*w && k < 94) m[k++] = *w++; } }
+      m[k++] = '\n'; tw(m, k);
+    }
+    return 0;
+  case 18: case 42: case 51: case 58: case 99: case 293: r[0] = -38; return 1; /* the app filter kills these (SIGSYS, also when a thread blocks it): ENOSYS */
+  /* ids: the root user; a program that drops its rights (apt does) sees what it set. State of this process only. */
+  case 174: r[0] = fid[0][0]; return 1;                          /* getuid */
+  case 175: r[0] = fid[0][1]; return 1;                          /* geteuid */
+  case 176: r[0] = fid[1][0]; return 1;                          /* getgid */
+  case 177: r[0] = fid[1][1]; return 1;                          /* getegid */
+  case 158: case 159: r[0] = 0; return 1;                        /* getgroups setgroups: none */
+  case 146: case 144: { int k = nr == 144; fid[k][0] = fid[k][1] = fid[k][2] = r[0] & 0xffffffff; r[0] = 0; return 1; }  /* setuid setgid */
+  case 145: case 143: { int k = nr == 143; if ((r[0] & 0xffffffff) != 0xffffffff) fid[k][0] = r[0] & 0xffffffff;
+                        if ((r[1] & 0xffffffff) != 0xffffffff) fid[k][1] = r[1] & 0xffffffff; r[0] = 0; return 1; }  /* setreuid setregid */
+  case 147: case 149: { int k = nr == 149; for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) fid[k][i] = r[i] & 0xffffffff; r[0] = 0; return 1; } /* setresuid setresgid */
+  case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
+  case 54: r[0] = 0; return 1;                                    /* fchownat: no change; the root user owns all */
+  case 55: r[0] = 0; return 1;                                    /* fchown */
+  case 80: {                                                      /* fstat */
+    long n = sc(80, r[0], r[1], 0, 0, 0, 0);
+    if (n == 0) fake_owner((uint32_t *)((char *)r[1] + 24));
+    r[0] = n; return 1;
+  }
   case 56: TR(1, r[0], !(r[2] & 0x8000), out); break;           /* openat */
   case 437: TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break; /* openat2 */
-  case 79: TR(1, r[0], !(r[3] & 0x100), out); break;            /* newfstatat */
-  case 291: TR(1, r[0], !(r[2] & 0x100), out); break;           /* statx */
+  case 79: {                                                    /* newfstatat */
+    TR(1, r[0], !(r[3] & 0x100), out);
+    long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);
+    if (n == 0) fake_owner((uint32_t *)((char *)r[2] + 24));
+    r[0] = n; return 1;
+  }
+  case 291: {                                                   /* statx: uid at 20, gid at 24 */
+    TR(1, r[0], !(r[2] & 0x100), out);
+    long n = sc(291, r[0], r[1], r[2], r[3], r[4], 0);
+    if (n == 0) fake_owner((uint32_t *)((char *)r[4] + 20));
+    r[0] = n; return 1;
+  }
   case 48: TR(1, r[0], 1, out); break;                          /* faccessat */
   case 439: TR(1, r[0], !(r[3] & 0x100), out); break;           /* faccessat2 */
   case 35: keep_l2s = 1; TR(1, r[0], 0, out); keep_l2s = 0; break; /* unlinkat: the link goes, not the file */
   case 34: case 33: TR(1, r[0], 0, out); break;                 /* mkdirat mknodat */
   case 53: TR(1, r[0], 1, out); break;                          /* fchmodat */
-  case 54: TR(1, r[0], !(r[4] & 0x100), out); break;           /* fchownat */
   case 88: TR(1, r[0], !(r[3] & 0x100), out); break;           /* utimensat */
   case 36: TR(2, r[1], 0, out); break;                          /* symlinkat: the target text stays */
   case 37: {                                                    /* linkat */
@@ -314,7 +392,6 @@ int fr_hook(long *r, char *scr) {
     TR(3, r[2], 0, out2); force_abs = 0;
     long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
     tnum("linkat", n);
-    if (fr_trace) { sc(64, 2, r[1], slen((char *)r[1]), 0, 0, 0); sc(64, 2, (long)"\n", 1, 0, 0, 0); sc(64, 2, r[3], slen((char *)r[3]), 0, 0, 0); sc(64, 2, (long)"\n", 1, 0, 0, 0); }
     if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
       n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
     r[0] = n; return 1;
@@ -332,12 +409,51 @@ int fr_hook(long *r, char *scr) {
     if (n > 0) strip_root((char *)r[2], &n);
     r[0] = n; return 1;
   }
+  case 200: case 203: {                                         /* bind connect: the path of a unix socket */
+    char *sa = (char *)r[1]; long len = r[2];
+    if (sa && len > 3 && *(uint16_t *)sa == 1 && sa[2] == '/') {
+      size_t n = len - 2; if (n > 108) n = 108;
+      mcopy(out2, sa + 2, n); out2[n] = 0;
+      e = resolve(AT_FDCWD, out2, nr == 203, out, rest, lnk);
+      if (e < 0) { r[0] = e; return 1; }
+      if (e == 0) {
+        size_t ol = slen(out);
+        if (ol >= 108) { r[0] = -ENAMETOOLONG_; return 1; }
+        out2[0] = 1; out2[1] = 0; mcopy(out2 + 2, out, ol + 1);
+        r[1] = (long)out2; r[2] = 2 + ol + 1;
+      }
+    }
+    break;
+  }
+  case 29: {                                                    /* ioctl: the app does not allow the termios2 calls of glibc 2.42, the old ones work */
+    uint32_t cmd = (uint32_t)r[1];
+    if (cmd == 0x802c542a) {                                      /* TCGETS2 -> TCGETS; the speeds come from the flags */
+      unsigned char t[44];
+      long n = sc(29, r[0], 0x5401, (long)t, 0, 0, 0);
+      if (n == 0) { for (int i = 0; i < 36; i++) ((unsigned char *)r[2])[i] = t[i];
+        uint32_t cf = *(uint32_t *)(t + 8), sp = cf & 0x100f; /* CBAUD and CBAUDEX */
+        static const uint32_t baud[] = {0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400};
+        uint32_t b = sp & 0xf ? baud[sp & 0xf] : 0;
+        if (sp & 0x1000) b = 57600; /* the high speeds are rare: a rough value */
+        *(uint32_t *)((unsigned char *)r[2] + 36) = b; *(uint32_t *)((unsigned char *)r[2] + 40) = b; }
+      r[0] = n; return 1;
+    }
+    if (cmd == 0x402c542b || cmd == 0x402c542c || cmd == 0x402c542d) { /* TCSETS2 TCSETSW2 TCSETSF2 -> TCSETS TCSETSW TCSETSF */
+      r[0] = sc(29, r[0], 0x5402 + (cmd - 0x402c542b), r[2], 0, 0, 0); return 1;
+    }
+    return 0;
+  }
+  case 209: {                                                   /* getsockopt SO_PEERCRED: the peer is a root user too */
+    long n = sc(209, r[0], r[1], r[2], r[3], r[4], 0);
+    if (n == 0 && r[1] == 1 && r[2] == 17 && r[3]) fake_owner((uint32_t *)((char *)r[3] + 4));
+    r[0] = n; return 1;
+  }
   case 17: {                                                    /* getcwd */
     long n = sc(17, r[0], r[1], 0, 0, 0, 0);
     if (n > 0) { long l = n - 1; strip_root((char *)r[0], &l); ((char *)r[0])[l] = 0; n = l + 1; }
     r[0] = n; return 1;
   }
-  case 221: r[0] = do_execve(r, out, out2, rest, lnk); return 1;
+  case 221: r[0] = do_execve(r, out, out2, rest, lnk); tnum("execve failed", r[0]); return 1;
   }
   return 0;
 }
