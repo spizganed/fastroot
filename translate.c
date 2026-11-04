@@ -16,6 +16,7 @@ char fr_root[256];
 size_t fr_rootlen;
 char fr_env_root[300], fr_env_shim[600], fr_env_lib[1200]; /* "NAME=value", added to the env of every exec */
 char fr_shim[600], fr_libpath[1200];
+char fr_proot[600], fr_env_proot[700]; /* FR_PROOT: a program that runs a static program under proot: <it> <path in the root> <args> */
 char fr_trace; /* FR_TRACE=1: print the path calls to stderr */
 char fr_exe[512]; /* the virtual path of the running program: /proc/self/exe shows the loader otherwise */
 
@@ -39,13 +40,23 @@ static void strip_root(char *b, long *n) { /* b holds *n bytes, not always with 
   }
 }
 
+static void tnum(const char *tag, long v) { /* FR_TRACE: print a tag and a number */
+  if (!fr_trace) return;
+  char m[64]; size_t k = 0; while (tag[k]) { m[k] = tag[k]; k++; }
+  m[k++] = ' '; if (v < 0) { m[k++] = '-'; v = -v; }
+  char d[24]; int dn = 0; do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+  while (dn) m[k++] = d[--dn];
+  m[k++] = '\n'; sc(64, 2, (long)m, k, 0, 0, 0);
+}
+static int force_abs; /* set by link: no "leave it as it is" for a relative path */
 static int keep_l2s; /* set by execve: stop at a --link2symlink link, so the program keeps its name (a multicall binary needs it) */
 
 // 0: out holds the real path. 1: leave the path as it is. < 0: -errno.
 static long resolve(long dfd, const char *p, int follow, char *out, char *rest, char *lnk) {
   size_t len;
+  dfd = (int)dfd; /* a 32-bit value in a register can be zero-extended */
   if (!*p) return 1;
-  if (p[0] != '/' && p[0] != '.') { /* fast path: one plain name. If it is no link, the kernel can resolve it as it is. */
+  if (!force_abs && p[0] != '/' && p[0] != '.') { /* fast path: one plain name. If it is no link, the kernel can resolve it as it is. */
     const char *q = p; while (*q && *q != '/') q++;
     if (!*q) {
       long n = sc(78, dfd, (long)p, (long)lnk, PATHMAX - 1, 0, 0);
@@ -148,8 +159,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
   for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=")) e[ne++] = envp[i];
-  const char *want[3] = {fr_env_root, fr_env_shim, fr_env_lib};
-  for (int k = 0; k < 3; k++) { /* the env of the child keeps the FR_ variables */
+  const char *want[4] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_proot};
+  for (int k = 0; k < (fr_proot[0] ? 4 : 3); k++) { /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
     for (size_t i = 0; i < envc; i++) { size_t j = 0; while (j <= nl && envp[i][j] == want[k][j]) j++; if (j > nl) have = 1; }
@@ -221,7 +232,12 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         break;
       }
     }
-    path = real; /* static or unknown: the kernel runs it */
+    if (fr_proot[0] && n >= 64 && lnk[0] == 0x7f && lnk[1] == 'E' && s >= 1) { /* a static ELF makes raw syscalls: proot (ptrace) translates its paths */
+      a[s] = (char *)cur; a[--s] = fr_proot; na++;
+      path = fr_proot;
+      break;
+    }
+    path = real; /* unknown: the kernel runs it */
   }
   if (path) {
     a[s + na] = 0;
@@ -231,16 +247,48 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   return ret;
 }
 
+// Android does not allow link(). Like proot --link2symlink: the file moves to ".l2s.NAME.dddd" and both names become symlinks to it.
+static long emulate_link(const char *oldp, const char *newp, char *rest, char *lnk) {
+  long n = sc(78, AT_FDCWD, (long)oldp, (long)lnk, PATHMAX - 1, 0, 0);
+  if (n > 0) { /* old is a symlink: the new name gets the same link */
+    lnk[n] = 0;
+    return sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
+  }
+  size_t ol = slen(oldp), b = ol;
+  while (b > 0 && oldp[b - 1] != '/') b--;
+  if (ol + 16 >= PATHMAX) return -ENAMETOOLONG_;
+  mcopy(rest, oldp, b); mcopy(rest + b, ".l2s.", 5); mcopy(rest + b + 5, oldp + b, ol - b);
+  size_t k = b + 5 + (ol - b);
+  rest[k] = '.';
+  long r;
+  int c;
+  for (c = 1; c < 10000; c++) {
+    rest[k + 1] = '0' + c / 1000; rest[k + 2] = '0' + c / 100 % 10; rest[k + 3] = '0' + c / 10 % 10; rest[k + 4] = '0' + c % 10; rest[k + 5] = 0;
+    r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)rest, 1 /* RENAME_NOREPLACE */, 0);
+    if (r != -17) break; /* EEXIST: try the next number */
+  }
+  if (r < 0) return r;
+  tnum("rename", r);
+  r = sc(36, (long)rest, AT_FDCWD, (long)newp, 0, 0, 0);
+  tnum("symlink new", r);
+  if (r < 0) { sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); return r; }
+  r = sc(36, (long)rest, AT_FDCWD, (long)oldp, 0, 0, 0);
+  if (r < 0) { sc(35, AT_FDCWD, (long)newp, 0, 0, 0, 0); sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); }
+  return r;
+}
+
 // Called with x0..x15 of the site in r and 16 KiB of scratch. Returns 1 when the call is done (the result is in r[0]), 0 to run the svc.
 int fr_hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
   long nr = r[8], e;
+  force_abs = keep_l2s = 0;
   if (fr_trace) { /* nr, then the first string argument that looks like a path */
     char m[600]; size_t k = 0; long v = nr; char d[8]; int dn = 0;
     do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
     while (dn) m[k++] = d[--dn];
     m[k++] = ' ';
-    const char *pp = nr == 56 || nr == 79 || nr == 78 || nr == 48 || nr == 291 || nr == 439 || nr == 437 ? (const char *)r[1] : (const char *)r[0];
+    int ai = nr == 36 ? 2 : (nr == 5 || nr == 8 || nr == 11 || nr == 14 || nr == 43 || nr == 45 || nr == 49 || nr == 17 || nr == 221) ? 0 : 1;
+    const char *pp = nr == 17 ? 0 : (const char *)r[ai];
     for (int i = 0; pp && i < 500 && pp[i]; i++) m[k++] = pp[i];
     m[k++] = '\n';
     sc(64, 2, (long)m, k, 0, 0, 0);
@@ -254,13 +302,24 @@ int fr_hook(long *r, char *scr) {
   case 291: TR(1, r[0], !(r[2] & 0x100), out); break;           /* statx */
   case 48: TR(1, r[0], 1, out); break;                          /* faccessat */
   case 439: TR(1, r[0], !(r[3] & 0x100), out); break;           /* faccessat2 */
-  case 35: case 34: case 33: TR(1, r[0], 0, out); break;        /* unlinkat mkdirat mknodat */
+  case 35: keep_l2s = 1; TR(1, r[0], 0, out); keep_l2s = 0; break; /* unlinkat: the link goes, not the file */
+  case 34: case 33: TR(1, r[0], 0, out); break;                 /* mkdirat mknodat */
   case 53: TR(1, r[0], 1, out); break;                          /* fchmodat */
   case 54: TR(1, r[0], !(r[4] & 0x100), out); break;           /* fchownat */
   case 88: TR(1, r[0], !(r[3] & 0x100), out); break;           /* utimensat */
   case 36: TR(2, r[1], 0, out); break;                          /* symlinkat: the target text stays */
-  case 37: TR(1, r[0], !!(r[4] & 0x400), out); TR(3, r[2], 0, out2); break; /* linkat */
-  case 38: case 276: TR(1, r[0], 0, out); TR(3, r[2], 0, out2); break; /* renameat renameat2 */
+  case 37: {                                                    /* linkat */
+    force_abs = 1; keep_l2s = 1;
+    TR(1, r[0], !!(r[4] & 0x400), out); keep_l2s = 0;
+    TR(3, r[2], 0, out2); force_abs = 0;
+    long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
+    tnum("linkat", n);
+    if (fr_trace) { sc(64, 2, r[1], slen((char *)r[1]), 0, 0, 0); sc(64, 2, (long)"\n", 1, 0, 0, 0); sc(64, 2, r[3], slen((char *)r[3]), 0, 0, 0); sc(64, 2, (long)"\n", 1, 0, 0, 0); }
+    if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
+      n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
+    r[0] = n; return 1;
+  }
+  case 38: case 276: keep_l2s = 1; TR(1, r[0], 0, out); TR(3, r[2], 0, out2); keep_l2s = 0; break; /* renameat renameat2: the names move */
   case 43: case 45: case 49: case 5: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
   case 78: {                                                    /* readlinkat: strip the root from the answer */

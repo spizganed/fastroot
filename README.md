@@ -30,8 +30,8 @@ Set `FR_ROOT` (the root directory), `FR_SHIM` (the path of `libfastroot.so`) and
 ## Open
 
 - Netlink: `node -e "os.networkInterfaces()"` fails. Android blocks netlink for apps and proot fakes it. Tailscale and Syncthing need this too.
-- Hard links: `ln a b` fails (`Permission denied`). proot turns it into a `--link2symlink` link.
-- Static programs (Go, busybox): they run with real paths and see the Android root. They need the ptrace path of proot.
+- Hard links: `ln` works as proot `--link2symlink` does (the file moves to `.l2s.NAME.dddd`, both names are symlinks). The hidden file stays when the last name goes. `st_nlink` is 1.
+- Static programs (Go, busybox): with `FR_PROOT` set (a program, see `proot-wrapper.sh`), `execve` of a static ELF runs `<FR_PROOT> <path> <args>`. The program runs under proot and is slow. Its children are not under the shim. Without `FR_PROOT` it sees the Android root.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
 - Fake root: `ls -l` shows the uid of the app. `getuid` is not changed.
 - A `bind` list: only `/proc`, `/dev` and `/sys` pass through. `/sdcard` and `/tmp` are not bound.

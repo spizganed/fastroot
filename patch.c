@@ -20,7 +20,7 @@ extern char fr_stub_tmpl[], fr_stub_end[];
 extern void fr_common(void);
 __attribute__((visibility("hidden"))) uint64_t fr_mask[8]; /* bit nr: the syscall takes a path */
 static int patched;
-extern char fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[1200], fr_shim[600], fr_libpath[1200];
+extern char fr_proot[600], fr_env_proot[700], fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[1200], fr_shim[600], fr_libpath[1200];
 extern size_t fr_rootlen;
 
 // A site is patched when its number is a path call, or unknown (a generic wrapper; fr_common checks x8).
@@ -124,6 +124,8 @@ __attribute__((constructor)) static void fr_init(void) {
   memcpy(fr_root, root, fr_rootlen);
   strcpy(fr_shim, shim); strcpy(fr_libpath, lib);
   fr_trace = getenv("FR_TRACE") != NULL;
+  const char *pr = getenv("FR_PROOT");
+  if (pr && strlen(pr) < sizeof fr_proot) { strcpy(fr_proot, pr); snprintf(fr_env_proot, sizeof fr_env_proot, "FR_PROOT=%s", pr); }
   const char *exe = getenv("FR_EXE");
   if (exe && strlen(exe) < sizeof fr_exe) strcpy(fr_exe, exe);
   snprintf(fr_env_root, sizeof fr_env_root, "FR_ROOT=%s", fr_root);
