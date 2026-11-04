@@ -311,6 +311,86 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
 // st_uid and st_gid (two words in a row): the files of the app belong to root.
 static void fake_owner(uint32_t *ug) { if (ug[0] == (uint32_t)fr_uid) ug[0] = 0; if (ug[1] == (uint32_t)fr_uid || ug[1] == (uint32_t)(fr_uid & 0xffff) ) ug[1] = 0; }
 
+
+// ---- Fake netlink (NETLINK_ROUTE). Android blocks it for apps, so getifaddrs fails. A socketpair stands in: a request sent on the
+// fake socket gets its answer written into the other end. Only the dumps of links and addresses are answered: lo and one interface.
+#define MAXFAKE 32
+static struct { int fd, peer; unsigned long ino; } fake[MAXFAKE];
+static int nfake;
+static unsigned wl_ip; /* the address of the phone (network order), 0 when not known */
+
+static unsigned long ino_of(int fd) { /* st_ino of an fd, 0 when closed */
+  unsigned long st[24]; /* struct stat is 128 bytes on aarch64; st_ino is the second field */
+  if (sc(80, fd, (long)st, 0, 0, 0, 0) < 0) return 0;
+  return st[1];
+}
+static int is_fake(long fd) { /* a closed fd that was reused is dropped from the table */
+  for (int i = 0; i < nfake; i++) if (fake[i].fd == (int)fd) {
+    if (ino_of(fake[i].fd) == fake[i].ino) return i + 1;
+    sc(57, fake[i].peer, 0, 0, 0, 0, 0); fake[i] = fake[--nfake]; return 0;
+  }
+  return 0;
+}
+static void put32(unsigned char *p, unsigned v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static void put16(unsigned char *p, unsigned v) { p[0] = v; p[1] = v >> 8; }
+
+static unsigned char *nlmsg(unsigned char *w, unsigned type, unsigned flags, unsigned seq, unsigned pid, unsigned len) {
+  put32(w, len); put16(w + 4, type); put16(w + 6, flags); put32(w + 8, seq); put32(w + 12, pid); return w + 16;
+}
+static unsigned char *nlattr(unsigned char *w, unsigned type, const void *d, unsigned n) {
+  put16(w, 4 + n); put16(w + 2, type);
+  for (unsigned i = 0; i < n; i++) w[4 + i] = ((const unsigned char *)d)[i];
+  for (unsigned i = n; i % 4; i++) w[4 + i] = 0;
+  return w + 4 + ((n + 3) & ~3u);
+}
+static unsigned char *add_link(unsigned char *w, unsigned seq, unsigned pid, int idx, const char *name, unsigned flags, unsigned mtu, const unsigned char *mac) {
+  unsigned char *st = w; unsigned char *p = nlmsg(w, 16, 2, seq, pid, 0);
+  put16(p, 0); put16(p + 2, idx == 1 ? 772 : 1); put32(p + 4, idx); put32(p + 8, flags); put32(p + 12, 0); p += 16;
+  p = nlattr(p, 3, name, slen(name) + 1);
+  p = nlattr(p, 1, mac, 6);
+  p = nlattr(p, 2, "\xff\xff\xff\xff\xff\xff", 6);
+  unsigned m[1] = {mtu}; unsigned char mb[4]; put32(mb, m[0]); p = nlattr(p, 4, mb, 4);
+  put32(st, p - st); return p;
+}
+static unsigned char *add_addr(unsigned char *w, unsigned seq, unsigned pid, int fam, int plen, int scope, int idx, const char *label, const unsigned char *a, int alen) {
+  unsigned char *st = w; unsigned char *p = nlmsg(w, 20, 2, seq, pid, 0);
+  p[0] = fam; p[1] = plen; p[2] = 0; p[3] = scope; put32(p + 4, idx); p += 8;
+  p = nlattr(p, 1, a, alen); p = nlattr(p, 2, a, alen); p = nlattr(p, 3, label, slen(label) + 1);
+  put32(st, p - st); return p;
+}
+
+static long fake_request(int i, const unsigned char *req, long n) {
+  if (n < 16) return -22;
+  unsigned type = req[4] | req[5] << 8, seq = req[8] | req[9] << 8 | req[10] << 16 | (unsigned)req[11] << 24;
+  unsigned pid = (unsigned)sc(172, 0, 0, 0, 0, 0, 0);
+  static unsigned char out[2048];
+  unsigned char *w = out;
+  static const unsigned char zero[6] = {0}, wmac[6] = {2, 0, 0, 0, 0, 1};
+  if (!wl_ip) { /* the address that a UDP socket to 8.8.8.8 would use */
+    long u = sc(198, 2, 2 | 0x80000, 0, 0, 0, 0);
+    if (u >= 0) {
+      unsigned char sa[16] = {2, 0, 0, 53, 8, 8, 8, 8, 0}; unsigned char me[16]; int ml = 16;
+      if (sc(203, u, (long)sa, 16, 0, 0, 0) == 0 && sc(204, u, (long)me, (long)&ml, 0, 0, 0) == 0) wl_ip = *(unsigned *)(me + 4);
+      sc(57, u, 0, 0, 0, 0, 0);
+    }
+    if (!wl_ip) wl_ip = 1; /* marks "tried" */
+  }
+  int has_if = wl_ip != 1;
+  if (type == 18) { /* RTM_GETLINK */
+    w = add_link(w, seq, pid, 1, "lo", 0x10049, 65536, zero);
+    if (has_if) w = add_link(w, seq, pid, 2, "wlan0", 0x11043, 1500, wmac);
+  } else if (type == 22) { /* RTM_GETADDR */
+    unsigned char lo4[4] = {127, 0, 0, 1}, lo6[16] = {0}; lo6[15] = 1;
+    w = add_addr(w, seq, pid, 2, 8, 254, 1, "lo", lo4, 4);
+    if (has_if) { unsigned char a[4]; *(unsigned *)a = wl_ip; w = add_addr(w, seq, pid, 2, 24, 0, 2, "wlan0", a, 4); }
+    w = add_addr(w, seq, pid, 10, 128, 254, 1, "lo", lo6, 16);
+  }
+  if (w != out) sc(64, fake[i].peer, (long)out, w - out, 0, 0, 0); /* the data: one datagram, like the kernel */
+  unsigned char *d = nlmsg(out, 3, 2, seq, pid, 20); put32(d, 0);    /* NLMSG_DONE: the next datagram */
+  sc(64, fake[i].peer, (long)out, 20, 0, 0, 0);
+  return n;
+}
+
 // Called with x0..x15 of the site in r and 16 KiB of scratch. Returns 1 when the call is done (the result is in r[0]), 0 to run the svc.
 int fr_hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
@@ -410,6 +490,7 @@ int fr_hook(long *r, char *scr) {
     r[0] = n; return 1;
   }
   case 200: case 203: {                                         /* bind connect: the path of a unix socket */
+    if (nfake && is_fake(r[0] & 0xffffffff)) { r[0] = 0; return 1; } /* the fake netlink socket: nothing to bind */
     char *sa = (char *)r[1]; long len = r[2];
     if (sa && len > 3 && *(uint16_t *)sa == 1 && sa[2] == '/') {
       size_t n = len - 2; if (n > 108) n = 108;
@@ -444,11 +525,47 @@ int fr_hook(long *r, char *scr) {
     }
     return 0;
   }
-  case 209: {                                                   /* getsockopt SO_PEERCRED: the peer is a root user too */
-    long n = sc(209, r[0], r[1], r[2], r[3], r[4], 0);
-    if (n == 0 && r[1] == 1 && r[2] == 17 && r[3]) fake_owner((uint32_t *)((char *)r[3] + 4));
-    r[0] = n; return 1;
+  case 198:                                                      /* socket: a netlink route socket is faked */
+    if ((r[0] & 0xffffffff) == 16 && (r[2] & 0xffffffff) == 0) {
+      int sv[2]; long t = (r[1] & 0x80800) | 2; /* SOCK_DGRAM + CLOEXEC/NONBLOCK of the request */
+      long e2 = sc(199, 1, t, 0, (long)sv, 0, 0);
+      if (e2 < 0 || nfake >= MAXFAKE) { if (e2 >= 0) { sc(57, sv[0], 0, 0, 0, 0, 0); sc(57, sv[1], 0, 0, 0, 0, 0); } r[0] = e2 < 0 ? e2 : -24; return 1; }
+      fake[nfake].fd = sv[0]; fake[nfake].peer = sv[1]; fake[nfake].ino = ino_of(sv[0]); nfake++;
+      r[0] = sv[0]; return 1;
+    }
+    return 0;
+  case 204: case 208: case 207: case 212: case 206: case 211: case 209: {
+    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; return 0; }
+    int i = is_fake(r[0] & 0xffffffff) - 1;
+    if (nr == 204) { /* getsockname: nl_family, pad, nl_pid, nl_groups */
+      unsigned char *sa = (unsigned char *)r[1]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, (unsigned)sc(172, 0, 0, 0, 0, 0, 0)); put32(sa + 8, 0);
+      if (r[2]) *(int *)r[2] = 12; r[0] = 0; return 1;
+    }
+    if (nr == 208 || nr == 209) { r[0] = 0; return 1; }
+    if (nr == 206) { r[0] = fake_request(i, (const unsigned char *)r[1], r[2]); return 1; } /* sendto */
+    if (nr == 211) { /* sendmsg: the first iovec */
+      long *mh = (long *)r[1]; long *iov = (long *)mh[2];
+      r[0] = fake_request(i, (const unsigned char *)iov[0], iov[1]); return 1;
+    }
+    if (nr == 207) { /* recvfrom: the reply comes from the kernel (pid 0) */
+      long n = sc(207, fake[i].fd, r[1], r[2], r[3], 0, 0);
+      if (n >= 0 && r[4] && r[5]) { unsigned char *sa = (unsigned char *)r[4]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, 0); put32(sa + 8, 0); *(int *)r[5] = 12; }
+      r[0] = n; return 1;
+    }
+    { /* recvmsg */
+      long *mh = (long *)r[1];
+      long n = sc(212, fake[i].fd, r[1], r[2], 0, 0, 0);
+      if (n >= 0 && mh[0]) { /* the kernel set msg_namelen to 0 for the unnamed peer: the caller gave room for 12 bytes */ unsigned char *sa = (unsigned char *)mh[0]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, 0); put32(sa + 8, 0); *(int *)((char *)mh + 8) = 12; }
+      r[0] = n; return 1;
+    }
   }
+  peercred:
+    if (nr == 209) {                                             /* getsockopt SO_PEERCRED: the peer is a root user too */
+      long n = sc(209, r[0], r[1], r[2], r[3], r[4], 0);
+      if (n == 0 && r[1] == 1 && r[2] == 17 && r[3]) fake_owner((uint32_t *)((char *)r[3] + 4));
+      r[0] = n; return 1;
+    }
+    return 0;
   case 17: {                                                    /* getcwd */
     long n = sc(17, r[0], r[1], 0, 0, 0, 0);
     if (n > 0) { long l = n - 1; strip_root((char *)r[0], &l); ((char *)r[0])[l] = 0; n = l + 1; }

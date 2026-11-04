@@ -42,7 +42,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 
 ## Open
 
-- Netlink: `node -e "os.networkInterfaces()"` fails. Android blocks netlink for apps and proot fakes it. Tailscale and Syncthing need this too.
+- Netlink: a fake NETLINK_ROUTE socket answers the link and address dumps (`getifaddrs`, node `os.networkInterfaces`): `lo` and one `wlan0` with the address of the phone. No routes, no notifications. Go programs (Tailscale, Syncthing) are static and run under proot, which fakes netlink itself.
 - Other legacy calls that the app filter answers with ENOSYS may exist (accept was one). `probe.c` finds only the calls that kill a process.
 - Static programs (Go, busybox): with `FR_PROOT` set, `execve` of a static ELF runs it under proot (the app writes the wrapper). Not tested in the app.
 - Hard links: `ln` works as proot `--link2symlink` does. The hidden file stays when the last name goes. `st_nlink` is 1.
