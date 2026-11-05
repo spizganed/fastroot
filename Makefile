@@ -16,7 +16,8 @@ clean:
 	rm -f scan libfastroot.so t
 
 # The app ships the shim as a native library (Android starts and loads files only from there).
-JNI = ../../app/src/main/jniLibs/arm64-v8a
+# Where install-app puts the libraries: the jniLibs folder of the app that uses this repo as tools/fastroot.
+JNI ?= ../../app/src/main/jniLibs/arm64-v8a
 install-app: libfastroot.so fastroot-launch
 	mkdir -p $(JNI) && cp libfastroot.so $(JNI)/libfastroot.so && cp fastroot-launch $(JNI)/libfastroot-launch.so && chmod 755 $(JNI)/libfastroot*.so
 

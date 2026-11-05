@@ -1,5 +1,8 @@
 # fastroot
 
+Private repo. The license is not decided yet: the source headers say AGPL-3.0-or-later for now. Decide it before this repo goes public.
+The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
+
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".
 
 Status (2026-11-04): spike. In the Dev app (Ubuntu 26.04) it runs bash, coreutils, git, python3, node, gcc, curl (HTTPS) and `apt-get`.
