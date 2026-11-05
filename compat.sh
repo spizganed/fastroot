@@ -68,11 +68,19 @@ check vlc vlc 'vlc --version | head -1' 'VLC'
 check firefox firefox 'firefox --version' 'Firefox'
 check gcc gcc 'printf "int main(){return 7;}" > t.c; gcc t.c -o t && ./t; echo rc=$?' 'rc=7'
 check make make 'make --version | head -1' 'Make'
-check go go 'printf "package main\nimport \"fmt\"\nfunc main(){fmt.Println(\"go-ok\")}\n" > m.go; go run m.go' 'go-ok'
+check go go 'cat > m.go <<EOF
+package main
+import "fmt"
+func main() { fmt.Println("go-ok") }
+EOF
+go run m.go' 'go-ok'
 
 # Node and npm
 check node node 'node -e "console.log(1+1)"' '^2'
-check node-fs node 'node -e "const f=require(\"fs\");f.writeFileSync(\"a\",\"x\");f.renameSync(\"a\",\"b\");console.log(f.readFileSync(\"b\",\"utf8\"))"' '^x'
+check node-fs node 'cat > t.js <<EOF
+const f = require("fs"); f.writeFileSync("a", "x"); f.renameSync("a", "b"); console.log(f.readFileSync("b", "utf8"));
+EOF
+node t.js' '^x'
 check node-spawn node 'node -e "console.log(require(\"child_process\").execSync(\"echo spawn-ok\").toString())"' 'spawn-ok'
 check node-worker node 'node -e "const {Worker}=require(\"worker_threads\");new Worker(\"console.log(\\\"w-ok\\\")\",{eval:true})"' 'w-ok'
 check node-pty node 'node -e "const p=require(\"/opt/meowtty/agentd/node_modules/node-pty\").spawn(\"echo\",[\"pty-ok\"],{});p.onData(d=>console.log(d.trim()))"' 'pty-ok'
@@ -81,7 +89,7 @@ check npm npm 'npm --version' '[0-9]'
 # The agents
 check claude claude 'claude --version' '[0-9]'
 check opencode opencode 'opencode --version' '[0-9]'
-check opencode-sessions opencode 'opencode session list' 'ses_|^$|Untitled'
+check opencode-sessions opencode 'opencode session list' 'ses_|Untitled|ID'
 check omp omp 'omp --version' '[0-9]'
 check codex codex 'codex --version' '[0-9]'
 check agentd - 'node -e "const W=require(\"/opt/meowtty/agentd/node_modules/ws\");console.log(typeof W)"' 'function'

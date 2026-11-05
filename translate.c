@@ -171,6 +171,25 @@ static char *put(char **pool, char *end, const char *s, size_t n) {
   char *r = *pool; mcopy(r, s, n); r[n] = 0; *pool += n + 1; return r;
 }
 
+/* A Go program (a note "Go" in a PT_NOTE segment: the build id) makes raw syscalls on small stacks of its own: the shim cannot patch it.
+ * It runs under proot, also when it has an interpreter (glibc and cgo, such as Syncthing). */
+static int is_go(const char *h, long n) {
+  uint64_t phoff = *(const uint64_t *)(h + 32);
+  uint16_t phes = *(const uint16_t *)(h + 54), phn = *(const uint16_t *)(h + 56);
+  for (unsigned i = 0; i < phn && phoff + (uint64_t)(i + 1) * phes <= (uint64_t)n; i++) {
+    const char *ph = h + phoff + (uint64_t)i * phes;
+    if (*(const uint32_t *)ph != 4) continue; /* PT_NOTE */
+    uint64_t off = *(const uint64_t *)(ph + 8), fs = *(const uint64_t *)(ph + 32);
+    if (off + fs > (uint64_t)n || fs < 16) continue;
+    for (uint64_t p = off; p + 16 <= off + fs; ) { /* the notes of the segment: namesz, descsz, type, name, desc (each padded to 4) */
+      const uint32_t *nt = (const uint32_t *)(h + p);
+      if ((nt[0] == 3 || nt[0] == 4) && nt[2] == 4 && h[p + 12] == 'G' && h[p + 13] == 'o' && h[p + 14] == 0) return 1; /* name "Go", type 4 */
+      p += 12 + ((nt[0] + 3) & ~3UL) + ((nt[1] + 3) & ~3UL);
+    }
+  }
+  return 0;
+}
+
 static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *cur = (const char *)r[0];
   char **argv = (char **)r[1], **envp = (char **)r[2];
@@ -234,7 +253,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         char *ph = lnk + phoff + (uint64_t)i * phes;
         if (*(uint32_t *)ph == 3) { uint64_t off = *(uint64_t *)(ph + 8), fs = *(uint64_t *)(ph + 32); if (off + fs <= (uint64_t)n) interp = lnk + off; }
       }
-      if (interp) {
+      if (interp && fr_proot[0] && is_go(lnk, n)) tnum("go program", n);
+      if (interp && !(fr_proot[0] && is_go(lnk, n))) {
         char *prog = put(&pool, end, real, slen(real));
         char *iv = put(&pool, end, interp, slen(interp));
         if (!prog || !iv || s < 8) { ret = -E2BIG_; break; }
@@ -264,6 +284,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
       }
     }
     if (fr_proot[0] && n >= 64 && lnk[0] == 0x7f && lnk[1] == 'E' && s >= 2) { /* a static ELF makes raw syscalls: proot (ptrace) translates its paths */
+      tnum("proot fallback", n);
       a[s] = (char *)cur; a[--s] = fr_proot; a[--s] = (char *)"/system/bin/sh"; na += 2; /* an app cannot execve a file of its data folder: sh runs the wrapper */
       path = a[s];
       break;
