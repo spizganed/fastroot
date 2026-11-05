@@ -78,7 +78,7 @@ go run m.go' 'go-ok'
 # Node and npm
 check node node 'node -e "console.log(1+1)"' '^2'
 check node-fs node 'cat > t.js <<EOF
-const f = require("fs"); f.writeFileSync("a", "x"); f.renameSync("a", "b"); console.log(f.readFileSync("b", "utf8"));
+const f = require("fs"); f.writeFileSync("nf1", "x"); f.renameSync("nf1", "nf2"); console.log(f.readFileSync("nf2", "utf8"));
 EOF
 node t.js' '^x'
 check node-spawn node 'node -e "console.log(require(\"child_process\").execSync(\"echo spawn-ok\").toString())"' 'spawn-ok'
@@ -89,7 +89,7 @@ check npm npm 'npm --version' '[0-9]'
 # The agents
 check claude claude 'claude --version' '[0-9]'
 check opencode opencode 'opencode --version' '[0-9]'
-check opencode-sessions opencode 'opencode session list' 'ses_|Untitled|ID'
+check opencode-sessions opencode 'opencode session list --format json' '\[|ses_'
 check omp omp 'omp --version' '[0-9]'
 check codex codex 'codex --version' '[0-9]'
 check agentd - 'node -e "const W=require(\"/opt/meowtty/agentd/node_modules/ws\");console.log(typeof W)"' 'function'
