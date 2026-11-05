@@ -14,8 +14,8 @@
 
 char fr_root[256];
 size_t fr_rootlen;
-char fr_env_root[300], fr_env_shim[600], fr_env_lib[1200]; /* "NAME=value", added to the env of every exec */
-char fr_shim[600], fr_libpath[1200];
+char fr_env_root[300], fr_env_shim[600], fr_env_lib[4200]; /* "NAME=value", added to the env of every exec */
+char fr_shim[600], fr_libpath[4096];
 const char *(*fr_where)(unsigned long, char *, int); /* trace only: the module and offset of an address (patch.c) */
 unsigned long fr_libc_lo; /* trace only: the start of the text of libc */
 char fr_env_trace[320];
@@ -445,7 +445,9 @@ int fr_hook(long *r, char *scr) {
     if (n == 0) fake_owner((uint32_t *)((char *)r[1] + 24));
     r[0] = n; return 1;
   }
-  case 56: TR(1, r[0], !(r[2] & 0x8000), out); break;           /* openat */
+  case 56:                                                      /* openat */
+    if ((r[2] & 0x404000) == 0x404000) { r[0] = -95; return 1; }   /* O_TMPFILE: Qt then makes a named temp file; linkat of /proc/self/fd/N would make a dangling link */
+    TR(1, r[0], !(r[2] & 0x8000), out); break;
   case 437: TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break; /* openat2 */
   case 79: {                                                    /* newfstatat */
     TR(1, r[0], !(r[3] & 0x100), out);

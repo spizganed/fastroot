@@ -23,7 +23,7 @@ extern void fr_common(void);
 __attribute__((visibility("hidden"))) uint64_t fr_mask[8]; /* bit nr: the syscall takes a path */
 static int patched;
 extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[2400], fr_bind_v[16][128], fr_bind_h[16][256]; extern int fr_nbind; extern long fr_uid;
-extern char fr_proot[600], fr_env_proot[700], fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[1200], fr_shim[600], fr_libpath[1200];
+extern char fr_proot[600], fr_env_proot[700], fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
 extern size_t fr_rootlen;
 
 // A site is patched when its number is a path call, or unknown (a generic wrapper; fr_common checks x8).
