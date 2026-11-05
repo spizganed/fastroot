@@ -2,6 +2,8 @@
 // An app may not execve a file of its data folder (SELinux), but it may map it with PROT_EXEC. The launcher lives in the
 // native library folder of the app, where execve is allowed. It maps the loader, builds the stack as the kernel does for
 // "ld.so args" and jumps to the entry. No libc. Licence: AGPL-3.0-or-later.
+// "launch --static <program> <argv0> <args>": a static program (Go, busybox) has no loader. The launcher maps it, patches its
+// syscall sites (static.c) and jumps to its entry.
 typedef unsigned long u64;
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -16,6 +18,9 @@ static void die(const char *m) {
   u64 n = 0; while (m[n]) n++;
   sc(64, 2, (long)m, n, 0, 0, 0); sc(94, 127, 0, 0, 0, 0, 0);
 }
+
+extern void fr_static_setup(char **envp);
+extern int fr_patch_text(u64 lo, u64 hi);
 
 typedef struct { unsigned char ident[16]; u16 type, machine; u32 version; u64 entry, phoff, shoff; u32 flags; u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx; } Ehdr;
 typedef struct { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align; } Phdr;
@@ -76,12 +81,18 @@ void start_c(u64 *sp) {
   { u64 act[4] = {(u64)on_sys, 4 | 0x40000000, 0, 0}; sc(134, 31, (long)act, 0, 8, 0, 0); } /* rt_sigaction(SIGSYS) */
   if (dbg_on) { u64 ss[3] = {(u64)altstack, 0, sizeof altstack}; sc(132, (long)ss, 0, 0, 0, 0, 0); /* sigaltstack: a stack overflow can still be reported */
     u64 act[4] = {(u64)on_crash, 4 | 0x40000000 | 0x08000000, 0, 0}; sc(134, 4, (long)act, 0, 8, 0, 0); sc(134, 11, (long)act, 0, 8, 0, 0); sc(134, 7, (long)act, 0, 8, 0, 0); }
-  long fd = sc(56, -100, (long)argv[1], 0x80000, 0, 0, 0); /* openat O_RDONLY|O_CLOEXEC */
-  if (fd < 0) die("launch: cannot open the loader\n");
-  static char buf[PAGE];
-  if (sc(67, fd, (long)buf, PAGE, 0, 0, 0) < (long)sizeof(Ehdr)) die("launch: short read\n"); /* pread64 */
+  const char *st = argv[1];
+  int is_static = argc >= 4 && st[0] == '-' && st[1] == '-' && st[2] == 's' && st[3] == 't' && st[4] == 'a' && st[5] == 't' && st[6] == 'i' && st[7] == 'c' && !st[8];
+  if (is_static) fr_static_setup(envp);
+  const char *prog = is_static ? argv[2] : argv[1];
+  long pargc = is_static ? argc - 3 : argc - 1;
+  char **pargv = is_static ? argv + 3 : argv + 1;
+  long fd = sc(56, -100, (long)prog, 0x80000, 0, 0, 0); /* openat O_RDONLY|O_CLOEXEC */
+  if (fd < 0) die("launch: cannot open the program\n");
+  static char buf[16384];
+  if (sc(67, fd, (long)buf, sizeof buf, 0, 0, 0) < (long)sizeof(Ehdr)) die("launch: short read\n"); /* pread64 */
   Ehdr *eh = (Ehdr *)buf;
-  if (eh->ident[0] != 0x7f || eh->ident[1] != 'E' || eh->machine != 183 || eh->type != 3) die("launch: the loader is not an aarch64 PIE\n");
+  if (eh->ident[0] != 0x7f || eh->ident[1] != 'E' || eh->machine != 183 || (eh->type != 3 && !(is_static && eh->type == 2))) die("launch: not an aarch64 ELF that can run\n");
   Phdr *ph = (Phdr *)(buf + eh->phoff);
   u64 lo = ~0UL, hi = 0, al = PAGE;
   for (int i = 0; i < eh->phnum; i++) {
@@ -91,13 +102,24 @@ void start_c(u64 *sp) {
     if (b > hi) hi = b;
     if (ph[i].align > al) al = ph[i].align;
   }
-  long m = sc(222, 0, hi - lo + al, 0, 0x22, -1, 0); /* a span with room to align the base */
-  if (m < 0 && m > -4096) die("launch: no address space\n");
-  u64 base = (((u64)m + al - 1) & ~(al - 1)) - lo;
+  u64 base = 0;
+  if (eh->type == 3) {
+    long m = sc(222, 0, hi - lo + al, 0, 0x22, -1, 0); /* a span with room to align the base */
+    if (m < 0 && m > -4096) die("launch: no address space\n");
+    base = (((u64)m + al - 1) & ~(al - 1)) - lo;
+  }
+  u64 tx_lo[8], tx_hi[8], tx_a[8], tx_len[8]; int tx_prot[8], ntx = 0; /* the executable segments of a static program */
   for (int i = 0; i < eh->phnum; i++) {
     if (ph[i].type != 1) continue;
     int prot = (ph[i].flags & 4 ? PROT_R : 0) | (ph[i].flags & 2 ? PROT_W : 0) | (ph[i].flags & 1 ? PROT_X : 0);
     u64 a = base + (ph[i].vaddr & ~(PAGE - 1)), off = ph[i].offset & ~(PAGE - 1), len = ph[i].filesz + (ph[i].vaddr & (PAGE - 1));
+    if (is_static && (ph[i].flags & 1) && ntx < 8) { /* a page of a file that the program may not execute after a write: anonymous memory, then the bytes */
+      u64 top = (base + ph[i].vaddr + ph[i].memsz + PAGE - 1) & ~(PAGE - 1);
+      if ((u64)sc(222, a, top - a, PROT_R | PROT_W, 0x32 /* PRIVATE|FIXED|ANON */, -1, 0) != a) die("launch: mmap failed\n");
+      if (sc(67, fd, base + ph[i].vaddr, ph[i].filesz, ph[i].offset, 0, 0) < (long)ph[i].filesz) die("launch: short read of a segment\n");
+      tx_lo[ntx] = base + ph[i].vaddr; tx_hi[ntx] = base + ph[i].vaddr + ph[i].filesz; tx_a[ntx] = a; tx_len[ntx] = top - a; tx_prot[ntx] = prot; ntx++;
+      continue;
+    }
     if (len && (u64)sc(222, a, len, prot, 0x12 /* PRIVATE|FIXED */, fd, off) != a) die("launch: mmap failed\n");
     if (ph[i].memsz > ph[i].filesz) {
       u64 end = base + ph[i].vaddr + ph[i].filesz, pg = (end + PAGE - 1) & ~(PAGE - 1), top = (base + ph[i].vaddr + ph[i].memsz + PAGE - 1) & ~(PAGE - 1);
@@ -106,13 +128,17 @@ void start_c(u64 *sp) {
     }
   }
   sc(57, fd, 0, 0, 0, 0, 0);
-  /* The new stack goes below this one: argc, argv[1..], env, auxv with the entries of the loader. */
+  for (int i = 0; i < ntx; i++) { /* all segments are mapped: the stubs go next to the text, not over a segment */
+    if (fr_patch_text(tx_lo[i], tx_hi[i]) < 0) die("launch: cannot patch the program\n");
+    if (sc(226, tx_a[i], tx_len[i], tx_prot[i], 0, 0, 0)) die("launch: mprotect failed\n");
+  }
+  /* The new stack goes below this one: argc, argv, env, auxv with the entries of the program (or its loader). */
   u64 na = 0; while (aux[2 * na]) na++;
-  u64 words = 1 + (argc - 1) + 1 + (u64)(ep - envp) + 1 + 2 * (na + 7);
+  u64 words = 1 + pargc + 1 + (u64)(ep - envp) + 1 + 2 * (na + 7);
   u64 *nsp = (u64 *)(((u64)sp - 16384 - words * 8) & ~15UL);
   u64 *w = nsp;
-  *w++ = argc - 1;
-  for (long i = 1; i < argc; i++) *w++ = (u64)argv[i];
+  *w++ = pargc;
+  for (long i = 0; i < pargc; i++) *w++ = (u64)pargv[i];
   *w++ = 0;
   for (char **e = envp; *e; e++) *w++ = (u64)*e;
   *w++ = 0;
@@ -130,7 +156,7 @@ void start_c(u64 *sp) {
   *w++ = 5; *w++ = eh->phnum;
   *w++ = 7; *w++ = 0;
   *w++ = 9; *w++ = base + eh->entry;
-  *w++ = 31; *w++ = (u64)argv[1];
+  *w++ = 31; *w++ = (u64)prog;
   *w++ = 0; *w++ = 0;
   __asm__ volatile("mov sp, %0\n\tmov x0, xzr\n\tbr %1" : : "r"(nsp), "r"(base + eh->entry) : "memory");
   for (;;) { }

@@ -21,11 +21,43 @@ unsigned long fr_libc_lo; /* trace only: the start of the text of libc */
 char fr_env_trace[320];
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
 char fr_env_binds[2400];
-char fr_proot[600], fr_env_proot[700]; /* FR_PROOT: a program that runs a static program under proot: <it> <path in the root> <args> */
 #define MAXBIND 16
 char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/storage/emulated/0;..." : a path of the root that is a path of the phone */
 int fr_nbind;
 long fr_uid; /* the real uid of the app: the root sees it as 0 */
+
+uint8_t fr_tab[512]; /* fr_tab[nr] = 1: the syscall is handled by fr_hook (stub.S reads it) */
+char fr_switch; /* 1: fr_hook runs on a stack of its own for each thread (Go, Bun: small stacks) */
+// The key is the thread id (gettid). Go on arm64 gives a new thread no thread pointer of its own: tpidr_el0 is the same for all.
+// A vfork child has an id of its own too; its entry stays until the table is full, then the entries of threads that are gone are reused.
+#define NSTK 2048
+#define STKSZ (64UL << 10)
+static struct { unsigned long key, top; } fr_stk[NSTK];
+unsigned long fr_stack_for(unsigned long unused) {
+  (void)unused;
+  unsigned long tid = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0), k = tid + 1, h = tid * 2654435761UL;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int n = 0; n < 64; n++) {
+      unsigned long i = (h + n) % NSTK, *kp = &fr_stk[i].key, cur = __atomic_load_n(kp, __ATOMIC_ACQUIRE);
+      if (cur == k) return fr_stk[i].top;
+      if (cur) continue;
+      if (!__atomic_compare_exchange_n(kp, &cur, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { if (cur == k) return fr_stk[i].top; continue; }
+      long m = sc(222, 0, STKSZ, 3, 0x22, -1, 0);
+      if (m < 0 && m > -4096) sc(94, 127, 0, 0, 0, 0, 0);
+      fr_stk[i].top = (unsigned long)m + STKSZ - 16;
+      return fr_stk[i].top;
+    }
+    /* no free entry in the probe run: reuse one whose thread is gone (tgkill of an id that does not exist: ESRCH) */
+    long pid = sc(172, 0, 0, 0, 0, 0, 0);
+    for (int n = 0; n < 64; n++) {
+      unsigned long i = (h + n) % NSTK, old = fr_stk[i].key;
+      if (old && sc(131, pid, (long)(old - 1), 0, 0, 0, 0) == -3 /* ESRCH */ && __atomic_compare_exchange_n(&fr_stk[i].key, &old, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fr_stk[i].top; /* the stack stays: its owner is gone */
+    }
+  }
+  sc(94, 127, 0, 0, 0, 0, 0);
+  return 0;
+}
 static uint32_t fid[2][3]; /* the fake ids: [uid, gid][real, effective, saved] */
 char fr_trace;
 char fr_trace_file[300]; /* FR_TRACE=<file>: the trace goes to this file (a daemon has no stderr) */
@@ -176,25 +208,6 @@ static char *put(char **pool, char *end, const char *s, size_t n) {
   char *r = *pool; mcopy(r, s, n); r[n] = 0; *pool += n + 1; return r;
 }
 
-/* A Go program (a note "Go" in a PT_NOTE segment: the build id) makes raw syscalls on small stacks of its own: the shim cannot patch it.
- * It runs under proot, also when it has an interpreter (glibc and cgo, such as Syncthing). */
-static int is_go(const char *h, long n) {
-  uint64_t phoff = *(const uint64_t *)(h + 32);
-  uint16_t phes = *(const uint16_t *)(h + 54), phn = *(const uint16_t *)(h + 56);
-  for (unsigned i = 0; i < phn && phoff + (uint64_t)(i + 1) * phes <= (uint64_t)n; i++) {
-    const char *ph = h + phoff + (uint64_t)i * phes;
-    if (*(const uint32_t *)ph != 4) continue; /* PT_NOTE */
-    uint64_t off = *(const uint64_t *)(ph + 8), fs = *(const uint64_t *)(ph + 32);
-    if (off + fs > (uint64_t)n || fs < 16) continue;
-    for (uint64_t p = off; p + 16 <= off + fs; ) { /* the notes of the segment: namesz, descsz, type, name, desc (each padded to 4) */
-      const uint32_t *nt = (const uint32_t *)(h + p);
-      if ((nt[0] == 3 || nt[0] == 4) && nt[2] == 4 && h[p + 12] == 'G' && h[p + 13] == 'o' && h[p + 14] == 0) return 1; /* name "Go", type 4 */
-      p += 12 + ((nt[0] + 3) & ~3UL) + ((nt[1] + 3) & ~3UL);
-    }
-  }
-  return 0;
-}
-
 static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *cur = (const char *)r[0];
   char **argv = (char **)r[1], **envp = (char **)r[2];
@@ -212,8 +225,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
   for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=")) e[ne++] = envp[i];
-  const char *want[7] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_proot, fr_env_binds, fr_env_launch, fr_env_trace};
-  for (int k = 0; k < 7; k++) {
+  const char *want[6] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace};
+  for (int k = 0; k < 6; k++) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
@@ -258,8 +271,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         char *ph = lnk + phoff + (uint64_t)i * phes;
         if (*(uint32_t *)ph == 3) { uint64_t off = *(uint64_t *)(ph + 8), fs = *(uint64_t *)(ph + 32); if (off + fs <= (uint64_t)n) interp = lnk + off; }
       }
-      if (interp && fr_proot[0] && is_go(lnk, n)) tnum("go program", n);
-      if (interp && !(fr_proot[0] && is_go(lnk, n))) {
+      if (interp) {
         char *prog = put(&pool, end, real, slen(real));
         char *iv = put(&pool, end, interp, slen(interp));
         if (!prog || !iv || s < 8) { ret = -E2BIG_; break; }
@@ -288,10 +300,22 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         break;
       }
     }
-    if (fr_proot[0] && n >= 64 && lnk[0] == 0x7f && lnk[1] == 'E' && s >= 2) { /* a static ELF makes raw syscalls: proot (ptrace) translates its paths */
-      tnum("proot fallback", n);
-      a[s] = (char *)cur; a[--s] = fr_proot; a[--s] = (char *)"/system/bin/sh"; na += 2; /* an app cannot execve a file of its data folder: sh runs the wrapper */
-      path = a[s];
+    if (fr_launch[0] && n >= 64 && lnk[0] == 0x7f && lnk[1] == 'E' && s >= 3) { /* a static ELF (Go, busybox): the launcher maps it and patches its syscalls */
+      char *prog = put(&pool, end, real, slen(real));
+      if (!prog) { ret = -E2BIG_; break; }
+      { /* /proc/self/exe: the file after its symbolic links (Go finds its GOROOT with it) */
+        size_t pl = slen(real);
+        if (end - pool > (long)pl + 16) {
+          char *ev = pool; mcopy(ev, "FR_EXE=", 7); mcopy(ev + 7, real, pl + 1);
+          long vl = pl; strip_root(ev + 7, &vl); ev[7 + vl] = 0;
+          pool += 7 + vl + 1;
+          e[ne++] = ev; e[ne] = 0;
+        }
+      }
+      char *t[3] = {fr_launch, (char *)"--static", prog};
+      s -= 3; na += 3;
+      for (int k = 0; k < 3; k++) a[s + k] = t[k];
+      path = fr_launch;
       break;
     }
     path = real; /* unknown: the kernel runs it */

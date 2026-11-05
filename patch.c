@@ -11,19 +11,20 @@
 #include <unistd.h>
 #include "scan.h"
 
-// aarch64 syscalls that take a path. Add the calls that the translator handles.
-static const int PATHNR[] = {134, 135, 198, 204, 206, 207, 208, 211, 212, 202, 29, 93, 94, 209, 200, 203, 18, 42, 51, 58, 99, 293, 159, 158, 80, 55, 143, 144, 145, 146, 147, 148, 149, 150, 174, 175, 176, 177, 5, 8, 11, 14, 17, 27, 33, 34, 35, 36, 37, 38, 43, 45, 48, 49, 53, 54, 56, 78, 79, 88, 221, 276, 291, 437, 439};
-#define NPATH (sizeof PATHNR / sizeof *PATHNR)
+// aarch64 syscalls that take a path: pathnr.h. Add the calls that the translator handles.
+#include "pathnr.h"
+#define PATHNR FR_PATHNR
+#define NPATH FR_NPATH
 #define MAXSITES 4096
-#define STUB_SIZE 24
+#define STUB_SIZE 16
 #define RANGE (100u << 20) /* a "b" reaches 128 MiB; keep a margin */
 
 extern char fr_stub_tmpl[], fr_stub_end[];
 extern void fr_common(void);
-__attribute__((visibility("hidden"))) uint64_t fr_mask[8]; /* bit nr: the syscall takes a path */
+extern uint8_t fr_tab[512]; extern char fr_switch; /* translate.c */
 static int patched;
 extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[2400], fr_bind_v[16][128], fr_bind_h[16][256]; extern int fr_nbind; extern long fr_uid;
-extern char fr_proot[600], fr_env_proot[700], fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
+extern char fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
 extern size_t fr_rootlen;
 
 // A site is patched when its number is a path call, or unknown (a generic wrapper; fr_common checks x8).
@@ -133,6 +134,7 @@ static void patch_obj(struct dl_phdr_info *info) {
   }
   if (is_libc) fr_libc_lo = lo;
   if (!n) return;
+  if (!info->dlpi_name[0]) fr_switch = 1; /* a patched main program (Go, Bun) has small stacks: the hook gets a stack of its own */
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %s: %d sites, text %lx-%lx\n", info->dlpi_name, n, (unsigned long)lo, (unsigned long)hi);
   size_t len = (32 + (size_t)n * STUB_SIZE + 0xfff) & ~0xfffUL;
   uint8_t *area = alloc_near(lo, hi, len);
@@ -140,13 +142,13 @@ static void patch_obj(struct dl_phdr_info *info) {
   // The veneer: ldr x16, #8; br x16; the address of fr_common.
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: stubs at %p\n", (void *)area);
   uint32_t *v = (uint32_t *)area;
-  v[0] = 0x58000050; v[1] = 0xd61f0200;
+  v[0] = 0x58000051; v[1] = 0xd61f0220; /* ldr x17, #8; br x17 */
   *(uintptr_t *)(area + 8) = (uintptr_t)fr_common;
   for (int i = 0; i < n; i++) {
     uint32_t *st = (uint32_t *)(area + 32 + (size_t)i * STUB_SIZE);
     memcpy(st, fr_stub_tmpl, STUB_SIZE);
-    st[2] = br(0x94000000, &st[2], v);
-    st[5] = br(0x14000000, &st[5], sites[i] + 1);
+    st[1] = br(0x94000000, &st[1], v);
+    st[3] = br(0x14000000, &st[3], sites[i] + 1);
   }
   dbg("A stubs written\n");
   { int rr = mprotect(area, len, PROT_READ | PROT_EXEC); if (rr) dbg("area rx failed\n"); }
@@ -199,14 +201,12 @@ __attribute__((constructor)) static void fr_init(void) {
   }
   const char *la = getenv("FR_LAUNCH");
   if (la && strlen(la) < sizeof fr_launch) { strcpy(fr_launch, la); snprintf(fr_env_launch, sizeof fr_env_launch, "FR_LAUNCH=%s", la); }
-  const char *pr = getenv("FR_PROOT");
-  if (pr && strlen(pr) < sizeof fr_proot) { strcpy(fr_proot, pr); snprintf(fr_env_proot, sizeof fr_env_proot, "FR_PROOT=%s", pr); }
   const char *exe = getenv("FR_EXE");
   if (exe && strlen(exe) < sizeof fr_exe) strcpy(fr_exe, exe);
   snprintf(fr_env_root, sizeof fr_env_root, "FR_ROOT=%s", fr_root);
   snprintf(fr_env_shim, sizeof fr_env_shim, "FR_SHIM=%s", shim);
   snprintf(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=%s", lib);
-  for (size_t i = 0; i < NPATH; i++) fr_mask[PATHNR[i] >> 6] |= 1UL << (PATHNR[i] & 63);
+  for (size_t i = 0; i < NPATH; i++) fr_tab[PATHNR[i]] = 1;
   dl_iterate_phdr(cb, NULL);
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %d sites patched\n", patched);
 }
