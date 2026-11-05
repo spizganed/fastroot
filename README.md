@@ -60,3 +60,16 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - Tested 2026-11-05 in the Dev app (Ubuntu 26.04, a copy of the main system): Syncthing (GUI, relay, folder scan and file watcher), tailscaled with headscale as the control server (two nodes, direct ping 2 ms, Tailscale SSH with and without a pty), headscale itself. compat.sh on Debian 13: 34 pass.
 - Not tested: the desktop under load, Fedora, Alpine, the speed of a real agent session.
 - The app switch is a file (`files/fastroot-on`). A Settings switch and a decision to make it the default come after more tests.
+
+## Benchmarks (bench/)
+
+fastroot against proot, on the same Linux system of the MeowTTY Dev app, through `adb run-as`. 29 tasks: file work (tree, find,
+du, unpack, rm, rg), packages (dpkg, npm ci), program starts (true, python3, node, agent CLIs), git, Firefox, ffmpeg (control),
+and builds in C, C++, Rust, Go, Java, TypeScript, Python, C# and Kotlin/Android. No task uses the network.
+
+1. `bash bench/bench.sh setup` once (network; tools and sources at fixed versions). Only the Gradle step is heavy.
+2. `bash bench/bench.sh [-n 3] [-m proot,fastroot] [task...]`: a Markdown table, the median of each task. Raw times go to `bench/results/`.
+3. `-s libfastroot.so` tests a new build of the shim without an app build.
+
+Run it only when the phone is free: the builds use all cores, and Gradle uses up to 1 GB.
+A full run with proot takes hours. Results: not run yet.
