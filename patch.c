@@ -12,7 +12,7 @@
 #include "scan.h"
 
 // aarch64 syscalls that take a path. Add the calls that the translator handles.
-static const int PATHNR[] = {198, 204, 206, 207, 208, 211, 212, 202, 29, 93, 94, 209, 200, 203, 18, 42, 51, 58, 99, 293, 159, 158, 80, 55, 143, 144, 145, 146, 147, 148, 149, 150, 174, 175, 176, 177, 5, 8, 11, 14, 17, 27, 33, 34, 35, 36, 37, 38, 43, 45, 48, 49, 53, 54, 56, 78, 79, 88, 221, 276, 291, 437, 439};
+static const int PATHNR[] = {134, 135, 198, 204, 206, 207, 208, 211, 212, 202, 29, 93, 94, 209, 200, 203, 18, 42, 51, 58, 99, 293, 159, 158, 80, 55, 143, 144, 145, 146, 147, 148, 149, 150, 174, 175, 176, 177, 5, 8, 11, 14, 17, 27, 33, 34, 35, 36, 37, 38, 43, 45, 48, 49, 53, 54, 56, 78, 79, 88, 221, 276, 291, 437, 439};
 #define NPATH (sizeof PATHNR / sizeof *PATHNR)
 #define MAXSITES 4096
 #define STUB_SIZE 24
@@ -29,6 +29,7 @@ extern size_t fr_rootlen;
 // A site is patched when its number is a path call, or unknown (a generic wrapper; fr_common checks x8).
 static int is_path(long nr) {
   if (nr < 0) return !getenv("FR_NOUNK");
+  if (getenv("FR_ALL")) return 1; /* debug: hook every site, FR_TRACE then shows the call before a crash */
   const char *only = getenv("FR_ONLY");
   if (only && atoi(only) != nr) return 0;
   for (size_t i = 0; i < NPATH; i++) if (PATHNR[i] == nr) return 1;

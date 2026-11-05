@@ -574,6 +574,17 @@ int fr_hook(long *r, char *scr) {
     r[0] = n; return 1;
   }
   case 221: r[0] = do_execve(r, out, out2, rest, lnk); tnum("execve failed", r[0]); return 1;
+  /* The app filter kills a blocked call (SIGSYS); fastroot answers it with ENOSYS in a handler. A program must not replace that handler
+   * or block the signal: bash -i installs its own handler for SIGSYS (it counts as a terminating signal) and then dies. */
+  case 134: /* rt_sigaction(sig, act, oact, size) */
+    if ((r[0] & 0xffffffff) == 31 && r[1]) { if (r[2]) sc(134, 31, 0, r[2], r[3], 0, 0); r[0] = 0; return 1; }
+    return 0;
+  case 135: /* rt_sigprocmask(how, set, oset, size): SIG_BLOCK 0, SIG_SETMASK 2 */
+    if (r[1] && r[3] == 8 && ((r[0] & 0xffffffff) == 0 || (r[0] & 0xffffffff) == 2)) {
+      uint64_t m = *(uint64_t *)r[1] & ~(1UL << 30);
+      r[0] = sc(135, r[0], (long)&m, r[2], 8, 0, 0); return 1;
+    }
+    return 0;
   }
   if (fr_trace && (nr == 34 || nr == 56 || nr == 79 || nr == 291 || nr == 48 || nr == 78 || nr == 35 || nr == 276 || nr == 38)) { /* FR_TRACE: run the call here and print its result */
     long x = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]); tnum("  =", x); r[0] = x; return 1;

@@ -1,0 +1,96 @@
+#!/bin/sh
+# Runs programs of the Linux system and checks their output. Run it inside fastroot (the Dev app with files/fastroot-on),
+# then inside proot (delete the marker), and compare the lists: a line with FAIL under fastroot only is a fastroot bug.
+#   sh compat.sh [name-filter]    one line for each check: PASS or FAIL, the name, 1 line of output
+# Needs the programs of the Dev Ubuntu. A program that is not installed gives SKIP.
+export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+W=/tmp/compat.$$
+mkdir -p "$W" && cd "$W" || exit 1
+FILTER=${1:-}
+pass=0; fail=0
+
+# check NAME PROGRAM 'SH COMMAND' 'EXPECTED REGEX'
+check() {
+  name=$1; prog=$2; cmd=$3; want=$4
+  case $name in *"$FILTER"*) ;; *) return ;; esac
+  if [ "$prog" != - ] && ! command -v "$prog" >/dev/null 2>&1; then printf 'SKIP %s (no %s)\n' "$name" "$prog"; return; fi
+  out=$(timeout 90 sh -c "$cmd" </dev/null 2>&1 | tail -3 | tr '\n' ' ' | cut -c1-110)
+  if printf '%s' "$out" | grep -Eq -- "$want"; then pass=$((pass + 1)); printf 'PASS %s\n' "$name"
+  else fail=$((fail + 1)); printf 'FAIL %s: %s\n' "$name" "$out"; fi
+}
+
+# The shell and the file system
+check id - 'id -u' '^0'
+check shebang - 'printf "#!/bin/sh\necho shebang-ok\n" > s.sh; chmod +x s.sh; ./s.sh' 'shebang-ok'
+check symlink - 'echo a > f; ln -s f l; cat l; readlink l' 'a f'
+check hardlink - 'echo a > f; ln f g; echo b >> g; cat f' 'a b'
+check rename - 'echo a > r1; mv r1 r2; cat r2; ls r1 2>&1' 'a.*(No such|cannot)'
+check tmpfile-python - 'python3 -c "import tempfile; f=tempfile.TemporaryFile(); f.write(b\"x\"); f.seek(0); print(f.read())"' "b'x'"
+check flock - 'python3 -c "import fcntl; f=open(\"lk\",\"w\"); fcntl.flock(f,fcntl.LOCK_EX); print(\"locked\")"' 'locked'
+check proc-self-exe - 'readlink /proc/self/exe' '/'
+check unix-socket python3 'python3 -c "
+import socket,os
+p=\"/tmp/compat-s.$$\"
+s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1)
+c=socket.socket(socket.AF_UNIX); c.connect(p); a,_=s.accept(); c.send(b\"hi\"); print(a.recv(2)); os.unlink(p)"' "b'hi'"
+check tcp-loopback python3 'python3 -c "
+import socket
+s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1)
+c=socket.socket(); c.connect(s.getsockname()); a,_=s.accept(); c.send(b\"ok\"); print(a.recv(2))"' "b'ok'"
+check threads-python python3 'python3 -c "
+import threading
+r=[]
+t=[threading.Thread(target=lambda i=i: r.append(i)) for i in range(50)]
+[x.start() for x in t]; [x.join() for x in t]; print(len(r))"' '^50'
+check fork-python python3 'python3 -c "
+import multiprocessing as m
+with m.Pool(4) as p: print(sum(p.map(abs,range(20))))"' '190'
+check sqlite python3 'python3 -c "
+import sqlite3; c=sqlite3.connect(\"t.db\"); c.execute(\"create table a(x)\"); c.execute(\"insert into a values(1)\"); c.commit(); print(c.execute(\"select * from a\").fetchall())"' '\[\(1,\)\]'
+check ctypes python3 'python3 -c "import ctypes; print(ctypes.CDLL(None).getpid()>0)"' 'True'
+check netifaces node 'node -e "console.log(Object.keys(require(\"os\").networkInterfaces()).join())"' 'lo'
+
+# Tools
+check git git 'git init -q r && cd r && echo a > f && git add f && git -c user.name=t -c user.email=t@t commit -qm m && git log --oneline | wc -l' '^1'
+check git-clone-local git 'git init -q a && cd a && echo a > f && git add f && git -c user.name=t -c user.email=t@t commit -qm m && cd .. && git clone -q a b && ls b' '^f'
+check tar - 'echo a > f; tar cf a.tar f && tar xf a.tar -C . && tar tf a.tar' '^f'
+check gzip gzip 'echo hello | gzip | gunzip' 'hello'
+check curl-https curl 'curl -sI https://example.com | head -1' 'HTTP'
+check ssh ssh 'ssh -V' 'OpenSSH'
+check tmux tmux 'tmux -V' 'tmux'
+check rg rg 'echo abc | rg b' 'abc'
+check jq jq 'echo {\"a\":1} | jq .a' '^1'
+check fish fish 'fish -c "echo fish-ok"' 'fish-ok'
+check apt apt-get 'apt-get --version | head -1' 'apt'
+check gh gh 'gh --version | head -1' 'gh version'
+check ffmpeg ffmpeg 'ffmpeg -loglevel error -f lavfi -i testsrc=d=1:s=64x64 -y o.mp4 && ls -s o.mp4' 'o.mp4'
+check vlc vlc 'vlc --version | head -1' 'VLC'
+check firefox firefox 'firefox --version' 'Firefox'
+check gcc gcc 'printf "int main(){return 7;}" > t.c; gcc t.c -o t && ./t; echo rc=$?' 'rc=7'
+check make make 'make --version | head -1' 'Make'
+check go go 'printf "package main\nimport \"fmt\"\nfunc main(){fmt.Println(\"go-ok\")}\n" > m.go; go run m.go' 'go-ok'
+
+# Node and npm
+check node node 'node -e "console.log(1+1)"' '^2'
+check node-fs node 'node -e "const f=require(\"fs\");f.writeFileSync(\"a\",\"x\");f.renameSync(\"a\",\"b\");console.log(f.readFileSync(\"b\",\"utf8\"))"' '^x'
+check node-spawn node 'node -e "console.log(require(\"child_process\").execSync(\"echo spawn-ok\").toString())"' 'spawn-ok'
+check node-worker node 'node -e "const {Worker}=require(\"worker_threads\");new Worker(\"console.log(\\\"w-ok\\\")\",{eval:true})"' 'w-ok'
+check node-pty node 'node -e "const p=require(\"/opt/meowtty/agentd/node_modules/node-pty\").spawn(\"echo\",[\"pty-ok\"],{});p.onData(d=>console.log(d.trim()))"' 'pty-ok'
+check npm npm 'npm --version' '[0-9]'
+
+# The agents
+check claude claude 'claude --version' '[0-9]'
+check opencode opencode 'opencode --version' '[0-9]'
+check opencode-sessions opencode 'opencode session list' 'ses_|^$|Untitled'
+check omp omp 'omp --version' '[0-9]'
+check codex codex 'codex --version' '[0-9]'
+check agentd - 'node -e "const W=require(\"/opt/meowtty/agentd/node_modules/ws\");console.log(typeof W)"' 'function'
+
+# Static programs (the proot fallback)
+check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
+check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'
+check syncthing syncthing 'syncthing --version' 'syncthing'
+check syncthing-gui syncthing 'syncthing --no-browser --home "$W/st" --gui-address 127.0.0.1:28998 >/dev/null 2>&1 & p=$!; sleep 12; curl -s -o /dev/null -w "gui=%{http_code}" http://127.0.0.1:28998/; kill $p' 'gui=200'
+
+cd / && rm -rf "$W"
+printf '%s passed, %s failed\n' "$pass" "$fail"
