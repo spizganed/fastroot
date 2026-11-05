@@ -44,7 +44,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 
 - Netlink: a fake NETLINK_ROUTE socket answers the link and address dumps (`getifaddrs`, node `os.networkInterfaces`): `lo` and one `wlan0` with the address of the phone. No routes, no notifications. Go programs (Tailscale, Syncthing) are static and run under proot, which fakes netlink itself.
 - Other legacy calls that the app filter answers with ENOSYS may exist (accept was one). `probe.c` finds only the calls that kill a process.
-- Static programs (Go, busybox): with `FR_PROOT` set, `execve` of a static ELF runs it under proot (the app writes the wrapper). Not tested in the app.
+- Static programs (Go, busybox): with `FR_PROOT` set, `execve` of a static ELF runs it under proot (the app writes the wrapper). The hook runs the wrapper through `/system/bin/sh`, because an app cannot `execve` a file of its data folder. Tested in the Dev app: `tailscaled --version` works.
 - Hard links: `ln` works as proot `--link2symlink` does. The hidden file stays when the last name goes. `st_nlink` is 1.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
 - AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.

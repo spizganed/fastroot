@@ -263,9 +263,9 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         break;
       }
     }
-    if (fr_proot[0] && n >= 64 && lnk[0] == 0x7f && lnk[1] == 'E' && s >= 1) { /* a static ELF makes raw syscalls: proot (ptrace) translates its paths */
-      a[s] = (char *)cur; a[--s] = fr_proot; na++;
-      path = fr_proot;
+    if (fr_proot[0] && n >= 64 && lnk[0] == 0x7f && lnk[1] == 'E' && s >= 2) { /* a static ELF makes raw syscalls: proot (ptrace) translates its paths */
+      a[s] = (char *)cur; a[--s] = fr_proot; a[--s] = (char *)"/system/bin/sh"; na += 2; /* an app cannot execve a file of its data folder: sh runs the wrapper */
+      path = a[s];
       break;
     }
     path = real; /* unknown: the kernel runs it */
