@@ -81,6 +81,23 @@ static int passthru(const char *p) {
   for (int i = 0; l[i]; i++) { size_t n = slen(l[i]); if (pre(p, l[i]) && (!p[n] || p[n] == '/')) return 1; }
   return 0;
 }
+/* The exe link of this process: /proc/self/exe, /proc/thread-self/exe, /proc/<pid>/exe, /proc/<pid>/task/<tid>/exe.
+   realpath() reads /proc/self first and then /proc/<pid>/exe. Was: only /proc/self/exe; .NET got the launcher path and stopped
+   ("Failed to resolve full path of the current executable"). */
+static int self_exe(const char *p) {
+  if (!pre(p, "/proc/")) return 0;
+  p += 6;
+  if (pre(p, "self/")) p += 5;
+  else if (pre(p, "thread-self/")) p += 12;
+  else {
+    long v = 0; const char *q = p;
+    while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+    if (q == p || *q != '/' || v != sc(172, 0, 0, 0, 0, 0, 0)) return 0; /* getpid */
+    p = q + 1;
+    if (pre(p, "task/")) { p += 5; while (*p >= '0' && *p <= '9') p++; if (*p++ != '/') return 0; }
+  }
+  return pre(p, "exe") && !p[3];
+}
 static int underroot(const char *p) { return pre(p, fr_root) && (!p[fr_rootlen] || p[fr_rootlen] == '/'); }
 
 static void strip_root(char *b, long *n) { /* b holds *n bytes, not always with a NUL */
@@ -543,7 +560,7 @@ int fr_hook(long *r, char *scr) {
   case 43: case 45: case 49: case 5: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
   case 78: {                                                    /* readlinkat: strip the root from the answer */
-    if (fr_exe[0] && r[1] && pre((const char *)r[1], "/proc/self/exe") && !((const char *)r[1])[14]) {
+    if (fr_exe[0] && r[1] && self_exe((const char *)r[1])) {
       long n = slen(fr_exe); if (n > r[3]) n = r[3];
       mcopy((char *)r[2], fr_exe, n); r[0] = n; return 1;
     }
