@@ -1,0 +1,40 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# fastroot as a drop-in proot for Termux: it takes the proot options that proot-distro gives and runs the command under fastroot.
+# Use: PD_PROOT_BIN=$PREFIX/bin/fastroot-proot proot-distro login ubuntu
+# Needs: libfastroot.so and fastroot-launch in $PREFIX/lib/fastroot, and a glibc system (Ubuntu, Debian, Arch, Fedora).
+# Options that fastroot does not need are ignored: --kill-on-exit, --link2symlink (fastroot does it always), --sysvipc,
+# -L, -0, --change-id, --root-id, --kernel-release, -p.
+FR=${FASTROOT_DIR:-/data/data/com.termux/files/usr/lib/fastroot}
+ROOT= CWD=/root BINDS=
+add_bind() { # proot: "host[:guest]"; fastroot: "guest=host"
+  host=${1%%:*}; guest=${1#*:}; [ "$guest" = "$1" ] && guest=$host
+  case $guest in /dev|/proc|/sys) return ;; esac # fastroot passes these through
+  BINDS="$BINDS${BINDS:+;}$guest=$host"
+}
+while [ $# -gt 0 ]; do
+  case $1 in
+    -r) ROOT=$2; shift ;;
+    --rootfs=*) ROOT=${1#*=} ;;
+    -w) CWD=$2; shift ;;
+    --cwd=*) CWD=${1#*=} ;;
+    -b) add_bind "$2"; shift ;;
+    --bind=*) add_bind "${1#*=}" ;;
+    -p|--kill-on-exit|--link2symlink|--sysvipc|-L|-0|--root-id|--change-id=*|--kernel-release=*) ;;
+    --) shift; break ;;
+    -*) echo "fastroot-proot: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+  shift
+done
+[ -n "$ROOT" ] || { echo "fastroot-proot: no root (-r or --rootfs)" >&2; exit 2; }
+ROOT=$(cd "$ROOT" && pwd -P) || exit 1
+LD=$ROOT/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
+[ -e "$LD" ] || { echo "fastroot-proot: $ROOT has no glibc loader; use proot" >&2; exit 2; }
+L=$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/usr/lib
+for d in "$ROOT"/usr/lib/aarch64-linux-gnu/*/; do ls "$d" 2>/dev/null | grep -q '^lib.*\.so' && L=$L:${d%/}; done
+[ $# -gt 0 ] || set -- /bin/sh -l
+cd "$ROOT$CWD" 2>/dev/null || cd "$ROOT"
+# The Termux LD_PRELOAD is a bionic library: glibc programs must not load it.
+exec env -u LD_PRELOAD -u LD_LIBRARY_PATH FR_ROOT="$ROOT" FR_SHIM="$FR/libfastroot.so" FR_LIBPATH="$L" FR_BINDS="$BINDS" \
+  FR_LAUNCH="$FR/fastroot-launch" FR_EXE=/usr/bin/env \
+  "$FR/fastroot-launch" "$LD" --library-path "$L" --preload "$FR/libfastroot.so" "$ROOT/usr/bin/env" "$@"

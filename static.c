@@ -11,7 +11,7 @@ typedef unsigned long u64;
 typedef uint32_t u32;
 
 extern char fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096], fr_env_trace[320];
-extern char fr_launch[300], fr_env_launch[320], fr_env_binds[2400], fr_bind_v[16][128], fr_bind_h[16][256], fr_exe[512], fr_trace_file[300];
+extern char fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256], fr_exe[512], fr_trace_file[300];
 extern char fr_trace, fr_switch;
 extern size_t fr_rootlen;
 extern int fr_nbind;
@@ -52,8 +52,8 @@ void fr_static_setup(char **envp) {
   const char *tv = genv(envp, "FR_TRACE");
   if (tv) { fr_trace = 1; cat(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=", tv); if (tv[0] == '/' && sl(tv) < sizeof fr_trace_file) put(fr_trace_file, sizeof fr_trace_file, tv); }
   const char *bi = genv(envp, "FR_BINDS");
-  if (bi && sl(bi) < 2300) cat(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=", bi);
-  while (bi && *bi && fr_nbind < 16) { /* "virt=host;virt=host" */
+  if (bi && sl(bi) < 8000) cat(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=", bi);
+  while (bi && *bi && fr_nbind < 48) { /* "virt=host;virt=host" */
     const char *eq = bi, *end = bi;
     while (*eq && *eq != '=' && *eq != ';') eq++;
     while (*end && *end != ';') end++;

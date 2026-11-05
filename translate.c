@@ -20,8 +20,8 @@ const char *(*fr_where)(unsigned long, char *, int); /* trace only: the module a
 unsigned long fr_libc_lo; /* trace only: the start of the text of libc */
 char fr_env_trace[320];
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
-char fr_env_binds[2400];
-#define MAXBIND 16
+char fr_env_binds[8192];
+#define MAXBIND 48 /* proot-distro passes about 30 binds (Termux); was 16 */
 char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/storage/emulated/0;..." : a path of the root that is a path of the phone */
 int fr_nbind;
 long fr_uid; /* the real uid of the app: the root sees it as 0 */

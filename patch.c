@@ -23,7 +23,7 @@ extern char fr_stub_tmpl[], fr_stub_end[];
 extern void fr_common(void);
 extern uint8_t fr_tab[512]; extern char fr_switch; /* translate.c */
 static int patched;
-extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[2400], fr_bind_v[16][128], fr_bind_h[16][256]; extern int fr_nbind; extern long fr_uid;
+extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256]; extern int fr_nbind; extern long fr_uid;
 extern char fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
 extern size_t fr_rootlen;
 
@@ -200,8 +200,8 @@ __attribute__((constructor)) static void fr_init(void) {
   if (getenv("FR_TRACE")) { fr_where = where; struct sigaction sg; memset(&sg, 0, sizeof sg); sg.sa_sigaction = on_segv; sg.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sg, NULL); sigaction(SIGBUS, &sg, NULL); sigaction(SIGILL, &sg, NULL); }
   fr_uid = getuid();
   const char *bi = getenv("FR_BINDS");
-  if (bi && strlen(bi) < 2300) snprintf(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=%s", bi);
-  while (bi && *bi && fr_nbind < 16) { /* "virt=host;virt=host" */
+  if (bi && strlen(bi) < 8000) snprintf(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=%s", bi);
+  while (bi && *bi && fr_nbind < 48) { /* "virt=host;virt=host" */
     const char *eq = strchr(bi, '='), *end = strchr(bi, ';');
     if (!end) end = bi + strlen(bi);
     if (eq && eq < end && (size_t)(eq - bi) < sizeof fr_bind_v[0] && (size_t)(end - eq - 1) < sizeof fr_bind_h[0]) {
