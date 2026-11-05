@@ -45,7 +45,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 
 ## Open
 
-- Netlink: a fake NETLINK_ROUTE socket answers the link and address dumps (`getifaddrs`, node `os.networkInterfaces`): `lo` and one `wlan0` with the address of the phone. No routes, no notifications. Go programs (Tailscale, Syncthing) are static and run under proot, which fakes netlink itself.
+- Netlink: a fake NETLINK_ROUTE socket answers the link and address dumps (`getifaddrs`, node `os.networkInterfaces`, Go `net.Interfaces`): `lo` and one `wlan0` with the address of the phone. A route dump gives only the end mark; there are no notifications. Was: a Go program opened and closed a socket for each request, the fd number came back, and the table held the old entry first, so the second request went to the real kernel (EINVAL: tailscaled did not start). Is: `purge_fake` removes entries of closed fds when a socket opens, and `is_fake` checks the entries that follow a dead one.
 - Other legacy calls that the app filter answers with ENOSYS may exist (accept was one). `probe.c` finds only the calls that kill a process.
 - Raw syscalls in the main program (Zig, Bun, Rust): `patch.c` patches the main program too, not only libc and ld.so. OpenCode (Bun) needed it: its `statx` saw the real file system. `FR_TRACE` prints the result of a path call (`  = -17`).
 - SIGSYS: a program must not replace the ENOSYS handler or block the signal. `rt_sigaction` and `rt_sigprocmask` are hooked for that. Was: `bash -i` set its own SIGSYS handler and died on a blocked call (Codex start script, `exec $SHELL`). `FR_ALL=1` hooks every syscall site (a trace then shows the last call before a crash).
@@ -57,5 +57,6 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - Hard links: `ln` works as proot `--link2symlink` does. The hidden file stays when the last name goes. `st_nlink` is 1.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
 - AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.
-- Not tested: Syncthing, tailscaled, the desktop, Debian, Fedora, Alpine, threads under load, the speed of a real agent session.
+- Tested 2026-11-05 in the Dev app (Ubuntu 26.04, a copy of the main system): Syncthing (GUI, relay, folder scan and file watcher), tailscaled with headscale as the control server (two nodes, direct ping 2 ms, Tailscale SSH with and without a pty), headscale itself. compat.sh on Debian 13: 34 pass.
+- Not tested: the desktop under load, Fedora, Alpine, the speed of a real agent session.
 - The app switch is a file (`files/fastroot-on`). A Settings switch and a decision to make it the default come after more tests.

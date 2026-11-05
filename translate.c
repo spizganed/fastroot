@@ -374,10 +374,15 @@ static unsigned long ino_of(int fd) { /* st_ino of an fd, 0 when closed */
   if (sc(80, fd, (long)st, 0, 0, 0, 0) < 0) return 0;
   return st[1];
 }
-static int is_fake(long fd) { /* a closed fd that was reused is dropped from the table */
-  for (int i = 0; i < nfake; i++) if (fake[i].fd == (int)fd) {
+static void drop_fake(int i) { sc(57, fake[i].peer, 0, 0, 0, 0, 0); fake[i] = fake[--nfake]; }
+static void purge_fake(void) { /* entries whose fd was closed (or reused by another file) go, with their peer fd */
+  for (int i = 0; i < nfake;) { if (ino_of(fake[i].fd) == fake[i].ino) i++; else drop_fake(i); }
+}
+static int is_fake(long fd) { /* a closed fd that was reused is dropped from the table; the entry of the new socket can follow it */
+  for (int i = 0; i < nfake;) {
+    if (fake[i].fd != (int)fd) { i++; continue; }
     if (ino_of(fake[i].fd) == fake[i].ino) return i + 1;
-    sc(57, fake[i].peer, 0, 0, 0, 0, 0); fake[i] = fake[--nfake]; return 0;
+    drop_fake(i); /* the entry that took its place is checked next */
   }
   return 0;
 }
@@ -579,6 +584,7 @@ int fr_hook(long *r, char *scr) {
   }
   case 198:                                                      /* socket: a netlink route socket is faked */
     if ((r[0] & 0xffffffff) == 16 && (r[2] & 0xffffffff) == 0) {
+      purge_fake(); /* a program (Go) opens and closes one socket for each request: the table must not fill up */
       int sv[2]; long t = (r[1] & 0x80800) | 2; /* SOCK_DGRAM + CLOEXEC/NONBLOCK of the request */
       long e2 = sc(199, 1, t, 0, (long)sv, 0, 0);
       if (e2 < 0 || nfake >= MAXFAKE) { if (e2 >= 0) { sc(57, sv[0], 0, 0, 0, 0, 0); sc(57, sv[1], 0, 0, 0, 0, 0); } r[0] = e2 < 0 ? e2 : -24; return 1; }

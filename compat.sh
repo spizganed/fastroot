@@ -74,6 +74,13 @@ import "fmt"
 func main() { fmt.Println("go-ok") }
 EOF
 go run m.go' 'go-ok'
+# Go asks the netlink socket several times (Tailscale, Syncthing): each request opens and closes one socket, and the fd number comes back.
+check go-netlink go 'cat > n.go <<EOF
+package main
+import ("fmt"; "net")
+func main() { for i := 0; i < 40; i++ { if _, e := net.Interfaces(); e != nil { fmt.Println("fail", i, e); return }; if _, e := net.InterfaceAddrs(); e != nil { fmt.Println("fail", i, e); return } }; fmt.Println("netlink-ok") }
+EOF
+go run n.go' 'netlink-ok'
 
 # Node and npm
 check node node 'node -e "console.log(1+1)"' '^2'
