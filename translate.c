@@ -100,11 +100,16 @@ static void tnum(const char *tag, long v) { /* FR_TRACE: print a tag and a numbe
   while (dn) m[k++] = d[--dn];
   m[k++] = '\n'; tw(m, k);
 }
-static int force_abs; /* set by link: no "leave it as it is" for a relative path */
-static int keep_l2s; /* set by execve: stop at a --link2symlink link, so the program keeps its name (a multicall binary needs it) */
+/* Flags of resolve, added to its "follow" argument. They are values of one call, never globals: a program with threads
+   (npm: 4 libuv threads) translates paths at the same time. Was: two globals. The unlink of one thread set keep_l2s, and the
+   chmod of another thread did not follow its link: ENOENT, and npm lost a file of its cache. */
+#define FORCE_ABS 2 /* set by link: no "leave it as it is" for a relative path */
+#define KEEP_L2S 4  /* set by execve, unlink, rename, link: stop at a --link2symlink link (the name, not the file it stands for) */
 
 // 0: out holds the real path. 1: leave the path as it is. < 0: -errno.
 static long resolve(long dfd, const char *p, int follow, char *out, char *rest, char *lnk) {
+  const int force_abs = follow & FORCE_ABS, keep_l2s = follow & KEEP_L2S;
+  follow &= 1;
   size_t len;
   dfd = (int)dfd; /* a 32-bit value in a register can be zero-extended */
   if (!*p) return 1;
@@ -237,9 +242,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *path = 0;
   long ret = -ELOOP_;
   for (int it = 0; it < 6 && !path; it++) {
-    keep_l2s = 1;
-    long rc = resolve(AT_FDCWD, cur, 1, out, rest, lnk);
-    keep_l2s = 0;
+    long rc = resolve(AT_FDCWD, cur, 1 | KEEP_L2S, out, rest, lnk);
     if (rc < 0) { ret = rc; break; }
     const char *real = rc == 1 ? cur : out;
     long fd = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
@@ -450,7 +453,6 @@ static long fake_request(int i, const unsigned char *req, long n) {
 int fr_hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
   long nr = r[8], e;
-  force_abs = keep_l2s = 0;
   if (fr_trace) { /* nr, then the first string argument that looks like a path */
     char m[640]; size_t k = 0; long v = sc(172, 0, 0, 0, 0, 0, 0); char d[12]; int dn = 0;
     do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
@@ -523,22 +525,21 @@ int fr_hook(long *r, char *scr) {
   }
   case 48: TR(1, r[0], 1, out); break;                          /* faccessat */
   case 439: TR(1, r[0], !(r[3] & 0x100), out); break;           /* faccessat2 */
-  case 35: keep_l2s = 1; TR(1, r[0], 0, out); keep_l2s = 0; break; /* unlinkat: the link goes, not the file */
+  case 35: TR(1, r[0], KEEP_L2S, out); break; /* unlinkat: the link goes, not the file */
   case 34: case 33: TR(1, r[0], 0, out); break;                 /* mkdirat mknodat */
   case 53: TR(1, r[0], 1, out); break;                          /* fchmodat */
   case 88: TR(1, r[0], !(r[3] & 0x100), out); break;           /* utimensat */
   case 36: TR(2, r[1], 0, out); break;                          /* symlinkat: the target text stays */
   case 37: {                                                    /* linkat */
-    force_abs = 1; keep_l2s = 1;
-    TR(1, r[0], !!(r[4] & 0x400), out); keep_l2s = 0;
-    TR(3, r[2], 0, out2); force_abs = 0;
+    TR(1, r[0], !!(r[4] & 0x400) | FORCE_ABS | KEEP_L2S, out);
+    TR(3, r[2], FORCE_ABS, out2);
     long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
     tnum("linkat", n);
     if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
       n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
     r[0] = n; return 1;
   }
-  case 38: case 276: keep_l2s = 1; TR(1, r[0], 0, out); TR(3, r[2], 0, out2); keep_l2s = 0; break; /* renameat renameat2: the names move */
+  case 38: case 276: TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2); break; /* renameat renameat2: the names move */
   case 43: case 45: case 49: case 5: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
   case 78: {                                                    /* readlinkat: strip the root from the answer */
