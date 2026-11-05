@@ -31,10 +31,10 @@ t_true-200() { for i in $(seq 200); do /bin/true; done; }
 t_python-20() { for i in $(seq 20); do python3 -c pass; done; }
 t_node-20() { for i in $(seq 20); do node -e 0; done; }
 t_agent-cli() { for i in 1 2 3 4 5; do claude --version && codex --version; done; }
-t_git-clone() { git clone -q --no-hardlinks $S/ripgrep $W/rg; }
-p_git-status() { git clone -q $S/ripgrep $W/rg; }
+t_git-clone() { git clone -q file://$S/ripgrep $W/rg; }
+p_git-status() { git clone -q file://$S/ripgrep $W/rg; }
 t_git-status() { cd $W/rg && for i in 1 2 3 4 5; do git status; done; }
-p_git-checkout() { git clone -q $S/ripgrep $W/rg; }
+p_git-checkout() { git clone -q file://$S/ripgrep $W/rg; }
 t_git-checkout() { cd $W/rg && git checkout -q 0.10.0 && git checkout -q 14.1.1; }
 t_git-log() { git -C $S/ripgrep log -p; }
 t_firefox() { HOME=$W timeout 120 firefox --headless --screenshot $W/shot.png file://$B/page.html && [ -s $W/shot.png ]; }

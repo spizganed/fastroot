@@ -38,14 +38,14 @@ IFS=, read -ra MODE_LIST <<< "$MODES"
 median() { sort -n | awk '{ a[NR] = $1 } END { if (NR) print a[int((NR + 1) / 2)] }'; }
 sec() { [ -n "$1" ] && awk -v m="$1" 'BEGIN { printf "%.1f s", m / 1000 }' || echo fail; }
 
-printf '| Task | %s |' "${MODE_LIST[@]}"; [ ${#MODE_LIST[@]} = 2 ] && printf ' Speed-up |'; echo
+printf '| Task |'; printf ' %s |' "${MODE_LIST[@]}"; [ ${#MODE_LIST[@]} = 2 ] && printf ' Speed-up |'; echo
 printf '|---|'; printf -- '---:|%.0s' "${MODE_LIST[@]}"; [ ${#MODE_LIST[@]} = 2 ] && printf -- '---:|'; echo
 for task in "$@"; do
   declare -A med=()
   for mode in "${MODE_LIST[@]}"; do
     times=()
     for _ in $(seq "$N"); do
-      ms=$(guest "$mode" bash /root/fr-bench/tasks.sh "$task" 2>>"$OUT.err" | tail -1)
+      ms=$(guest "$mode" bash /root/fr-bench/tasks.sh "$task" 2>>"$OUT.err" | tail -1 || true)
       printf '%s\t%s\t%s\n' "$task" "$mode" "$ms" >> "$OUT"
       [[ $ms =~ ^[0-9]+$ ]] || break
       times+=("$ms")
