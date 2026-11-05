@@ -575,5 +575,8 @@ int fr_hook(long *r, char *scr) {
   }
   case 221: r[0] = do_execve(r, out, out2, rest, lnk); tnum("execve failed", r[0]); return 1;
   }
+  if (fr_trace && (nr == 34 || nr == 56 || nr == 79 || nr == 291 || nr == 48 || nr == 78 || nr == 35 || nr == 276 || nr == 38)) { /* FR_TRACE: run the call here and print its result */
+    long x = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]); tnum("  =", x); r[0] = x; return 1;
+  }
   return 0;
 }

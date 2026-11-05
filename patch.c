@@ -165,7 +165,8 @@ static void patch_obj(struct dl_phdr_info *info) {
 }
 
 static int cb(struct dl_phdr_info *info, size_t size, void *u) {
-  if (strstr(info->dlpi_name, "libc.so") || strstr(info->dlpi_name, "ld-linux")) patch_obj(info);
+  /* The main program too (name ""): Zig and Rust programs such as Bun make raw svc calls of their own. No site: nothing happens. */
+  if (strstr(info->dlpi_name, "libc.so") || strstr(info->dlpi_name, "ld-linux") || !info->dlpi_name[0]) patch_obj(info);
   return 0;
 }
 
