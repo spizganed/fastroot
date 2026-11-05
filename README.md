@@ -76,6 +76,13 @@ A full run with proot takes hours. Results: not run yet.
 
 ## Termux (drop-in proot for proot-distro)
 
+One line, after the public release (it needs `libfastroot.so`, `fastroot-launch` and `fastroot-proot` as release files):
+
+    curl -fsSL https://raw.githubusercontent.com/spizganed/fastroot/main/termux/install.sh | sh
+
+It sets `PD_PROOT_BIN` in `.bashrc` (and fish), so `proot-distro login ubuntu` runs fastroot. `sh install.sh --remove` undoes it.
+A system with no glibc loader (Alpine) goes to the real proot by itself. Tested 2026-11-05 with a local copy of the files.
+
 `termux/fastroot-proot` takes the proot options of proot-distro and runs the command under fastroot. proot-distro picks it with
 `PD_PROOT_BIN`. Put `libfastroot.so` and `fastroot-launch` in `$PREFIX/lib/fastroot`, the script in `$PREFIX/bin`, then:
 

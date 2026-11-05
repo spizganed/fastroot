@@ -5,6 +5,10 @@
 # Options that fastroot does not need are ignored: --kill-on-exit, --link2symlink (fastroot does it always), --sysvipc,
 # -L, -0, --change-id, --root-id, --kernel-release, -p.
 FR=${FASTROOT_DIR:-/data/data/com.termux/files/usr/lib/fastroot}
+# A system with no glibc loader (Alpine: musl) runs under the real proot, with the same options.
+for a in "$@"; do case $a in --rootfs=*) r=${a#*=} ;; esac; done
+prev=; for a in "$@"; do [ "$prev" = -r ] && r=$a; prev=$a; done
+if [ -n "${r:-}" ] && [ ! -e "$r/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" ]; then exec "${PREFIX:-/data/data/com.termux/files/usr}/bin/proot" "$@"; fi
 ROOT= CWD=/root BINDS=
 add_bind() { # proot: "host[:guest]"; fastroot: "guest=host"
   host=${1%%:*}; guest=${1#*:}; [ "$guest" = "$1" ] && guest=$host
