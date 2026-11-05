@@ -503,7 +503,12 @@ int fr_hook(long *r, char *scr) {
   case 56:                                                      /* openat */
     if ((r[2] & 0x404000) == 0x404000) { r[0] = -95; return 1; }   /* O_TMPFILE: Qt then makes a named temp file; linkat of /proc/self/fd/N would make a dangling link */
     TR(1, r[0], !(r[2] & 0x8000), out); break;
-  case 437: TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break; /* openat2 */
+  case 437:                                                     /* openat2 */
+    /* A resolve flag (RESOLVE_BENEATH, RESOLVE_IN_ROOT, ...) keeps the path inside the folder of the dirfd, a host folder already.
+       A translated path is absolute and fails (GNU tar 1.35: "Cannot open: Invalid cross-device link"). So the path stays as it is.
+       Was: ENOSYS; tar has no fallback for it. */
+    if (((uint64_t *)r[2])[2]) break;
+    TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
   case 79: {                                                    /* newfstatat */
     TR(1, r[0], !(r[3] & 0x100), out);
     long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);

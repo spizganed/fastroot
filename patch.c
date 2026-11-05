@@ -38,8 +38,10 @@ static int is_path(long nr) {
 }
 
 // A page range near lo..hi that the "b" of every site reaches.
+// k = 0 first: the gap of page alignment next to the text. Was: k = 1. Bun (a text of 112 MB, data above it) then got its
+// stubs 1 MB below the text, more than 128 MB from its last sites, and the cut branch went into its data (SIGSEGV).
 static uint8_t *alloc_near(uintptr_t lo, uintptr_t hi, size_t len) {
-  for (int k = 1; k < 90; k++) {
+  for (int k = 0; k < 90; k++) {
     uintptr_t c[2] = {((lo - len) & ~0xfffUL) - ((uintptr_t)k << 20), ((hi + 0xfff) & ~0xfffUL) + ((uintptr_t)k << 20)};
     for (int s = 0; s < 2; s++) {
       void *p = mmap((void *)c[s], len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -141,6 +143,14 @@ static void patch_obj(struct dl_phdr_info *info) {
   if (!area) { fprintf(stderr, "fastroot: no memory near libc\n"); return; }
   // The veneer: ldr x16, #8; br x16; the address of fr_common.
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: stubs at %p\n", (void *)area);
+  // A branch reaches 128 MB. A site out of range stays as it is (its call is not translated) and never gets a cut branch.
+  int m = 0, far = 0;
+  for (int i = 0; i < n; i++) {
+    intptr_t d = (intptr_t)(area + 32 + (size_t)m * STUB_SIZE) - (intptr_t)sites[i];
+    if (d >= (1L << 27) - 64 || d <= -(1L << 27) + 64) far++; else sites[m++] = sites[i];
+  }
+  if (far) fprintf(stderr, "fastroot: %s: %d sites out of branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", far);
+  n = m;
   uint32_t *v = (uint32_t *)area;
   v[0] = 0x58000051; v[1] = 0xd61f0220; /* ldr x17, #8; br x17 */
   *(uintptr_t *)(area + 8) = (uintptr_t)fr_common;
