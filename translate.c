@@ -94,6 +94,11 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
         size_t hl = slen(fr_bind_h[i]), tl = slen(p + vl);
         if (hl + tl >= PATHMAX) return -ENAMETOOLONG_;
         mcopy(out, fr_bind_h[i], hl); mcopy(out + hl, p + vl, tl + 1);
+        if (!keep_l2s) { /* a link of --link2symlink as the last name (sem_open links in /dev/shm and opens with O_NOFOLLOW): the file it stands for */
+          long n2 = sc(78, AT_FDCWD, (long)out, (long)lnk, PATHMAX - 1, 0, 0), b2 = n2;
+          while (b2 > 0 && lnk[b2 - 1] != '/') b2--;
+          if (n2 > 0 && lnk[0] == '/' && n2 - b2 > 5 && pre(lnk + b2, ".l2s.")) { lnk[n2] = 0; mcopy(out, lnk, n2 + 1); }
+        }
         return 0;
       }
     }
@@ -263,8 +268,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         const char *lv = r2 == 1 ? iv : out2;
         char *loader = put(&pool, end, lv, slen(lv));
         if (!loader) { ret = -E2BIG_; break; }
-        { /* /proc/self/exe shows the path that the caller gave (a hard link of --link2symlink is a symlink; the name is the best answer) */
-          const char *vp = (const char *)r[0];
+        { /* /proc/self/exe shows the file after its symbolic links (Firefox finds its folder with it); a hard link of --link2symlink keeps its name */
+          const char *vp = real;
           size_t pl = slen(vp);
           if (vp[0] == '/' && pl < PATHMAX && end - pool > (long)pl + 16) {
             char *ev = pool; mcopy(ev, "FR_EXE=", 7); mcopy(ev + 7, vp, pl + 1);
