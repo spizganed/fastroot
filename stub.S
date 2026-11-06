@@ -1,4 +1,4 @@
-// fastroot: the stub template and the common handler. Licence: AGPL-3.0-or-later.
+// fastroot: the stub template and the common handler. Licence: Apache-2.0.
 //
 // One stub for each patched site. The site becomes "b stub". The stub keeps the return address in x16 (no stack: a program
 // can share its stack with a child, for example vfork through clone, and a frame on it would break), calls fr_common through

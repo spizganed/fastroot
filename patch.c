@@ -1,5 +1,5 @@
 // fastroot patcher: an LD_PRELOAD shim. At load time it patches the path syscall sites of libc: each
-// "svc #0" with a known path syscall number becomes "b stub". The stub calls fr_hook. Licence: AGPL-3.0-or-later.
+// "svc #0" with a known path syscall number becomes "b stub". The stub calls fr_hook. Licence: Apache-2.0.
 #define _GNU_SOURCE
 #include <link.h>
 #include <signal.h>

@@ -1,4 +1,4 @@
-// fastroot: find the syscall number of a "svc #0" site in aarch64 code. Licence: AGPL-3.0-or-later.
+// fastroot: find the syscall number of a "svc #0" site in aarch64 code. Licence: Apache-2.0.
 #include <stddef.h>
 #include <stdint.h>
 

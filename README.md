@@ -1,6 +1,6 @@
 # fastroot
 
-Private repo. The license is not decided yet: the source headers say AGPL-3.0-or-later for now. Decide it before this repo goes public.
+Private repo until the public release of MeowTTY. License: Apache-2.0 (`LICENSE`). A copy keeps the `NOTICE` file and the credit; a fork has its own name.
 The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
 
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".

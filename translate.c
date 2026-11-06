@@ -1,5 +1,5 @@
 // fastroot translator: fr_hook rewrites the path arguments of the syscalls so that the program sees FR_ROOT as "/".
-// The hook resolves symbolic links itself (an absolute link must stay inside the root). Licence: AGPL-3.0-or-later.
+// The hook resolves symbolic links itself (an absolute link must stay inside the root). Licence: Apache-2.0.
 // Built with -fno-builtin: no libc call in this file (see sys.h).
 #include <stddef.h>
 #include <stdint.h>

@@ -1,7 +1,7 @@
 // fastroot launcher: runs a loader (ld.so, a static-PIE ELF) without execve of its file. Usage: launch <ld.so> <args...>.
 // An app may not execve a file of its data folder (SELinux), but it may map it with PROT_EXEC. The launcher lives in the
 // native library folder of the app, where execve is allowed. It maps the loader, builds the stack as the kernel does for
-// "ld.so args" and jumps to the entry. No libc. Licence: AGPL-3.0-or-later.
+// "ld.so args" and jumps to the entry. No libc. Licence: Apache-2.0.
 // "launch --static <program> <argv0> <args>": a static program (Go, busybox) has no loader. The launcher maps it, patches its
 // syscall sites (static.c) and jumps to its entry.
 typedef unsigned long u64;

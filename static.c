@@ -1,4 +1,4 @@
-// fastroot: what the launcher needs to run a static program (Go, busybox). No libc. Licence: AGPL-3.0-or-later.
+// fastroot: what the launcher needs to run a static program (Go, busybox). No libc. Licence: Apache-2.0.
 // A static program has no loader and no LD_PRELOAD shim. So the launcher maps it, patches its "svc #0" sites in memory
 // (as patch.c does for libc) and runs it. fr_static_setup reads the environment like the shim does; fr_patch_text patches.
 #include <stddef.h>
