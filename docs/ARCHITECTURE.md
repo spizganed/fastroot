@@ -45,3 +45,6 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   so programs fall back as they do under proot.
 - **proot stays.** A system with no glibc loader (Alpine) and a call with extra binds use proot. In MeowTTY the switch
   is Settings, Linux systems, "Fast files (fastroot)".
+- **Thread `exit` (93) is not hooked.** A musl thread ends in `__unmapself`: `munmap` of its own stack, then `exit`. A hook frame for that
+  `exit` lands on the freed stack and the program dies with SIGSEGV (Codex, on the first thread that ended). Was: 93 and 94 hooked for the trace.
+  Is: only 94 (`exit_group`, a thread has no problem there).
