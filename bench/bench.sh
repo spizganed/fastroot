@@ -33,6 +33,10 @@ if [ "${1:-}" = setup ]; then guest fastroot bash /root/fr-bench/setup.sh; exit;
 [ $# -gt 0 ] || set -- $(guest fastroot bash /root/fr-bench/tasks.sh list)
 mkdir -p "$HERE/results"
 OUT=$HERE/results/$(date +%Y-%m-%d-%H%M).tsv
+# The conditions of the run, next to the numbers: a video or a build in the background changes them.
+{ date; echo "front: $(adb shell dumpsys activity activities | grep -m1 topResumedActivity | tr -d '\r')"
+  adb shell cat /proc/meminfo | head -3 | tr -d '\r'; adb shell dumpsys battery | grep -E 'level|temperature|status' | tr -d '\r'
+  echo "fastroot: $(git -C "$HERE" log -1 --format=%h 2>/dev/null)"; } > "${OUT%.tsv}.conditions" 2>/dev/null || true
 IFS=, read -ra MODE_LIST <<< "$MODES"
 
 median() { sort -n | awk '{ a[NR] = $1 } END { if (NR) print a[int((NR + 1) / 2)] }'; }
