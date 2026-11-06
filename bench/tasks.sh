@@ -37,7 +37,7 @@ t_git-status() { cd $W/rg && for i in 1 2 3 4 5; do git status; done; }
 p_git-checkout() { git clone -q file://$S/ripgrep $W/rg; }
 t_git-checkout() { cd $W/rg && git checkout -q 0.10.0 && git checkout -q 14.1.1; }
 t_git-log() { git -C $S/ripgrep log -p; }
-t_firefox() { HOME=$W timeout 120 firefox --headless --screenshot $W/shot.png file://$B/page.html && [ -s $W/shot.png ]; }
+t_firefox() { MOZ_SHM_NO_SEALS=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1 HOME=$W timeout 120 firefox --headless --screenshot $W/shot.png file://$B/page.html && [ -s $W/shot.png ]; }
 t_ffmpeg() { ffmpeg -v error -f lavfi -i testsrc=duration=10:size=1280x720:rate=30 -c:v mpeg4 -f null -; }
 p_c-lua() { cp -a $S/lua/. $W/; }
 t_c-lua() { make -C $W -j8 linux; }

@@ -77,7 +77,7 @@ Run it only when the phone is free: the builds use all cores, and Gradle uses up
 ### Results (preliminary, 2026-11-06)
 
 Nothing Phone 3a, MeowTTY Dev app, Ubuntu 26.04, fastroot at the commit `6539f6d` or the commit before it (see below). The median of 3 runs for each task (the Gradle
-build of MeowTTY: 1 run). Raw runs: `bench/data/2026-11-06-preliminary.tsv`.
+build of MeowTTY: 1 run; Firefox: with the variables below). Raw runs: `bench/data/2026-11-06-preliminary.tsv`.
 
 **These numbers are preliminary.** A video played on the phone during the whole run and other apps ran in the background, so each
 time can be off by some percent. Trust the large ratios (file work, git, packages). A ratio between 0.8x and 1.3x is inside the noise.
@@ -101,7 +101,7 @@ The tasks from tree to ffmpeg (except npm-ci) ran with the shim of the commit `1
 | git-status | 1.2 s | 321 ms | 3.6x |
 | git-checkout | 1.7 s | 215 ms | 7.8x |
 | git-log | 2.4 s | 734 ms | 3.3x |
-| firefox | fail | fail |  |
+| firefox | 3.6 s | 1.6 s | 2.2x |
 | ffmpeg | 2.4 s | 2.0 s | 1.2x |
 | c-lua | 6.3 s | 4.6 s | 1.4x |
 | c-sqlite | 182.1 s | 163.5 s | 1.1x |
@@ -119,8 +119,9 @@ How to read it:
 - **Compilers hide the gain** (C, C++, Rust, the Gradle build, about 1.0x to 1.4x): their time is the CPU, not the file calls.
 - **Starting programs is the weak point**: `/bin/true` 200 times 0.9x, an agent CLI start 0.5x (fastroot is slower). The launcher and
   the patch of each new program cost time on every `exec`. This is the first speed target.
-- **Firefox fails in both modes.** Under proot it crashes (signal 11, "Shared memory PlatformHandle is not safe to map"). Under
-  fastroot the cause is not found yet.
+- **Firefox needs two settings.** Android's SELinux denies reopening a memfd through `/proc/self/fd`, so Firefox 157 and later crash their
+  content processes with "Shared memory PlatformHandle is not safe to map" (proot and fastroot alike). With `MOZ_SHM_NO_SEALS=1` and the
+  `MOZ_DISABLE_*_SANDBOX` variables, the headless screenshot works: proot 3.6 s, fastroot 1.6 s. The benchmark sets them; the desktop does too.
 - `c-lua`, `c-sqlite` and all other build tasks failed under fastroot before `6539f6d`: `cp -a folder/.` printed an error
   (the xattr calls of the `l` family were not hooked). The benchmark found it.
 
