@@ -105,7 +105,7 @@ check agentd - 'node -e "const W=require(\"/opt/meowtty/agentd/node_modules/ws\"
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'
 check syncthing syncthing 'syncthing --version' 'syncthing'
-check syncthing-gui syncthing 'syncthing --no-browser --home "$W/st" --gui-address 127.0.0.1:28998 >/dev/null 2>&1 & p=$!; sleep 12; curl -s -o /dev/null -w "gui=%{http_code}" http://127.0.0.1:28998/; kill $p' 'gui=200'
+check syncthing-gui syncthing 'syncthing --no-browser --home "$W/st" --gui-address 127.0.0.1:28998 >/dev/null 2>&1 & p=$!; for i in 1 2 3 4 5 6 7 8; do sleep 5; c=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:28998/); [ "$c" = 200 ] && break; done; echo "gui=$c"; kill $p' 'gui=200'
 
 cd / && rm -rf "$W"
 printf '%s passed, %s failed\n' "$pass" "$fail"
