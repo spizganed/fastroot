@@ -165,15 +165,22 @@ static void patch_obj(struct dl_phdr_info *info) {
   __builtin___clear_cache((char *)area, (char *)area + len);
   // SELinux of an app does not allow a modified page of a file mapping to become executable again. So the patch goes into an
   // anonymous copy of the text, and mremap puts the copy over the original. All raw svc: libc is not usable in between.
-  uintptr_t p0 = lo & ~0xfffUL, p1 = (hi + 0xfff) & ~0xfffUL;
-  size_t tl = p1 - p0;
-  long t = raw_sc(222, 0, tl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (t < 0 && t > -4096) { dbg("no memory for the text copy\n"); return; }
-  memcpy((void *)t, (void *)p0, tl);
-  for (int i = 0; i < n; i++) *(uint32_t *)(t + ((uintptr_t)sites[i] - p0)) = br(0x14000000, sites[i], area + 32 + (size_t)i * STUB_SIZE);
-  if (raw_mprotect((void *)t, tl, PROT_READ | PROT_EXEC)) { dbg("copy rx failed\n"); return; }
-  __builtin___clear_cache((char *)t, (char *)t + tl);
-  if (raw_sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, p0, 0) != (long)p0) { dbg("mremap failed\n"); return; }
+  // Only the pages that hold a site are copied: Bun (claude) has a text of 337 MB and a few thousand sites, so copying all of it cost
+  // about 200 ms and 337 MB of memory for each start. Neighbour pages go into one run, and the copy of a run goes over the original.
+  for (int i = 0; i < n;) {
+    uintptr_t a = (uintptr_t)sites[i] & ~0xfffUL, e = a + 0x1000;
+    int j = i + 1;
+    while (j < n && ((uintptr_t)sites[j] & ~0xfffUL) <= e) { e = ((uintptr_t)sites[j] & ~0xfffUL) + 0x1000; j++; }
+    size_t tl = e - a;
+    long t = raw_sc(222, 0, tl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (t < 0 && t > -4096) { dbg("no memory for the text copy\n"); return; }
+    memcpy((void *)t, (void *)a, tl);
+    for (int k = i; k < j; k++) *(uint32_t *)(t + ((uintptr_t)sites[k] - a)) = br(0x14000000, sites[k], area + 32 + (size_t)k * STUB_SIZE);
+    if (raw_mprotect((void *)t, tl, PROT_READ | PROT_EXEC)) { dbg("copy rx failed\n"); return; }
+    __builtin___clear_cache((char *)t, (char *)t + tl);
+    if (raw_sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) { dbg("mremap failed\n"); return; }
+    i = j;
+  }
   patched += n;
 }
 

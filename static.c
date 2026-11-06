@@ -113,7 +113,7 @@ static u64 area_below(u64 lo, u64 len) {
 static u32 *sites[MAXSITES];
 static u64 stub_of[MAXSITES];
 
-// The text [lo, hi) is writable. Each path call (or a call with an unknown number) becomes "b stub". Returns the number of
+// The text [lo, hi) is mapped read-only and executable. Each path call (or a call with an unknown number) becomes "b stub". Returns the number of
 // sites patched. A site that no stub area reaches stays as it is (FR_DEBUG tells how many).
 int fr_patch_text(u64 lo, u64 hi) {
   u32 *code = (u32 *)lo;
@@ -155,9 +155,25 @@ int fr_patch_text(u64 lo, u64 hi) {
     if (sc(226, ar[w], len, 5 /* R|X */, 0, 0, 0)) return -1;
     flush(ar[w], len);
   }
+  // The text is mapped from the file (read-only). A page that holds a patched site is copied into anonymous memory, patched there,
+  // and mapped over the file page: SELinux of an app does not let a file page that was written become executable. Only these pages
+  // are copied: Codex has a text of 260 MB and a few thousand sites. Neighbour pages go into one run.
   int done = 0;
-  for (int i = 0; i < n; i++) if (stub_of[i]) { *sites[i] = br(0x14000000, sites[i], (u32 *)stub_of[i]); done++; }
-  flush(lo, hi - lo);
+  for (int i = 0; i < n;) {
+    if (!stub_of[i]) { i++; continue; }
+    u64 a = (u64)sites[i] & ~0xfffUL, e = a + 0x1000;
+    int j = i + 1;
+    while (j < n && ((u64)sites[j] & ~0xfffUL) <= e) { if (stub_of[j]) e = ((u64)sites[j] & ~0xfffUL) + 0x1000; j++; }
+    u64 tl = e - a;
+    long t = sc(222, 0, tl, 3 /* R|W */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (t < 0 && t > -4096) return -1;
+    for (u64 k = 0; k < tl / 8; k++) ((u64 *)t)[k] = ((u64 *)a)[k];
+    for (int k = i; k < j; k++) if (stub_of[k] && (u64)sites[k] < e) { *(u32 *)(t + ((u64)sites[k] - a)) = br(0x14000000, sites[k], (u32 *)stub_of[k]); done++; }
+    if (sc(226, t, tl, 5 /* R|X */, 0, 0, 0)) return -1;
+    flush(t, tl);
+    if (sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) return -1;
+    i = j;
+  }
   if (far && dbg) { char m[64] = "launch: sites out of reach: "; u64 k = 28; int v = far; char d[12]; int dn = 0; do { d[dn++] = '0' + v % 10; v /= 10; } while (v); while (dn) m[k++] = d[--dn]; m[k++] = '\n'; sc(64, 2, (long)m, k, 0, 0, 0); }
   return done;
 }

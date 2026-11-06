@@ -108,16 +108,15 @@ void start_c(u64 *sp) {
     if (m < 0 && m > -4096) die("launch: no address space\n");
     base = (((u64)m + al - 1) & ~(al - 1)) - lo;
   }
-  u64 tx_lo[8], tx_hi[8], tx_a[8], tx_len[8]; int tx_prot[8], ntx = 0; /* the executable segments of a static program */
+  u64 tx_lo[8], tx_hi[8]; int ntx = 0; /* the executable segments of a static program */
   for (int i = 0; i < eh->phnum; i++) {
     if (ph[i].type != 1) continue;
     int prot = (ph[i].flags & 4 ? PROT_R : 0) | (ph[i].flags & 2 ? PROT_W : 0) | (ph[i].flags & 1 ? PROT_X : 0);
     u64 a = base + (ph[i].vaddr & ~(PAGE - 1)), off = ph[i].offset & ~(PAGE - 1), len = ph[i].filesz + (ph[i].vaddr & (PAGE - 1));
-    if (is_static && (ph[i].flags & 1) && ntx < 8) { /* a page of a file that the program may not execute after a write: anonymous memory, then the bytes */
-      u64 top = (base + ph[i].vaddr + ph[i].memsz + PAGE - 1) & ~(PAGE - 1);
-      if ((u64)sc(222, a, top - a, PROT_R | PROT_W, 0x32 /* PRIVATE|FIXED|ANON */, -1, 0) != a) die("launch: mmap failed\n");
-      if (sc(67, fd, base + ph[i].vaddr, ph[i].filesz, ph[i].offset, 0, 0) < (long)ph[i].filesz) die("launch: short read of a segment\n");
-      tx_lo[ntx] = base + ph[i].vaddr; tx_hi[ntx] = base + ph[i].vaddr + ph[i].filesz; tx_a[ntx] = a; tx_len[ntx] = top - a; tx_prot[ntx] = prot; ntx++;
+    if (is_static && (ph[i].flags & 1) && !(ph[i].flags & 2) && ph[i].memsz == ph[i].filesz && ntx < 8) {
+      /* The text of a static program: mapped from the file; fr_patch_text copies only the pages with a site (static.c). */
+      if (sc(222, a, len, prot, 0x12 /* PRIVATE|FIXED */, fd, off) != (long)a) die("launch: mmap failed\n");
+      tx_lo[ntx] = base + ph[i].vaddr; tx_hi[ntx] = base + ph[i].vaddr + ph[i].filesz; ntx++;
       continue;
     }
     if (len && (u64)sc(222, a, len, prot, 0x12 /* PRIVATE|FIXED */, fd, off) != a) die("launch: mmap failed\n");
@@ -130,7 +129,6 @@ void start_c(u64 *sp) {
   sc(57, fd, 0, 0, 0, 0, 0);
   for (int i = 0; i < ntx; i++) { /* all segments are mapped: the stubs go next to the text, not over a segment */
     if (fr_patch_text(tx_lo[i], tx_hi[i]) < 0) die("launch: cannot patch the program\n");
-    if (sc(226, tx_a[i], tx_len[i], tx_prot[i], 0, 0, 0)) die("launch: mprotect failed\n");
   }
   /* The new stack goes below this one: argc, argv, env, auxv with the entries of the program (or its loader). */
   u64 na = 0; while (aux[2 * na]) na++;
