@@ -14,7 +14,8 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
     anonymous memory, and `mremap` puts it over the original pages.
   - `translate.c`: `fr_hook`, called by the stub. It rewrites path arguments (the root prefix, links resolved inside
     the root, `..` clamped at the root), and runs `execve` through the loader. It also fakes what an app cannot see:
-    the root user, `/proc/stat` and friends, a NETLINK_ROUTE socket, link2symlink hard links, binds.
+    the root user, `/proc/stat` and friends, a NETLINK_ROUTE socket, link2symlink hard links, binds. A bind whose folder
+    the root lacks is added to the listing of its parent (`getdents64`) and found by a lookup with a directory fd (`bind_by_name`).
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.
 - `compat.sh`: 49 programs to run under fastroot. `bench/`: fastroot against proot, 29 tasks.
 - Debug: `probe.c` lists the calls that the app filter blocks. `t*.c` are small tests.

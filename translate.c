@@ -123,6 +123,37 @@ static void tnum(const char *tag, long v) { /* FR_TRACE: print a tag and a numbe
 #define FORCE_ABS 2 /* set by link: no "leave it as it is" for a relative path */
 #define KEEP_L2S 4  /* set by execve, unlink, rename, link: stop at a --link2symlink link (the name, not the file it stands for) */
 
+/* "/proc/self/fd/N" for a directory fd, "/proc/self/cwd" for AT_FDCWD: where the kernel says that directory is. */
+static void fdlink(char *b, long dfd) {
+  if (dfd == AT_FDCWD) { mcopy(b, "/proc/self/cwd", 15); return; }
+  mcopy(b, "/proc/self/fd/", 14);
+  size_t k = 14; char d[12]; int dn = 0; long v = dfd;
+  do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+  while (dn) b[k++] = d[--dn];
+  b[k] = 0;
+}
+/* The bind that a plain relative name (no slash before the end of its first part) names, when dfd is the folder that holds
+   the bind: find, ls -l and rm look names up with fstatat(dirfd, "name"), not with the whole path. -1: none. */
+static int bind_by_name(long dfd, const char *p, char *rest, char *lnk) {
+  const char *q = p; while (*q && *q != '/') q++;
+  size_t cl = q - p;
+  for (int i = 0; i < fr_nbind; i++) {
+    const char *v = fr_bind_v[i]; size_t vl = slen(v);
+    while (vl > 1 && v[vl - 1] == '/') vl--;
+    size_t base = vl; while (base > 0 && v[base - 1] != '/') base--;
+    if (vl - base != cl || cl == 0) continue;
+    size_t j = 0; while (j < cl && v[base + j] == p[j]) j++;
+    if (j != cl) continue;
+    size_t pl = base > 1 ? base - 1 : 0;                               /* the parent of the bind in the root */
+    fdlink(rest, dfd);
+    long n = sc(78, AT_FDCWD, (long)rest, (long)lnk, PATHMAX - 1, 0, 0);
+    if (n < 0 || (size_t)n != fr_rootlen + pl || !pre(lnk, fr_root)) continue;
+    size_t k = 0; while (k < pl && lnk[fr_rootlen + k] == v[k]) k++;
+    if (k == pl) return i;
+  }
+  return -1;
+}
+
 // 0: out holds the real path. 1: leave the path as it is. < 0: -errno.
 static long resolve(long dfd, const char *p, int follow, char *out, char *rest, char *lnk) {
   const int force_abs = follow & FORCE_ABS, keep_l2s = follow & KEEP_L2S;
@@ -130,6 +161,16 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
   size_t len;
   dfd = (int)dfd; /* a 32-bit value in a register can be zero-extended */
   if (!*p) return 1;
+  if (fr_nbind && p[0] != '/' && p[0] != '.') {
+    int bi = bind_by_name(dfd, p, rest, lnk);
+    if (bi >= 0) {
+      const char *q = p; while (*q && *q != '/') q++;
+      size_t hl = slen(fr_bind_h[bi]), tl = slen(q);
+      if (hl + tl >= PATHMAX) return -ENAMETOOLONG_;
+      mcopy(out, fr_bind_h[bi], hl); mcopy(out + hl, q, tl + 1);
+      return 0;
+    }
+  }
   if (!force_abs && p[0] != '/' && p[0] != '.') { /* fast path: one plain name. If it is no link, the kernel can resolve it as it is. */
     const char *q = p; while (*q && *q != '/') q++;
     if (!*q) {
@@ -514,6 +555,43 @@ int fr_hook(long *r, char *scr) {
   case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
   case 54: r[0] = 0; return 1;                                    /* fchownat: no change; the root user owns all */
   case 55: r[0] = 0; return 1;                                    /* fchown */
+  case 61: {                                                      /* getdents64 */
+    /* A bind whose folder is not in the root (/system, /data/app) is not in the listing of its parent. proot shows it, so
+       does fastroot: at the end of a listing, one entry for each such bind. dents_done keeps "added" for each fd until the
+       next listing starts (a listing starts with data: "." and ".."). */
+    static unsigned char dents_done[1024];
+    long fd = r[0], n = sc(61, fd, r[1], r[2], 0, 0, 0);
+    if (!fr_nbind || fd < 0 || fd >= 1024) { r[0] = n; return 1; }
+    if (n != 0) { if (n > 0) dents_done[fd] = 0; r[0] = n; return 1; }
+    if (dents_done[fd]) { r[0] = 0; return 1; }
+    char *link = out2; fdlink(link, fd);
+    long m = sc(78, AT_FDCWD, (long)link, (long)lnk, PATHMAX - 1, 0, 0);
+    if (m <= 0) { r[0] = 0; return 1; }
+    lnk[m] = 0;
+    long used = 0, cap = r[2];
+    for (int i = 0; i < fr_nbind; i++) {
+      const char *v = fr_bind_v[i]; size_t vl = slen(v), cut = vl;
+      while (cut > 1 && v[cut - 1] == '/') cut--;
+      size_t base = cut; while (base > 0 && v[base - 1] != '/') base--;
+      if (base >= cut) continue;
+      size_t pl = base > 1 ? base - 1 : 0;                         /* the parent without its last slash: "" for "/" */
+      mcopy(out, fr_root, fr_rootlen); mcopy(out + fr_rootlen, v, pl); out[fr_rootlen + pl] = 0;
+      size_t dl = slen(out); /* the real path of the parent */
+      if ((size_t)m != dl || !pre(lnk, out)) continue;             /* this fd is not that folder */
+      mcopy(out, fr_root, fr_rootlen); mcopy(out + fr_rootlen, v, cut); out[fr_rootlen + cut] = 0;
+      if (sc(79, AT_FDCWD, (long)out, (long)rest, 0, 0, 0) == 0) continue; /* the root has it: the kernel listed it */
+      size_t nl = cut - base, rl = (19 + nl + 1 + 7) & ~7UL;
+      if (used + (long)rl > cap) break;
+      unsigned char *e = (unsigned char *)r[1] + used;
+      for (size_t j = 0; j < rl; j++) e[j] = 0;
+      e[0] = 1; e[8] = 0xff; e[9] = 0xff; e[10] = 0xff; e[11] = 0x7f;  /* d_ino 1, d_off high */
+      e[16] = rl; e[17] = rl >> 8; e[18] = 4;                          /* d_reclen, DT_DIR */
+      mcopy((char *)e + 19, v + base, nl);
+      used += rl;
+    }
+    dents_done[fd] = 1;
+    r[0] = used; return 1;
+  }
   case 80: {                                                      /* fstat */
     long n = sc(80, r[0], r[1], 0, 0, 0, 0);
     if (n == 0) fake_owner((uint32_t *)((char *)r[1] + 24));
