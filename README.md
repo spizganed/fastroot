@@ -5,7 +5,7 @@ The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
 
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".
 
-Status (2026-11-06): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 49 programs; all pass in the Dev app. `docs/ARCHITECTURE.md` has the parts and the reasons.
+Status (2026-11-06): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 50 checks; all pass in the Dev app (Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons.
 Speed on 75 378 files: `find` 0.16 to 0.37 s (native 0.36 s), `du` 0.44 s (native 0.26 s).
 
 ## How it works
@@ -14,7 +14,7 @@ Speed on 75 378 files: `find` 0.16 to 0.37 s (native 0.36 s), `du` 0.44 s (nativ
   The scan reads `mov x8, #nr` before each site. No table for each glibc version is needed.
 - The patched site jumps to a stub. The stub calls `fr_hook` (`translate.c`). The hook rewrites the path argument: root prefix, symbolic links resolved inside the root, `..` clamped at the root.
 - `execve` runs the loader of the root (`ld.so --library-path ... --preload shim program`). The kernel would look for the loader outside the root. Scripts (`#!`) are handled in the hook.
-- The patch goes into an anonymous copy of the text, and `mremap` puts it over libc. SELinux of an app does not allow a modified file page to become executable again.
+- A page that holds a site is copied into anonymous memory, patched there, and `mremap` puts it over the original page (only these pages: a text of 337 MB with a few thousand sites copies a few MB). SELinux of an app does not allow a modified file page to become executable again.
 - Links of `--link2symlink` (`.l2s.NAME`) look like files: no `readlink`, `lstat` follows them.
 - `/proc/self/exe` shows the path that the caller gave to `execve`, not the loader.
 

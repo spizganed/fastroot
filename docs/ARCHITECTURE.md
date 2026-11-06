@@ -7,17 +7,17 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 
 - `launch.c`, built as `fastroot-launch` (`libfastroot-launch.so` in the app): the launcher. It has no libc. It maps the
   loader of the root (`ld.so`), builds the stack as the kernel does, and jumps to the entry.
-  `launch --static <program>` maps a static program (Go, busybox) and patches it (`static.c`).
+  `launch --static <program>` maps a static program (Go, busybox, Codex) from its file and patches it (`static.c`).
 - `libfastroot.so`: the shim. The loader preloads it into each program (`--preload`).
   - `scan.c`, `scan.h`: find the `svc #0` sites and the `mov x8, #nr` before each one.
-  - `patch.c`, `stub.S`: put a branch to a stub at each site that makes a path call. The patched text goes into
-    anonymous memory, and `mremap` puts it over the original pages.
+  - `patch.c`, `stub.S`: put a branch to a stub at each site that makes a path call. A page with a site is copied into
+    anonymous memory, patched there, and `mremap` puts it over the original page. Only these pages are copied.
   - `translate.c`: `fr_hook`, called by the stub. It rewrites path arguments (the root prefix, links resolved inside
     the root, `..` clamped at the root), and runs `execve` through the loader. It also fakes what an app cannot see:
     the root user, `/proc/stat` and friends, a NETLINK_ROUTE socket, link2symlink hard links, binds. A bind whose folder
     the root lacks is added to the listing of its parent (`getdents64`) and found by a lookup with a directory fd (`bind_by_name`).
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh`: 49 programs to run under fastroot. `bench/`: fastroot against proot, 29 tasks.
+- `compat.sh`: 50 checks to run under fastroot. `bench/`: fastroot against proot, 28 tasks (`merge.py` makes the table, `data/` keeps the raw runs).
 - Debug: `probe.c` lists the calls that the app filter blocks. `t*.c` are small tests.
 
 ## Main flow
@@ -37,7 +37,8 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   about as fast as proot.
 - **A scan, not a table.** The `mov x8, #nr` before a site gives the call number. One build works for each glibc
   version.
-- **Anonymous text and `mremap`.** SELinux of an app does not let a changed file page become executable again.
+- **Anonymous copy of a page and `mremap`.** SELinux of an app does not let a changed file page become executable again.
+  Was: a copy of the whole text at each start (337 MB for Bun, 260 MB for Codex: about 200 ms). Is: a copy of the pages with a site only.
 - **A launcher in the native library folder.** An app cannot `execve` a file of its data folder, but it can `execve`
   a file of its native library folder and map a data file with `PROT_EXEC`.
 - **ENOSYS, not SIGSYS.** The seccomp filter of an app kills a blocked call. The launcher and the shim answer ENOSYS,
