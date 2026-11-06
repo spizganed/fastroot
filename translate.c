@@ -520,7 +520,7 @@ int fr_hook(long *r, char *scr) {
     while (dn) m[k++] = d[--dn];
     m[k++] = ' ';
     int pathcall = nr == 56 || nr == 79 || nr == 78 || nr == 48 || nr == 291 || nr == 439 || nr == 437 || nr == 35 || nr == 34 || nr == 33 || nr == 53 || nr == 88 || nr == 37 || nr == 38 || nr == 276 || nr == 36 || nr == 5 || nr == 8 || nr == 11 || nr == 14 || nr == 43 || nr == 45 || nr == 49 || nr == 221 || nr == 27;
-    int ai = nr == 36 ? 2 : (nr == 5 || nr == 8 || nr == 11 || nr == 14 || nr == 43 || nr == 45 || nr == 49 || nr == 17 || nr == 221) ? 0 : 1;
+    int ai = nr == 36 ? 2 : (nr == 5 || nr == 6 || nr == 8 || nr == 9 || nr == 11 || nr == 12 || nr == 14 || nr == 15 || nr == 43 || nr == 45 || nr == 49 || nr == 17 || nr == 221) ? 0 : 1;
     const char *pp = !pathcall ? 0 : (const char *)r[ai];
     for (int i = 0; pp && i < 500 && pp[i]; i++) m[k++] = pp[i];
     m[k++] = '\n';
@@ -636,6 +636,7 @@ int fr_hook(long *r, char *scr) {
   }
   case 38: case 276: TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2); break; /* renameat renameat2: the names move */
   case 43: case 45: case 49: case 5: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
+  case 6: case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); break; /* lsetxattr lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
   case 78: {                                                    /* readlinkat: strip the root from the answer */
     if (fr_exe[0] && r[1] && self_exe((const char *)r[1])) {
