@@ -91,6 +91,6 @@ A system with no glibc loader (Alpine) goes to the real proot by itself. Tested 
 Tested 2026-11-05: Termux 0.118.3 (GitHub build), proot-distro 5.10.3, Ubuntu 26.04. Same container, same data in both modes:
 `du -sh /usr` (1.3 GB) proot 4.16 s, fastroot 0.065 s (64x); `ls -lR /usr/share` proot 8.98 s, fastroot 0.28 s (32x);
 200 starts of `/bin/true` proot 2.45 s, fastroot 2.37 s.
-Only glibc systems work (no Alpine). A bind whose folder is not in the rootfs (`/system`, `/data/app`) works for its path and shows in `ls` of its parent
+Only glibc systems work (Debian, Ubuntu and Fedora; no Alpine). Fedora has its loader in `usr/lib` and its libraries in `usr/lib64`: `Userland.loader()` finds both (2026-11-06; compat.sh in Fedora 45: 32 pass, 16 skip, and 2 fail with proot too: no agentd there). A bind whose folder is not in the rootfs (`/system`, `/data/app`) works for its path and shows in `ls` of its parent
 (Was: not listed. Is: `getdents64` adds it at the end of the listing, and `fstatat(dirfd, "name")` finds it; tested 2026-11-06 with `ls`, `find`, `ls -l`).
 proot-distro passes about 30 binds: the limit is 48 (was 16).

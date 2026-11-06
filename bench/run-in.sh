@@ -16,10 +16,13 @@ if [ "$MODE" = proot ]; then
     -b /dev/urandom:/dev/random -b /proc/self/fd:/dev/fd -b $F/shm:/dev/shm $PB \
     /usr/bin/env -i $E bash -c "$*"
 fi
-L=$R/usr/lib/aarch64-linux-gnu:$R/usr/lib
-for d in $R/usr/lib/aarch64-linux-gnu/*/; do ls $d | grep -q '^lib.*\.so' && L=$L:${d%/}; done
+# The loader and the library folders as Userland.kt finds them: Debian and Ubuntu, or Fedora (usr/lib64).
+LD=; for l in usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 usr/lib/ld-linux-aarch64.so.1 usr/lib64/ld-linux-aarch64.so.1; do [ -e $R/$l ] && { LD=$R/$l; break; }; done
+MAIN=; for l in usr/lib/aarch64-linux-gnu usr/lib64 usr/lib; do [ -d $R/$l ] && MAIN="$MAIN:$R/$l"; done
+MAIN=${MAIN#:}; L=$MAIN
+for d in ${MAIN%%:*}/*/; do ls $d | grep -q '^lib.*\.so' && L=$L:${d%/}; done
 cd $R/root && exec env -u LD_LIBRARY_PATH FR_ROOT=$R FR_SHIM=$SHIM FR_LIBPATH=$L \
   "FR_BINDS=/dev/shm=$F/shm;/dev/fd=/proc/self/fd;/dev/stdin=/proc/self/fd/0;/dev/stdout=/proc/self/fd/1;/dev/stderr=/proc/self/fd/2$FB" \
   FR_LAUNCH=$N/libfastroot-launch.so FR_EXE=/usr/bin/env \
-  $N/libfastroot-launch.so $R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 --library-path $L --preload $SHIM \
+  $N/libfastroot-launch.so $LD --library-path $L --preload $SHIM \
   $R/usr/bin/env -i $E bash -c "$*"
