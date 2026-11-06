@@ -5,7 +5,7 @@ The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
 
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".
 
-Status (2026-11-04): spike. In the Dev app (Ubuntu 26.04) it runs bash, coreutils, git, python3, node, gcc, curl (HTTPS) and `apt-get`.
+Status (2026-11-06): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 49 programs; all pass in the Dev app. `docs/ARCHITECTURE.md` has the parts and the reasons.
 Speed on 75 378 files: `find` 0.16 to 0.37 s (native 0.36 s), `du` 0.44 s (native 0.26 s).
 
 ## How it works
@@ -59,7 +59,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.
 - Tested 2026-11-05 in the Dev app (Ubuntu 26.04, a copy of the main system): Syncthing (GUI, relay, folder scan and file watcher), tailscaled with headscale as the control server (two nodes, direct ping 2 ms, Tailscale SSH with and without a pty), headscale itself. compat.sh on Debian 13: 34 pass.
 - Not tested: the desktop under load, Fedora, Alpine, the speed of a real agent session.
-- The app switch is a file (`files/fastroot-on`). A Settings switch and a decision to make it the default come after more tests.
+- The app switch is the file `files/fastroot-on`, set by the Settings switch. It is off by default; the default is decided after more use.
 
 ## Benchmarks (bench/)
 
@@ -72,7 +72,7 @@ and builds in C, C++, Rust, Go, Java, TypeScript, Python, C# and Kotlin/Android.
 3. `-s libfastroot.so` tests a new build of the shim without an app build.
 
 Run it only when the phone is free: the builds use all cores, and Gradle uses up to 1 GB.
-A full run with proot takes hours. Results: not run yet.
+A full run with proot takes hours. First results (1 run, not the full table): find 19x, du 94x, python3 start 2.2x, node start 1.3x, 200 x `/bin/true` 0.9x.
 
 ## Termux (drop-in proot for proot-distro)
 
