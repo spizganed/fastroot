@@ -18,6 +18,10 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
     the root lacks is added to the listing of its parent (`getdents64`) and found by a lookup with a directory fd (`bind_by_name`).
     It names each process after its file (`FR_COMM`, set by the launcher) and gives `/proc/<pid>/cmdline` without the
     launcher and the loader (a memfd). With `FR_ERRS` the hook runs every call itself and logs the errors (`fr_errlog`).
+- Site cache (`patch.c`, `cache_key`, `cache_load`, `cache_save`): the main program of a text over 1 MB (Bun, Go) keeps the list of its patched
+  sites in `<root>/var/cache/fastroot/<key>`. The key is a hash of the segment layout, the build id and 64 words of the text, not of the path (the shim
+  does not know the real file). A load checks that each site is still a `svc #0`, else the scan runs. Was: a scan of the whole text at each start
+  (Bun, 113 MB: 12 ms warm, 160 ms with a cold page cache). Is: 4 ms warm. `FR_NOCACHE=1` turns it off, `FR_TIME=1` prints the time of each object.
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps
   with `MAP_SHARED`; a futex in its header is the lock, a second one the wait for a change. A key is a symbolic link to the id.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.

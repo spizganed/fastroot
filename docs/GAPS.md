@@ -79,7 +79,7 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 ## Open, in order
 
 1. **Old systems** (their files are 0600 from the old unpack of the app): Settings, Linux systems, "Fix file modes" downloads the
-   tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). Built, not tested yet.
+   tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). Tested 2026-11-07 in the Dev app on Debian: a file that the tarball lacks gets a mode from its content (ELF library 0644, program 0755), and Debian has a wider mismatch limit.
 2. **Borrowed test suites**: LTP (the syscalls part), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot
    with `FR_ERRS`, and the same suites on Linux on the PC, then compare.
 3. **Other systems**: Arch next (glibc, so the same path), then musl (Alpine): its loader must be patched at each `mmap` of a text.

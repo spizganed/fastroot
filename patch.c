@@ -123,7 +123,105 @@ static uint32_t br(uint32_t op, const void *from, const void *to) {
   return op | ((uint32_t)(((intptr_t)to - (intptr_t)from) >> 2) & 0x3ffffff);
 }
 
-static void patch_obj(struct dl_phdr_info *info) {
+// ---- the cache of the sites of the main program ----
+// One file for each program, in <root>/var/cache/fastroot. The key comes from the program itself, not from its path (the shim
+// does not know the real file): the layout of the text, the build id and 64 words spread over the text. All calls are raw:
+// the shim runs before libc is patched, and a call of libc here would go through its own hook.
+#define CACHE_MAGIC 0x31435246u /* "FRC1" */
+#define CACHE_DIR "/var/cache/fastroot"
+static uint64_t fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ULL; return h; }
+
+static int cache_key(struct dl_phdr_info *info, char *path, size_t len) {
+  if (getenv("FR_ALL") || getenv("FR_ERRS") || getenv("FR_ONLY") || getenv("FR_NOUNK") || getenv("FR_NOCACHE")) return 0;
+  uint64_t h = 0xcbf29ce484222325ULL;
+  uint64_t table = NPATH; for (size_t i = 0; i < NPATH; i++) table = table * 131 + (uint64_t)PATHNR[i];
+  h = fnv(h, &table, sizeof table);
+  size_t text = 0;
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+    if (ph->p_type == PT_LOAD) { uint64_t v[3] = {ph->p_vaddr, ph->p_filesz, ph->p_flags}; h = fnv(h, v, sizeof v); }
+    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) text += ph->p_filesz;
+    if (ph->p_type == PT_NOTE) { /* the GNU build id, when the program has one */
+      const uint8_t *n = (const uint8_t *)(info->dlpi_addr + ph->p_vaddr), *end = n + ph->p_filesz;
+      while (n + 12 <= end) {
+        uint32_t nsz = ((const uint32_t *)n)[0], dsz = ((const uint32_t *)n)[1], ty = ((const uint32_t *)n)[2];
+        size_t step = 12 + ((nsz + 3) & ~3u) + ((dsz + 3) & ~3u);
+        if (n + step > end) break;
+        if (ty == 3 && nsz == 4) h = fnv(h, n + 12 + 4, dsz);
+        n += step;
+      }
+    }
+  }
+  if (text < 1u << 20) return 0; /* a small text scans fast: no cache */
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X) || ph->p_filesz < 4) continue;
+    const uint32_t *code = (const uint32_t *)(info->dlpi_addr + ph->p_vaddr);
+    size_t words = ph->p_filesz / 4;
+    for (int k = 0; k < 64; k++) h = fnv(h, &code[(words - 1) * (size_t)k / 63], 4);
+  }
+  const char *hx = "0123456789abcdef";
+  size_t rl = fr_rootlen, cl = sizeof CACHE_DIR - 1;
+  if (rl + cl + 24 > len) return 0;
+  memcpy(path, fr_root, rl); memcpy(path + rl, CACHE_DIR, cl);
+  size_t k = rl + cl; path[k++] = '/';
+  for (int sh = 60; sh >= 0; sh -= 4) path[k++] = hx[(h >> sh) & 15];
+  path[k] = 0;
+  return 1;
+}
+
+static int cache_load(struct dl_phdr_info *info, uint32_t **sites, int *n, char *path, size_t len) {
+  if (!cache_key(info, path, len)) { path[0] = 0; return 0; }
+  long fd = raw_sc(56, -100, (long)path, 0 /* O_RDONLY */, 0, 0, 0);
+  if (fd < 0) return 0;
+  static uint32_t buf[2 + MAXSITES];
+  long got = raw_sc(63, fd, (long)buf, sizeof buf, 0, 0, 0);
+  raw_sc(57, fd, 0, 0, 0, 0, 0);
+  if (got < 8 || buf[0] != CACHE_MAGIC || buf[1] > MAXSITES || got != (long)(8 + 4 * (size_t)buf[1])) return 0;
+  // Each site must still be a "svc #0" inside the text: a cache of another program is dropped, and the scan runs.
+  for (uint32_t i = 0; i < buf[1]; i++) {
+    uintptr_t a = info->dlpi_addr + buf[2 + i];
+    int ok = 0;
+    for (int k = 0; k < info->dlpi_phnum && !ok; k++) {
+      const Elf64_Phdr *ph = &info->dlpi_phdr[k];
+      if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) { uintptr_t b = info->dlpi_addr + ph->p_vaddr; ok = a >= b && a + 4 <= b + ph->p_filesz && !(a & 3); }
+    }
+    if (!ok || *(uint32_t *)a != FR_SVC0) return 0;
+    sites[i] = (uint32_t *)a;
+  }
+  *n = (int)buf[1];
+  return 1;
+}
+
+static void cache_save(struct dl_phdr_info *info, uint32_t **sites, int n, const char *path) {
+  static uint32_t buf[2 + MAXSITES];
+  buf[0] = CACHE_MAGIC; buf[1] = (uint32_t)n;
+  for (int i = 0; i < n; i++) {
+    uintptr_t off = (uintptr_t)sites[i] - info->dlpi_addr;
+    if (off > 0xffffffffUL) return;
+    buf[2 + i] = (uint32_t)off;
+  }
+  char dir[400]; size_t dl = fr_rootlen + sizeof "/var/cache" - 1;
+  memcpy(dir, fr_root, fr_rootlen); memcpy(dir + fr_rootlen, "/var/cache", sizeof "/var/cache");
+  raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
+  memcpy(dir + dl, "/fastroot", sizeof "/fastroot");
+  raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
+  char tmp[420]; size_t pl = strlen(path);
+  memcpy(tmp, path, pl); tmp[pl] = '.'; tmp[pl + 1] = 't'; tmp[pl + 2] = 0;
+  long fd = raw_sc(56, -100, (long)tmp, 0101 | 0200 | 01000 /* O_WRONLY|O_CREAT|O_EXCL|O_TRUNC */, 0644, 0, 0);
+  if (fd < 0) { raw_sc(35, -100, (long)tmp, 0, 0, 0, 0); return; }
+  size_t total = 8 + 4 * (size_t)n;
+  long w = raw_sc(64, fd, (long)buf, total, 0, 0, 0);
+  raw_sc(57, fd, 0, 0, 0, 0, 0);
+  if (w == (long)total) raw_sc(38, -100, (long)tmp, -100, (long)path, 0, 0); /* renameat: the file appears whole or not */
+  else raw_sc(35, -100, (long)tmp, 0, 0, 0, 0); /* unlinkat */
+}
+
+#include <time.h>
+static long now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000L + t.tv_nsec / 1000; }
+static void patch_obj_(struct dl_phdr_info *info);
+static void patch_obj(struct dl_phdr_info *info) { long t0 = now_us(); patch_obj_(info); if (getenv("FR_TIME")) fprintf(stderr, "fastroot: %s: %ld us\n", info->dlpi_name[0] ? info->dlpi_name : "main", now_us() - t0); }
+static void patch_obj_(struct dl_phdr_info *info) {
   int is_libc = strstr(info->dlpi_name, "libc.so") != NULL;
   static uint32_t *sites[MAXSITES];
   int n = 0;
@@ -131,11 +229,23 @@ static void patch_obj(struct dl_phdr_info *info) {
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const Elf64_Phdr *ph = &info->dlpi_phdr[i];
     if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
-    uint32_t *code = (uint32_t *)(info->dlpi_addr + ph->p_vaddr);
-    if ((uintptr_t)code < lo) lo = (uintptr_t)code;
-    if ((uintptr_t)code + ph->p_filesz > hi) hi = (uintptr_t)code + ph->p_filesz;
-    for (size_t j = 0; j < ph->p_filesz / 4 && n < MAXSITES; j++)
-      if (code[j] == FR_SVC0 && is_path(fr_site_nr(code, j))) sites[n++] = &code[j];
+    uintptr_t c = info->dlpi_addr + ph->p_vaddr;
+    if (c < lo) lo = c;
+    if (c + ph->p_filesz > hi) hi = c + ph->p_filesz;
+  }
+  // The main program of a big text (Bun: 337 MB) costs about 160 ms to scan at each start. Its sites go into a cache file.
+  char cache_path[400]; cache_path[0] = 0;
+  int cached = 0;
+  if (!info->dlpi_name[0]) cached = cache_load(info, sites, &n, cache_path, sizeof cache_path);
+  if (!cached) {
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+      const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+      if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+      uint32_t *code = (uint32_t *)(info->dlpi_addr + ph->p_vaddr);
+      for (size_t j = 0; j < ph->p_filesz / 4 && n < MAXSITES; j++)
+        if (code[j] == FR_SVC0 && is_path(fr_site_nr(code, j))) sites[n++] = &code[j];
+    }
+    if (cache_path[0] && n < MAXSITES) cache_save(info, sites, n, cache_path);
   }
   if (is_libc) fr_libc_lo = lo;
   if (!n) return;
