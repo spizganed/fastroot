@@ -77,51 +77,50 @@ and builds in C, C++, Rust, Go, Java, TypeScript, Python, C# and Kotlin/Android.
 Run it only when the phone is free: the builds use all cores, and Gradle uses up to 1 GB.
 `python3 bench/merge.py 'bench/results/*.tsv'` joins several runs into one table.
 
-### Results (preliminary, 2026-11-06)
+### Results (clean run, 2026-11-07)
 
-Nothing Phone 3a, MeowTTY Dev app, Ubuntu 26.04, fastroot at the commit `6539f6d` or the commit before it (see below). The median of 3 runs for each task (the Gradle
-build of MeowTTY: 1 run; Firefox: with the variables below). Raw runs: `bench/data/2026-11-06-preliminary.tsv`.
-
-**These numbers are preliminary.** A video played on the phone during the whole run and other apps ran in the background, so each
-time can be off by some percent. Trust the large ratios (file work, git, packages). A ratio between 0.8x and 1.3x is inside the noise.
-The tasks from tree to ffmpeg (except npm-ci) ran with the shim of the commit `1c65bdc`; npm-ci and the build tasks with the fix `6539f6d`.
+Nothing Phone 3a, MeowTTY Dev app, Ubuntu 26.04, fastroot at the commit `e3e0f0b`. The median of 5 runs for each task, run in 2 hours with the
+screen off and no other work on the phone. Raw runs and conditions: `bench/data/2026-11-07-clean.tsv`.
+The Gradle build (`kotlin-android`) did not finish: the phone got hot and the run stopped after 2 proot runs (419 s and 470 s).
+The earlier preliminary run (2026-11-06, a video played) had it at 487 s for proot and 471 s for fastroot, about 1.0x.
 
 | Task | proot | fastroot | Speed-up |
 |---|---:|---:|---:|
-| tree | 133.1 s | 6.2 s | 21.3x |
-| find | 87.1 s | 920 ms | 94.7x |
-| du | 71.1 s | 918 ms | 77.4x |
-| untar | 93 ms | 54 ms | 1.7x |
-| rm | 74 ms | 41 ms | 1.8x |
-| rg | 3.4 s | 201 ms | 17.1x |
-| dpkg | 35.1 s | 7.1 s | 4.9x |
-| npm-ci | 8.8 s | 3.7 s | 2.3x |
-| true-200 | 2.1 s | 2.4 s | 0.9x |
-| python-20 | 2.4 s | 1.1 s | 2.2x |
-| node-20 | 4.7 s | 3.5 s | 1.3x |
-| agent-cli | 2.2 s | 4.0 s | 0.5x |
-| git-clone | 2.6 s | 887 ms | 2.9x |
-| git-status | 1.2 s | 321 ms | 3.6x |
-| git-checkout | 1.7 s | 215 ms | 7.8x |
-| git-log | 2.4 s | 734 ms | 3.3x |
-| firefox | 3.6 s | 1.6 s | 2.2x |
-| ffmpeg | 2.4 s | 2.0 s | 1.2x |
-| c-lua | 6.3 s | 4.6 s | 1.4x |
-| c-sqlite | 182.1 s | 163.5 s | 1.1x |
-| cpp-fmt | 203.7 s | 195.8 s | 1.0x |
-| rust-ripgrep | 86.2 s | 82.8 s | 1.0x |
-| go-fzf | 30.6 s | 15.6 s | 2.0x |
-| java-commons-lang | 11.7 s | 9.5 s | 1.2x |
-| ts-vite | 9.9 s | 5.7 s | 1.7x |
-| python-pyyaml | 11.0 s | 4.3 s | 2.6x |
-| csharp-dotnet | 12.1 s | 3.6 s | 3.4x |
-| kotlin-android | 487.1 s | 470.6 s | 1.0x |
+| tree | 136.4 s | 6.4 s | 21.3x |
+| find | 91.8 s | 1.1 s | 85.9x |
+| du | 73.2 s | 1.1 s | 66.9x |
+| untar | 126 ms | 49 ms | 2.6x |
+| rm | 108 ms | 59 ms | 1.8x |
+| rg | 3.0 s | 210 ms | 14.5x |
+| dpkg | 37.5 s | 6.5 s | 5.8x |
+| npm-ci | 8.9 s | 3.4 s | 2.6x |
+| true-200 | 2.4 s | 2.0 s | 1.2x |
+| python-20 | 2.5 s | 1.1 s | 2.4x |
+| node-20 | 4.7 s | 3.3 s | 1.4x |
+| agent-cli | 2.2 s | 2.0 s | 1.1x |
+| git-clone | 3.1 s | 734 ms | 4.3x |
+| git-status | 1.2 s | 240 ms | 4.9x |
+| git-checkout | 1.5 s | 185 ms | 8.2x |
+| git-log | 2.8 s | 719 ms | 3.9x |
+| firefox | 3.7 s | 1.6 s | 2.3x |
+| ffmpeg | 2.1 s | 1.5 s | 1.3x |
+| c-lua | 5.9 s | 3.9 s | 1.5x |
+| c-sqlite | 178.6 s | 154.6 s | 1.2x |
+| cpp-fmt | 173.1 s | 175.7 s | 1.0x |
+| rust-ripgrep | 83.1 s | 79.4 s | 1.0x |
+| go-fzf | 27.6 s | 13.3 s | 2.1x |
+| java-commons-lang | 11.3 s | 8.8 s | 1.3x |
+| ts-vite | 9.3 s | 6.2 s | 1.5x |
+| python-pyyaml | 9.5 s | 4.7 s | 2.0x |
+| csharp-dotnet | 11.9 s | 3.1 s | 3.9x |
+| kotlin-android | not finished | not run |  |
 
 How to read it:
-- **File work is where fastroot wins** (find 95x, du 77x, tree 21x, rg 17x, git 3 to 8x, dpkg 5x): proot stops at each file call.
+- **File work is where fastroot wins** (find 86x, du 67x, tree 21x, rg 15x, git 4 to 8x, dpkg 6x): proot stops at each file call.
 - **Compilers hide the gain** (C, C++, Rust, the Gradle build, about 1.0x to 1.4x): their time is the CPU, not the file calls.
-- **Starting programs is the weak point**: `/bin/true` 200 times 0.9x, an agent CLI start 0.5x (fastroot is slower). The launcher and
+- **Starting programs is the weak point**: `/bin/true` 200 times 1.2x, an agent CLI start 1.1x, `node` 1.4x. The launcher and
   the patch of each new program cost time on every `exec`. This is the first speed target.
+  Was: an agent CLI start 0.5x in the preliminary run. Is: 1.1x (the clean run, no video).
 - **Firefox needs two settings.** Android's SELinux denies reopening a memfd through `/proc/self/fd`, so Firefox 157 and later crash their
   content processes with "Shared memory PlatformHandle is not safe to map" (proot and fastroot alike). With `MOZ_SHM_NO_SEALS=1` and the
   `MOZ_DISABLE_*_SANDBOX` variables, the headless screenshot works: proot 3.6 s, fastroot 1.6 s. The benchmark sets them; the desktop does too.
