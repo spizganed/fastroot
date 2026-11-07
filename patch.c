@@ -30,6 +30,7 @@ extern size_t fr_rootlen;
 // A site is patched when its number is a path call, or unknown (a generic wrapper; fr_common checks x8).
 static int is_path(long nr) {
   if (nr < 0) return !getenv("FR_NOUNK");
+  if (nr == 64) return 1; /* write: the stub passes it on until fr_tab[64] is set (a fake netlink socket exists) */
   if (getenv("FR_ALL")) return 1; /* debug: hook every site, FR_TRACE then shows the call before a crash */
   const char *only = getenv("FR_ONLY");
   if (only && atoi(only) != nr) return 0;
@@ -198,6 +199,7 @@ __attribute__((constructor)) static void fr_init(void) {
   if (fr_rootlen >= sizeof fr_root || strlen(shim) >= sizeof fr_shim || strlen(lib) >= sizeof fr_libpath) return;
   memcpy(fr_root, root, fr_rootlen);
   strcpy(fr_shim, shim); strcpy(fr_libpath, lib);
+  if (getenv("FR_SWITCH")) fr_switch = 1; /* debug: the hook always runs on its own stack */
   fr_trace = getenv("FR_TRACE") != NULL;
   if (fr_trace) { const char *tv = getenv("FR_TRACE"); snprintf(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof fr_trace_file) strcpy(fr_trace_file, tv); }
   sys_debug = getenv("FR_DEBUG") != NULL;

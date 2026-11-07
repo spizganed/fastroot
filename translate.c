@@ -501,6 +501,33 @@ static long fake_request(int i, const unsigned char *req, long n) {
     if (has_if) { unsigned char a[4]; *(unsigned *)a = wl_ip; w = add_addr(w, seq, pid, 2, 24, 0, 2, "wlan0", a, 4); }
     w = add_addr(w, seq, pid, 10, 128, 254, 1, "lo", lo6, 16);
   }
+  if (type == 26) { /* RTM_GETROUTE for one destination: one RTM_NEWROUTE, then the ack when asked (Firefox waits for it) */
+    unsigned flags = req[6] | req[7] << 8; int fam = n >= 17 ? req[16] : 0, dl = 0; const unsigned char *dst = 0;
+    for (long o = 28; o + 4 <= n;) { /* the attributes follow the 12 bytes of rtmsg */
+      unsigned al = req[o] | req[o + 1] << 8, at = req[o + 2] | req[o + 3] << 8;
+      if (al < 4 || o + al > n) break;
+      if ((at & 0x3fff) == 1) { dst = req + o + 4; dl = al - 4; }
+      o += (al + 3) & ~3L;
+    }
+    int lo = dst && dl == 4 && dst[0] == 127;
+    if (fam == 2 && dl == 4 && (has_if || lo)) {
+      unsigned char *st = w, *p = nlmsg(w, 24, 0, seq, pid, 0), src[4] = {127, 0, 0, 1};
+      if (!lo) *(unsigned *)src = wl_ip;
+      p[0] = 2; p[1] = 32; p[2] = 0; p[3] = 0; p[4] = lo ? 255 : 254; p[5] = 0; p[6] = 0; p[7] = lo ? 2 : 1; put32(p + 8, 0x200); p += 12;
+      p = nlattr(p, 1, dst, 4);
+      p = nlattr(p, 7, src, 4);
+      unsigned char oif[4]; put32(oif, lo ? 1 : 2); p = nlattr(p, 4, oif, 4);
+      put32(st, p - st); w = p;
+    } else { /* no such route (IPv6: the phone has no address here): the kernel answers ENETUNREACH */
+      unsigned char *p = nlmsg(w, 2, 0, seq, pid, 36); put32(p, (unsigned)-101);
+      for (int k = 0; k < 16; k++) p[4 + k] = req[k];
+      sc(64, fake[i].peer, (long)out, 36, 0, 0, 0);
+      return n;
+    }
+    sc(64, fake[i].peer, (long)out, w - out, 0, 0, 0); /* one datagram for each message, like the kernel */
+    if (flags & 4) { unsigned char *p = nlmsg(out, 2, 0, seq, pid, 36); put32(p, 0); for (int k = 0; k < 16; k++) p[4 + k] = req[k]; sc(64, fake[i].peer, (long)out, 36, 0, 0, 0); }
+    return n;
+  }
   if (w != out) sc(64, fake[i].peer, (long)out, w - out, 0, 0, 0); /* the data: one datagram, like the kernel */
   unsigned char *d = nlmsg(out, 3, 2, seq, pid, 20); put32(d, 0);    /* NLMSG_DONE: the next datagram */
   sc(64, fake[i].peer, (long)out, 20, 0, 0, 0);
@@ -691,9 +718,14 @@ int fr_hook(long *r, char *scr) {
       long e2 = sc(199, 1, t, 0, (long)sv, 0, 0);
       if (e2 < 0 || nfake >= MAXFAKE) { if (e2 >= 0) { sc(57, sv[0], 0, 0, 0, 0, 0); sc(57, sv[1], 0, 0, 0, 0, 0); } r[0] = e2 < 0 ? e2 : -24; return 1; }
       fake[nfake].fd = sv[0]; fake[nfake].peer = sv[1]; fake[nfake].ino = ino_of(sv[0]); nfake++;
+      fr_tab[64] = 1; /* write goes through the hook from now on: Firefox writes its requests to the netlink socket */
       r[0] = sv[0]; return 1;
     }
     return 0;
+  case 64: { /* write: only to a fake netlink socket */
+    if (!nfake || !is_fake(r[0] & 0xffffffff)) return 0;
+    r[0] = fake_request(is_fake(r[0] & 0xffffffff) - 1, (const unsigned char *)r[1], r[2]); return 1;
+  }
   case 204: case 208: case 207: case 212: case 206: case 211: case 209: {
     if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; return 0; }
     int i = is_fake(r[0] & 0xffffffff) - 1;

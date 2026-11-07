@@ -102,6 +102,19 @@ check omp omp 'omp --version' '[0-9]'
 check codex codex 'codex --version' '[0-9]'
 check agentd - 'node -e "const W=require(\"/opt/meowtty/agentd/node_modules/ws\");console.log(typeof W)"' 'function'
 
+# Firefox writes RTM_GETROUTE to the netlink socket with write() and waits for the answer (HTTPS hung before).
+check netlink-route python3 'python3 -c "
+import socket,os,struct
+s=socket.socket(socket.AF_NETLINK,socket.SOCK_RAW,0)
+m=struct.pack(\"=HHIBBBBBBBBI\",0,0,0,0,0,0,0,0,0,0,0,0)
+a=struct.pack(\"=HH4s\",8,1,bytes([1,1,1,1]))
+b=struct.pack(\"=BBBBBBBBI\",2,32,0,0,254,0,0,0,0)+a
+h=struct.pack(\"=IHHII\",16+len(b),26,5,1,0)
+os.write(s.fileno(),h+b)
+d=s.recv(8192)
+print(\"route-type\",struct.unpack(\"=IH\",d[:6])[1])
+"' 'route-type 24'
+
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'
