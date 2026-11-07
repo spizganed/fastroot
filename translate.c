@@ -501,7 +501,7 @@ static long fake_request(int i, const unsigned char *req, long n) {
     if (has_if) { unsigned char a[4]; *(unsigned *)a = wl_ip; w = add_addr(w, seq, pid, 2, 24, 0, 2, "wlan0", a, 4); }
     w = add_addr(w, seq, pid, 10, 128, 254, 1, "lo", lo6, 16);
   }
-  if (type == 26) { /* RTM_GETROUTE for one destination: one RTM_NEWROUTE, then the ack when asked (Firefox waits for it) */
+  if (type == 26 && (((req[6] | req[7] << 8) & 0x300) != 0x300)) { /* RTM_GETROUTE for one destination (a dump gets the empty table: NLMSG_DONE below): one RTM_NEWROUTE, then the ack when asked (Firefox waits for it) */
     unsigned flags = req[6] | req[7] << 8; int fam = n >= 17 ? req[16] : 0, dl = 0; const unsigned char *dst = 0;
     for (long o = 28; o + 4 <= n;) { /* the attributes follow the 12 bytes of rtmsg */
       unsigned al = req[o] | req[o + 1] << 8, at = req[o + 2] | req[o + 3] << 8;
