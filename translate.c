@@ -19,7 +19,8 @@ char fr_shim[600], fr_libpath[4096];
 const char *(*fr_where)(unsigned long, char *, int); /* trace only: the module and offset of an address (patch.c) */
 unsigned long fr_libc_lo; /* trace only: the start of the text of libc */
 char fr_env_trace[320];
-char fr_errs, fr_errs_file[300], fr_env_errs[320]; /* FR_ERRS=<file>: log each call that gets ENOSYS, EPERM or EACCES */
+char fr_errs, fr_errs_file[300], fr_env_errs[320];
+char fr_dac; /* FR_DAC=1: the rights of fake users are checked (the system keeps the modes of its files; dac) */ /* FR_ERRS=<file>: log each call that gets ENOSYS, EPERM or EACCES */
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
 char fr_env_binds[8192];
 #define MAXBIND 48 /* proot-distro passes about 30 binds (Termux); was 16 */
@@ -323,8 +324,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     char *ev = pool; mcopy(ev, "FR_COMM=", 8); size_t k = 8; while (b[k - 8] && b[k - 8] != '/' && k < 8 + 15) { ev[k] = b[k - 8]; k++; }
     ev[k] = 0; pool += k + 1; e[ne++] = ev;
   }
-  const char *want[7] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs};
-  for (int k = 0; k < 7; k++) {
+  const char *want[8] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : ""};
+  for (int k = 0; k < 8; k++) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
@@ -768,6 +769,173 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
   if (l1) sc(53, d1, (long)(kind1 ? p1 : b1), o1, 0, 0, 0);
   return n;
 }
+/* The rights of a fake user other than root. The kernel sees the app uid, which owns every file, so it allows all. With
+   FR_DAC=1 (the app sets it for a system whose unpack kept the modes: an old unpack made each file 0600) and a fake
+   user (euid not 0), fastroot checks the mode bits as Linux does: the owner and group from the stored owner (user.fr.owner,
+   else root), the fake ids and groups, x on each folder of the path, w and x on the folder for a new or removed name, the
+   sticky bit, and the owner for chmod, chown and utimes. Root does not come here. Was: nobody could write to /etc. */
+typedef struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } kst;
+static int in_groups(uint32_t g) { if (g == fid[1][1]) return 1; for (int i = 0; i < nfgrp; i++) if (fgrp[i] == g) return 1; return 0; }
+/* 1: a file of the app, with its fake owner in u, g; 0: not a file of the app (the kernel decides); < 0: the stat error. */
+static long fowner(long dfd, const char *p, int follow, uint32_t *u, uint32_t *g, uint32_t *mode, char *buf) {
+  kst st; long n = sc(79, dfd, (long)p, (long)&st, follow ? 0 : 0x100, 0, 0);
+  if (n < 0) return n;
+  *mode = st.mode;
+  if (st.uid != (uint32_t)fr_uid) return 0;
+  uint32_t t = st.mode & 0170000;
+  if (t != 0100000 && t != 0040000) return 0; /* a socket, FIFO, device or link: no user xattr, so no stored owner; the kernel decides */
+  uint32_t a = 0, b = 0; long m = mark();
+  if ((st.mode & 0170000) != 0120000 && (m < 0 || st.gid == (uint32_t)m)) owner_get(dfd, p, follow, &a, &b, buf);
+  *u = a; *g = b; return 1;
+}
+static int may(uint32_t id, uint32_t u, uint32_t g, uint32_t mode, uint32_t want) {
+  if (!id) return !(want & 1) || (mode & 0111) || (mode & 0170000) == 0040000;   /* root: x needs one x bit, or a folder */
+  uint32_t bits = id == u ? mode >> 6 : in_groups(g) ? mode >> 3 : mode;
+  return (bits & want) == want;
+}
+static long check(long dfd, const char *p, int follow, uint32_t want, char *buf) {
+  uint32_t u, g, mode; long r = fowner(dfd, p, follow, &u, &g, &mode, buf);
+  if (r <= 0) return 0;
+  return may(fid[0][1], u, g, mode, want) ? 0 : -13;
+}
+/* The absolute phone path of (dfd, p) in b, or 0. */
+static const char *absp(long dfd, const char *p, char *b) {
+  if (p[0] == '/') return p;
+  long n;
+  if (dfd == AT_FDCWD) { n = sc(17, (long)b, PATHMAX, 0, 0, 0, 0); if (n <= 0) return 0; n = slen(b); }
+  else { char ln[32]; fdlink(ln, dfd); n = sc(78, AT_FDCWD, (long)ln, (long)b, PATHMAX - 1, 0, 0); if (n <= 0 || b[0] != '/') return 0; b[n] = 0; }
+  size_t pl = slen(p); if ((size_t)n + pl + 2 > PATHMAX) return 0;
+  b[n] = '/'; mcopy(b + n + 1, p, pl + 1); return b;
+}
+/* x on each folder of the path inside the root, the root itself too. Not the last name. */
+static long walk(const char *a, char *t, char *buf) {
+  if (!underroot(a)) return 0;
+  size_t n = slen(a); if (n >= PATHMAX || n <= fr_rootlen) return 0;
+  mcopy(t, a, n + 1);
+  size_t last = n; while (last > fr_rootlen && t[last - 1] == '/') last--; while (last > fr_rootlen && t[last - 1] != '/') last--;
+  char c = t[fr_rootlen]; t[fr_rootlen] = 0;
+  long e = check(AT_FDCWD, fr_rootlen ? t : "/", 1, 1, buf);
+  t[fr_rootlen] = c;
+  if (e) return e;
+  for (size_t i = fr_rootlen + 1; i < last; i++) {
+    if (t[i] != '/' || t[i - 1] == '/') continue;
+    t[i] = 0; e = check(AT_FDCWD, t, 1, 1, buf); t[i] = '/';
+    if (e) return e;
+  }
+  return 0;
+}
+/* The folder of a path: w and x for a new or removed name. A removed name in a sticky folder: the caller must own the file or
+   the folder (EPERM). */
+static long parent_ok(long dfd, const char *p, int removes, char *b1, char *b2, char *b3) {
+  if (!p) return 0;
+  const char *a = absp(dfd, p, b1); if (!a) return 0;
+  if (!underroot(a)) return 0; /* a bind to a phone folder (/dev/shm, /sdcard): the kernel decides */
+  if (a != b1) { size_t l = slen(a); if (l >= PATHMAX) return 0; mcopy(b1, a, l + 1); }
+  long e = walk(b1, b2, b3); if (e) return e;
+  size_t n = slen(b1), k = n; while (k > 1 && b1[k - 1] == '/') k--; while (k > 1 && b1[k - 1] != '/') k--;
+  if (k < 1) return 0;
+  uint32_t u, g, mode; long r;
+  if (k - 1 == 0) r = fowner(AT_FDCWD, "/", 1, &u, &g, &mode, b3);
+  else { b1[k - 1] = 0; r = fowner(AT_FDCWD, b1, 1, &u, &g, &mode, b3); b1[k - 1] = '/'; }
+  if (r <= 0) return 0;
+  if (!may(fid[0][1], u, g, mode, 3)) return -13;
+  if (removes && (mode & 01000) && fid[0][1] != u) {
+    uint32_t fu, fg, fm; long q = fowner(AT_FDCWD, b1, 0, &fu, &fg, &fm, b3);
+    if (q > 0 && fid[0][1] != fu) return -1;
+  }
+  return 0;
+}
+static long path_ok(long dfd, const char *p, int follow, uint32_t want, char *b1, char *b2, char *b3) {
+  const char *a = absp(dfd, p, b1); if (!a || !underroot(a)) return 0;
+  long e = walk(a, b2, b3); if (e) return e;
+  return want ? check(AT_FDCWD, a, follow, want, b3) : 0;
+}
+static long dac(long nr, long *r) {
+  if (!fid[0][1] || !fr_dac) return 0;
+  char b1[PATHMAX], b2[PATHMAX], b3[PATHMAX];
+  const char *p = (const char *)r[1];
+  switch (nr) {
+  case 56: {                                                      /* openat */
+    long f = r[2];
+    if (!p || (f & 010000000)) return 0;                          /* O_PATH */
+    const char *a = absp(r[0], p, b1); if (!a || !underroot(a)) return 0;
+    kst st; long ex = sc(79, AT_FDCWD, (long)a, (long)&st, (f & 0100000) ? 0x100 : 0, 0, 0);
+    if (ex < 0) return !(f & 0100) ? 0 : a == b1 ? parent_ok(AT_FDCWD, a, 0, b2, b3, b1) : parent_ok(AT_FDCWD, a, 0, b1, b2, b3);
+    uint32_t want = ((f & 3) != 1 ? 4 : 0) | ((f & 3) || (f & 01000) ? 2 : 0);
+    if ((f & 0300) == 0300) return 0;                             /* O_CREAT|O_EXCL on a name that exists: EEXIST from the kernel */
+    long e = walk(a, b2, b3); if (e) return e;
+    return want ? check(AT_FDCWD, a, !(f & 0100000), want, b3) : 0;
+  }
+  case 221: return 0;                                             /* execve: do_execve checks x */
+  case 34: case 33: return parent_ok(r[0], p, 0, b1, b2, b3);     /* mkdirat mknodat */
+  case 36: return parent_ok(r[1], (const char *)r[2], 0, b1, b2, b3); /* symlinkat */
+  case 35: return parent_ok(r[0], p, 1, b1, b2, b3);              /* unlinkat */
+  case 37: return parent_ok(r[2], (const char *)r[3], 0, b1, b2, b3); /* linkat: the new name */
+  case 38: case 276: { long e = parent_ok(r[0], p, 1, b1, b2, b3); return e ? e : parent_ok(r[2], (const char *)r[3], 1, b1, b2, b3); }
+  case 49: return path_ok(AT_FDCWD, (const char *)r[0], 1, 1, b1, b2, b3);  /* chdir */
+  case 45: return path_ok(AT_FDCWD, (const char *)r[0], 1, 2, b1, b2, b3);  /* truncate */
+  case 53: case 452: {                                            /* fchmodat: the owner only */
+    uint32_t u, g, mode; long e = path_ok(r[0], p, 1, 0, b1, b2, b3); if (e) return e;
+    { const char *a = absp(r[0], p, b1); if (!a || !underroot(a)) return 0; }
+    long q = fowner(r[0], p, nr == 53 || !(r[3] & 0x100), &u, &g, &mode, b3);
+    return q > 0 && u != fid[0][1] ? -1 : 0;
+  }
+  case 88: {                                                      /* utimensat: the owner; others need w, and only for "now" */
+    if (!p) return 0;
+    { const char *a = absp(r[0], p, b1); if (!a || !underroot(a)) return 0; }
+    uint32_t u, g, mode; long q = fowner(r[0], p, !(r[3] & 0x100), &u, &g, &mode, b3);
+    if (q <= 0 || u == fid[0][1]) return 0;
+    const long *ts = (const long *)r[2];
+    int now = !ts || (ts[1] == 0x3fffffff && ts[3] == 0x3fffffff);
+    if (!now) return -1;
+    return may(fid[0][1], u, g, mode, 2) ? 0 : -13;
+  }
+  }
+  return 0;
+}
+/* fchmod: the owner only (fd). */
+static long dac_fd_owner(long fd) {
+  if (!fid[0][1] || !fr_dac) return 0;
+  char b[PATHMAX]; uint32_t u, g;
+  kst st; if (sc(80, fd, (long)&st, 0, 0, 0, 0) < 0 || st.uid != (uint32_t)fr_uid) return 0;
+  u = 0; g = 0; long m = mark();
+  if ((m < 0 || st.gid == (uint32_t)m)) owner_get(fd, 0, 1, &u, &g, b);
+  return u == fid[0][1] ? 0 : -1;
+}
+/* chown by a fake user: only the owner, only to a group of its own, and the uid stays. */
+static long dac_chown(long dfd, const char *p, int follow, uint32_t nu, uint32_t ng) {
+  if (!fid[0][1] || !fr_dac) return 0;
+  char b[PATHMAX]; uint32_t u = 0, g = 0, mode = 0; long q;
+  if (!p) { kst st; if (sc(80, dfd, (long)&st, 0, 0, 0, 0) < 0 || st.uid != (uint32_t)fr_uid) return 0; long m = mark(); if (m < 0 || st.gid == (uint32_t)m) owner_get(dfd, 0, 1, &u, &g, b); q = 1; }
+  else q = fowner(dfd, p, follow, &u, &g, &mode, b);
+  if (q <= 0) return 0;
+  if (nu != 0xffffffff && nu != u) return -1;
+  if (ng != 0xffffffff && ng != g && (u != fid[0][1] || !in_groups(ng))) return -1;
+  if ((nu != 0xffffffff || ng != 0xffffffff) && u != fid[0][1]) return -1;
+  return 0;
+}
+/* access, faccessat, faccessat2 for the fake ids: the real uid, or the effective one with AT_EACCESS. The kernel answers for the
+   app uid, so root saw EACCES for W_OK on a file with mode 0444 too. */
+static long fake_access(long dfd, const char *p, long mode, long flags) {
+  char b1[PATHMAX], b2[PATHMAX], b3[PATHMAX];
+  kst st; long n = sc(79, dfd, (long)p, (long)&st, (flags & 0x100) ? 0x100 : 0, 0, 0);
+  if (n < 0) return n;
+  if (!(mode & 7)) return 0;                                      /* F_OK */
+  if (st.uid != (uint32_t)fr_uid) return 1;                       /* not ours: the kernel answers */
+  if (fr_dac && ((flags & 0x200) ? fid[0][1] : fid[0][0])) { const char *a = absp(dfd, p, b1); if (a && !underroot(a)) return 1; } /* a bind: the kernel answers */
+  uint32_t id = (flags & 0x200) ? fid[0][1] : fid[0][0];
+  if (id && !fr_dac) return 1; /* the modes of the system are not kept: the kernel answers, as before */
+  if (id) {
+    const char *a = absp(dfd, p, b1);
+    if (a) { uint32_t e0 = fid[0][1]; fid[0][1] = id; long e = walk(a, b2, b3); fid[0][1] = e0; if (e) return e; }
+  }
+  uint32_t u = 0, g = 0; long m = mark();
+  if ((st.mode & 0170000) != 0120000 && (m < 0 || st.gid == (uint32_t)m)) owner_get(dfd, p, !(flags & 0x100), &u, &g, b3);
+  uint32_t eg = fid[1][1]; if (!(flags & 0x200)) fid[1][1] = fid[1][0];
+  int ok = may(id, u, g, st.mode, mode & 7);
+  fid[1][1] = eg;
+  return ok ? 0 : -13;
+}
 /* The first string argument of a path call, or 0. */
 static const char *path_of(long nr, long *r) {
   int pathcall = nr == 56 || nr == 79 || nr == 78 || nr == 48 || nr == 291 || nr == 439 || nr == 437 || nr == 35 || nr == 34 || nr == 33 || nr == 53 || nr == 452 || nr == 88 || nr == 37 || nr == 38 || nr == 276 || nr == 36 || nr == 5 || nr == 6 || nr == 8 || nr == 9 || nr == 11 || nr == 12 || nr == 14 || nr == 15 || nr == 43 || nr == 45 || nr == 49 || nr == 221 || nr == 27;
@@ -872,11 +1040,15 @@ static int hook(long *r, char *scr) {
   case 147: case 149: { int k = nr == 149; for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) fid[k][i] = r[i] & 0xffffffff; r[0] = 0; return 1; } /* setresuid setresgid */
   case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
   case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
-    if (r[1] && !((const char *)r[1])[0] && (r[4] & 0x1000)) { r[0] = do_chown(r[0], 0, 1, r[2], r[3], out2); return 1; } /* AT_EMPTY_PATH */
+    if (r[1] && !((const char *)r[1])[0] && (r[4] & 0x1000)) { /* AT_EMPTY_PATH */
+      if ((e = dac_chown(r[0], 0, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
+      r[0] = do_chown(r[0], 0, 1, r[2], r[3], out2); return 1;
+    }
     TR(1, r[0], !(r[4] & 0x100), out);
+    if ((e = dac_chown(r[0], (const char *)r[1], !(r[4] & 0x100), r[2], r[3])) < 0) { r[0] = e; return 1; }
     r[0] = do_chown(r[0], (const char *)r[1], !(r[4] & 0x100), r[2], r[3], out2); return 1;
   }
-  case 55: r[0] = do_chown(r[0], 0, 1, r[1], r[2], out2); return 1; /* fchown */
+  case 55: if ((e = dac_chown(r[0], 0, 1, r[1], r[2])) < 0) { r[0] = e; return 1; } r[0] = do_chown(r[0], 0, 1, r[1], r[2], out2); return 1; /* fchown */
   case 61: {                                                      /* getdents64 */
     /* A bind whose folder is not in the root (/system, /data/app) is not in the listing of its parent. proot shows it, so
        does fastroot: at the end of a listing, one entry for each such bind. dents_done keeps "added" for each fd until the
@@ -923,6 +1095,7 @@ static int hook(long *r, char *scr) {
     if ((r[2] & 0x404000) == 0x404000) { r[0] = -95; return 1; }   /* O_TMPFILE: Qt then makes a named temp file; linkat of /proc/self/fd/N would make a dangling link */
     if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != 0) { r[0] = e; return 1; }
     TR(1, r[0], !(r[2] & 0x8000), out);
+    if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     if ((fid[0][1] || fid[1][1]) && (r[2] & 0100) && r[1]) {       /* O_CREAT by a fake user other than root: a new file gets its owner */
       int had = sc(48, r[0], r[1], 0, 0, 0, 0) == 0;
       long fd = sc(56, r[0], r[1], r[2], r[3], 0, 0);
@@ -948,10 +1121,16 @@ static int hook(long *r, char *scr) {
     if (n == 0) { stat_owner(r[0], (r[2] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[2] & 0x100), *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 20), out2); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
     r[0] = n; return 1;
   }
-  case 48: TR(1, r[0], 1, out); break;                          /* faccessat */
-  case 439: TR(1, r[0], !(r[3] & 0x100), out); break;           /* faccessat2 */
+  case 48: case 439: {                                          /* faccessat faccessat2: for the fake ids (fake_access) */
+    TR(1, r[0], nr == 48 || !(r[3] & 0x100), out);
+    if (!r[1]) return 0;
+    long n = fake_access(r[0], (const char *)r[1], r[2], nr == 439 ? r[3] : 0);
+    if (n == 1) return 0;
+    r[0] = n; return 1;
+  }
   case 35: {                                                    /* unlinkat: the link goes, not the file */
     TR(1, r[0], KEEP_L2S, out);
+    if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long m = (r[2] & 0x200) ? 0 : sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0); /* not for AT_REMOVEDIR */
     if (m > 0) lnk[m] = 0;
     if (m <= 0 || !is_l2s(lnk)) { r[0] = run_root(35, r, rest, out2); return 1; }
@@ -962,12 +1141,14 @@ static int hook(long *r, char *scr) {
   }
   case 34: {                                                    /* mkdirat */
     TR(1, r[0], 0, out);
+    if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long n = run_root(34, r, rest, lnk);
     if (n == 0) new_owner(r[0], (const char *)r[1], out2);
     r[0] = n; return 1;
   }
   case 33: {                                                    /* mknodat */
     TR(1, r[0], 0, out);
+    if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long n = run_root(33, r, rest, lnk);
     /* A device node (dpkg, tar of a root file system): the app may not make one. The fake root gets an empty file, as with proot -0. */
     uint32_t t = r[2] & 0170000;
@@ -976,20 +1157,22 @@ static int hook(long *r, char *scr) {
     if (n == 0) new_owner(r[0], (const char *)r[1], out2);
     r[0] = n; return 1;
   }
-  case 53: TR(1, r[0], 1, out); break;                          /* fchmodat */
-  case 452: TR(1, r[0], !(r[3] & 0x100), out); break;           /* fchmodat2 (kernel 6.6): glibc uses it for AT_SYMLINK_NOFOLLOW; was not translated */
-  case 88: TR(1, r[0], !(r[3] & 0x100), out); break;           /* utimensat */
-  case 36: TR(2, r[1], 0, out); r[0] = run_root(36, r, rest, lnk); return 1; /* symlinkat: the target text stays */
+  case 53: TR(1, r[0], 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;                          /* fchmodat */
+  case 52: if (fid[0][1] && (e = dac_fd_owner(r[0])) < 0) { r[0] = e; return 1; } return 0; /* fchmod: the owner only */
+  case 452: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* fchmodat2 (kernel 6.6): glibc uses it for AT_SYMLINK_NOFOLLOW; was not translated */
+  case 88: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* utimensat */
+  case 36: TR(2, r[1], 0, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(36, r, rest, lnk); return 1; /* symlinkat: the target text stays */
   case 37: {                                                    /* linkat */
     TR(1, r[0], !!(r[4] & 0x400) | FORCE_ABS | KEEP_L2S, out);
     TR(3, r[2], FORCE_ABS, out2);
+    if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
     tnum("linkat", n);
     if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
       n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
     r[0] = n; return 1;
   }
-  case 38: case 276: TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2); r[0] = run_root(nr, r, rest, lnk); return 1; /* renameat renameat2: the names move */
+  case 38: case 276: TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(nr, r, rest, lnk); return 1; /* renameat renameat2: the names move */
   case 5: case 6: case 7: {                                     /* setxattr lsetxattr fsetxattr */
     if (nr != 7) TR(0, AT_FDCWD, nr == 5, out);
     const char *nm = (const char *)r[1]; const char *o = OWNX; int i = 0;
@@ -1000,7 +1183,8 @@ static int hook(long *r, char *scr) {
     if (n == 0 && m >= 0) { if (nr == 7) sc(55, r[0], -1, m, 0, 0, 0); else sc(54, AT_FDCWD, r[0], -1, m, nr == 6 ? 0x100 : 0, 0); }
     r[0] = n; return 1;
   }
-  case 43: case 45: case 49: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
+  case 45: case 49: TR(0, AT_FDCWD, 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break; /* truncate chdir */
+  case 43: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
   case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); break; /* lsetxattr lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
   case 78: {                                                    /* readlinkat: strip the root from the answer */
@@ -1140,7 +1324,12 @@ static int hook(long *r, char *scr) {
     long x[9] = {(long)v, r[2], r[3]};
     r[0] = do_execve(x, out, out2, rest, lnk); tnum("execveat failed", r[0]); return 1;
   }
-  case 221: r[0] = do_execve(r, out, out2, rest, lnk); tnum("execve failed", r[0]); return 1;
+  case 221:
+    if (fid[0][1] && fr_dac && r[0]) { /* x for a fake user other than root */
+      long e2 = resolve(AT_FDCWD, (const char *)r[0], 1, out, rest, lnk);
+      if (e2 >= 0 && (e = path_ok(AT_FDCWD, e2 == 1 ? (const char *)r[0] : out, 1, 1, out2, rest, lnk)) < 0) { r[0] = e; return 1; }
+    }
+    r[0] = do_execve(r, out, out2, rest, lnk); tnum("execve failed", r[0]); return 1;
   /* The app filter kills a blocked call (SIGSYS); fastroot answers it with ENOSYS in a handler. A program must not replace that handler
    * or block the signal: bash -i installs its own handler for SIGSYS (it counts as a terminating signal) and then dies. */
   case 134: /* rt_sigaction(sig, act, oact, size) */

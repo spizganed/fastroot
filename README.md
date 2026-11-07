@@ -5,7 +5,7 @@ The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
 
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".
 
-Status (2026-11-07): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 65 checks; all pass in the Dev app (Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons. `docs/GAPS.md` lists what differs from Linux and how to find it (`FR_ERRS`).
+Status (2026-11-07): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 66 checks; all pass in the Dev app (Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons. `docs/GAPS.md` lists what differs from Linux and how to find it (`FR_ERRS`).
 Speed on 75 378 files: `find` 0.16 to 0.37 s (native 0.36 s), `du` 0.44 s (native 0.26 s).
 
 ## How it works
@@ -55,7 +55,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - The static launcher has no libc: `static.c` has `memset`, `memcpy` and `memmove`; the build uses `-mno-outline-atomics`.
 - O_TMPFILE: `openat` answers EOPNOTSUPP. Qt (KConfig, QSaveFile) then uses a named temp file. Before, `linkat("/proc/self/fd/N")` made a dangling link and Plasma lost its config.
 - Hard links: `ln` works as proot `--link2symlink` does. The xattr `user.fr.nlink` of the hidden file keeps the count: `stat` shows it, and the last `unlink` deletes the file. A link that proot made shows the count of its name; its hidden file stays.
-- The fake root: `chown` keeps the owner in the xattr `user.fr.owner`, and `stat` shows it (a file with a stored owner has the shared group of the app as a mark, so other files cost nothing). The ids and the groups of `setuid` and `setgroups` go through `execve` (`FR_IDS`). A call of the root that gets EACCES runs again with the owner bits it needs.
+- The fake root: `chown` keeps the owner in the xattr `user.fr.owner`, and `stat` shows it (a file with a stored owner has the shared group of the app as a mark, so other files cost nothing). The ids and the groups of `setuid` and `setgroups` go through `execve` (`FR_IDS`). A call of the root that gets EACCES runs again with the owner bits it needs. With `FR_DAC=1`, a fake user other than root gets the rights of the mode bits, as on Linux (`docs/GAPS.md`).
 - SysV IPC (`sysv.c`): shared memory, semaphores and message queues are files in `/dev/shm/.fr-sysv` of the root, mapped by each process. PostgreSQL 18 runs on it.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
 - AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.

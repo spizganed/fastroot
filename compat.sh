@@ -54,6 +54,10 @@ check sysv-ipc python3 'python3 "$SYSV" 2>&1 | tail -1' '^25 passed, 0 failed'
 check chown-stored - 'echo a > co; chown 1234:5678 co; stat -c %u:%g co; chown 0:0 co; stat -c %u:%g co' '1234:5678 0:0'
 check root-override - 'echo a > rw; chmod 444 rw; echo b > rw; cat rw; mkdir rd; chmod 555 rd; touch rd/x && ls rd; chmod 755 rd' 'b x'
 check fake-user runuser 'runuser -u nobody -- sh -c "id -u; touch /tmp/compat-fu.$$; stat -c %u /tmp/compat-fu.$$"; rm -f /tmp/compat-fu.$$' '65534 65534'
+# With FR_DAC=1 (a system that keeps its modes): the rights of a fake user. Without it the kernel allows all: SKIP.
+if [ "${FR_DAC:-}" = 1 ]; then
+check user-rights runuser 'runuser -u nobody -- sh -c "(echo x > /etc/compat-no-$$) 2>/dev/null || echo w-no; cat /etc/shadow >/dev/null 2>&1 || echo r-no; ls /root >/dev/null 2>&1 || echo x-no; head -c4 /etc/passwd; echo; touch /tmp/compat-ur.$$ && rm /tmp/compat-ur.$$ && echo own-ok" | tr "\n" " "' 'w-no r-no x-no root own-ok'
+fi
 check tcp-loopback python3 'python3 -c "
 import socket
 s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1)

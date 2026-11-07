@@ -12,7 +12,7 @@ and what Android does not allow at all. Write a new finding here, with the progr
 - `python3 bench/errs.py <file>...`: counts the lines by call and error, with the programs and sample paths.
 - `bench/suspects.py`: 72 probes of known suspects, one line each (`name: answer`). Run it under fastroot and under
   proot (`bench/run-in.sh`) and compare. Real Linux is the reference: a line that differs from Linux is a gap.
-- `compat.sh`: 65 checks; the score is the PASS count. Add a check for each fixed gap.
+- `compat.sh`: 66 checks (`user-rights` only with `FR_DAC=1`); the score is the PASS count. Add a check for each fixed gap.
 - `bench/run-in.sh` takes `SHIM=` and `LAUNCH=`: test a new build with `adb run-as` and no app build.
 
 Noise in a log: `set_robust_list` ENOSYS (fastroot answers it, see the limits), `ioctl` 0x5413 and 0x802c542a EACCES on
@@ -47,6 +47,14 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
   with mode 0555). Is: `openat`, `mkdirat`, `mknodat`, `unlinkat`, `symlinkat` and `renameat` run again with the owner bits that they need.
 - Supplementary groups. Was: `setgroups` kept nothing, so postgres was not in `ssl-cert` and PostgreSQL had no SSL. Is: kept, and passed through `execve` in `FR_IDS`.
   PostgreSQL 18 now runs as on Linux: `pg_ctlcluster` as root, SSL (TLS 1.3), pgbench 2507 tps.
+- Rights of fake users other than root (`dac` in `translate.c`). Was: the kernel sees the app uid, which owns all files, so
+  `nobody` could write to `/etc`. Is: with `FR_DAC=1`, fastroot checks the mode bits as Linux does: x on each folder of the path,
+  r and w at open, w and x on the folder for a new or removed name, the sticky bit, the owner for chmod, chown and utimes,
+  `access` with the real ids, x at `execve`. Root never comes there (no cost). A bind to a phone folder and a socket, FIFO
+  or device (no user xattr) go to the kernel. `access` of root now says yes for W_OK on a file with mode 0444, as on Linux.
+  Cost for a fake user: pgbench as postgres the same (about 2000 tps, within the noise); `find` +45 %, `du` +12 % as `nobody`.
+  `FR_DAC=1` only for a system whose unpack kept the modes: the old unpack of the app made each file without x 0600, and
+  a fake user could then read nothing. The app sets it when `/var/lib/fastroot/modes-kept` exists.
 
 ## Limits of Android (no fix possible, or a fake only)
 
@@ -60,8 +68,9 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 
 ## Open, in order
 
-1. **Rights of a fake user other than root**: the kernel sees the app uid, which owns all files, so `nobody` can write to `/etc`.
-   proot does the same. A check needs the stored owner and the mode at each open. Also `prctl(PR_SET_KEEPCAPS)` gets EPERM (`setpriv`).
+1. **Old systems**: their files are 0600, so `FR_DAC` stays off there. A repair needs the real modes: `apt-get install --reinstall`
+   of all packages, or the modes from the package files. Also: `stat` does not check x on the folders of its path; a check costs
+   one `stat` for each folder (no cache yet); `prctl(PR_SET_KEEPCAPS)` gets EPERM (`setpriv`).
 2. **musl systems (Alpine)**: they still go to proot. The plan is the static path of the launcher for the musl loader.
 3. **`chroot`**: ENOSYS. proot emulates it. A fake needs a new root for the process and its children (`FR_ROOT`, the loader, `FR_LIBPATH`).
 4. **Path calls of new kernels**: `getxattrat` and friends (6.13), `file_getattr` (6.17), `name_to_handle_at`, `fanotify_mark`.
