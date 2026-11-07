@@ -34,6 +34,20 @@ import socket,os
 p=\"/tmp/compat-s.$$\"
 s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1)
 c=socket.socket(socket.AF_UNIX); c.connect(p); a,_=s.accept(); c.send(b\"hi\"); print(a.recv(2)); os.unlink(p)"' "b'hi'"
+check unix-socket-long python3 'python3 -c "
+import socket,os
+d=\"/tmp/\"+\"x\"*80; os.makedirs(d, exist_ok=True); p=d+\"/\"+\"y\"*20
+s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1)
+c=socket.socket(socket.AF_UNIX); c.connect(p); a,_=s.accept(); c.send(b\"hi\"); print(a.recv(2)); os.unlink(p); os.rmdir(d)"' "b'hi'"
+check unix-sockname python3 'python3 -c "
+import socket,os
+s=socket.socket(socket.AF_UNIX); s.bind(\"/tmp/compat-n.$$\"); print(s.getsockname()); os.unlink(\"/tmp/compat-n.$$\")"' '^/tmp/compat-n'
+check proc-comm - 'sleep 2 & p=$!; sleep 0.3; cat /proc/$p/comm; kill $p' '^sleep'
+check proc-cmdline - 'sleep 3 & p=$!; sleep 0.3; tr "\0" " " < /proc/$p/cmdline; kill $p' '^sleep 3'
+check pgrep-f pgrep 'sleep 7.5 & p=$!; sleep 0.3; pgrep -f "sleep 7.5"; kill $p' '^[0-9]'
+check fexecve python3 'python3 -c "import os; fd=os.open(\"/usr/bin/git\", os.O_RDONLY); os.execve(fd, [\"git\", \"--version\"], {})"' 'git version'
+check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
+check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' 'not supported.*a'
 check tcp-loopback python3 'python3 -c "
 import socket
 s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1)

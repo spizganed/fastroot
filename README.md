@@ -5,7 +5,7 @@ The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
 
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".
 
-Status (2026-11-06): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 50 checks; all pass in the Dev app (Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons.
+Status (2026-11-07): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 60 checks; all pass in the Dev app (Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons. `docs/GAPS.md` lists what differs from Linux and how to find it (`FR_ERRS`).
 Speed on 75 378 files: `find` 0.16 to 0.37 s (native 0.36 s), `du` 0.44 s (native 0.26 s).
 
 ## How it works
@@ -41,7 +41,7 @@ The shim also answers for `getuid` and friends (the root user), `ioctl` TCGETS2 
 Works in the app: agentd, tmux sessions, bash, node, python3, git. The agentd protocol tests give the same result as with proot (5 of 16 fail with both).
 Two causes took long to find: python and gcc are not PIE and want the addresses at 0x400000, so the launcher is linked at 0x1000000000;
 and the app filter answers ENOSYS for `accept` (202), which the hook turns into `accept4`.
-Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each hooked call with its pid, exits with the module and offset, crashes), `probe.c` (lists the calls the app filter blocks: 18, 42, 51, 58), `t5.c` (pty test).
+Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each hooked call with its pid, exits with the module and offset, crashes), `FR_ERRS=<file>` (each ENOSYS, EPERM and EACCES; `bench/errs.py` counts them), `probe.c` (lists the calls the app filter blocks: 18, 42, 51, 58), `t5.c` (pty test).
 
 ## Open
 

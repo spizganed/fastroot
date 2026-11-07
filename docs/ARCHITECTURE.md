@@ -16,8 +16,11 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
     the root, `..` clamped at the root), and runs `execve` through the loader. It also fakes what an app cannot see:
     the root user, `/proc/stat` and friends, a NETLINK_ROUTE socket, link2symlink hard links, binds. A bind whose folder
     the root lacks is added to the listing of its parent (`getdents64`) and found by a lookup with a directory fd (`bind_by_name`).
+    It names each process after its file (`FR_COMM`, set by the launcher) and gives `/proc/<pid>/cmdline` without the
+    launcher and the loader (a memfd). With `FR_ERRS` the hook runs every call itself and logs the errors (`fr_errlog`).
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh`: 50 checks to run under fastroot. `bench/`: fastroot against proot, 28 tasks (`merge.py` makes the table, `data/` keeps the raw runs).
+- `compat.sh`: 60 checks to run under fastroot. `bench/`: fastroot against proot, 29 tasks (`merge.py` makes the table, `data/` keeps the raw runs);
+  `suspects.py` and `errs.py` for the gap hunt (`docs/GAPS.md`).
 - Debug: `probe.c` lists the calls that the app filter blocks. `t*.c` are small tests.
 
 ## Main flow

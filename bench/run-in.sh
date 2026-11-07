@@ -3,6 +3,7 @@
 # Run it as the app user: adb shell run-as <app id> sh cache/run-in.sh proot|fastroot <distro> <nativeLibraryDir> 'command'
 MODE=$1 DISTRO=$2 N=$3; shift 3
 SHIM=${SHIM:-$N/libfastroot.so}  # SHIM=<path>: test a new build of the shim; ld.so maps it from the app folder
+LAUNCH=${LAUNCH:-$N/libfastroot-launch.so}  # LAUNCH=<path>: a new build of the launcher (run-as can start a file of the app folder)
 APP=${PWD#/data/user/0/}; APP=${APP#/data/data/}; APP=${APP%%/*}
 F=/data/data/$APP/files R=/data/data/$APP/files/$DISTRO
 export TMPDIR=/data/data/$APP/cache
@@ -23,6 +24,6 @@ MAIN=${MAIN#:}; L=$MAIN
 for d in ${MAIN%%:*}/*/; do ls $d | grep -q '^lib.*\.so' && L=$L:${d%/}; done
 cd $R/root && exec env -u LD_LIBRARY_PATH FR_ROOT=$R FR_SHIM=$SHIM FR_LIBPATH=$L \
   "FR_BINDS=/dev/shm=$F/shm;/dev/fd=/proc/self/fd;/dev/stdin=/proc/self/fd/0;/dev/stdout=/proc/self/fd/1;/dev/stderr=/proc/self/fd/2$FB" \
-  FR_LAUNCH=$N/libfastroot-launch.so FR_EXE=/usr/bin/env \
-  $N/libfastroot-launch.so $LD --library-path $L --preload $SHIM \
+  FR_LAUNCH=$LAUNCH FR_EXE=/usr/bin/env \
+  $LAUNCH $LD --library-path $L --preload $SHIM \
   $R/usr/bin/env -i $E bash -c "$*"

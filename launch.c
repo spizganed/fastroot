@@ -28,6 +28,7 @@ typedef struct { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align
 // The seccomp filter of an app kills a program with SIGSYS when it makes a call that is not allowed. proot answers ENOSYS. So do we,
 // from the first instruction. The handler stays installed when the loader runs. launch prints the number when FR_DEBUG is set.
 static int dbg_on, novdso;
+void fr_errlog(long nr, long res, long a0, const char *path); /* translate.c */
 static void on_sys(int sig, char *si, char *uc) {
   (void)sig;
   if (dbg_on) {
@@ -37,6 +38,7 @@ static void on_sys(int sig, char *si, char *uc) {
     m[k++] = '\n';
     sc(64, 2, (long)m, k, 0, 0, 0);
   }
+  fr_errlog(*(int *)(si + 24), -38, *(long *)(uc + 184), 0);
   *(long *)(uc + 184) = -38;
 }
 
@@ -84,6 +86,16 @@ void start_c(u64 *sp) {
   const char *st = argv[1];
   int is_static = argc >= 4 && st[0] == '-' && st[1] == '-' && st[2] == 's' && st[3] == 't' && st[4] == 'a' && st[5] == 't' && st[6] == 'i' && st[7] == 'c' && !st[8];
   if (is_static) fr_static_setup(envp);
+  { /* the name of the process: FR_COMM (the file of execve, translate.c), else the last part of FR_EXE */
+    const char *cm = 0, *ex = 0;
+    for (char **e = envp; *e; e++) {
+      const char *v = *e;
+      if (v[0] == 'F' && v[1] == 'R' && v[2] == '_' && v[3] == 'C' && v[4] == 'O' && v[5] == 'M' && v[6] == 'M' && v[7] == '=') cm = v + 8;
+      if (v[0] == 'F' && v[1] == 'R' && v[2] == '_' && v[3] == 'E' && v[4] == 'X' && v[5] == 'E' && v[6] == '=') ex = v + 7;
+    }
+    if (!cm && ex) { cm = ex; for (const char *q = ex; *q; q++) if (*q == '/' && q[1]) cm = q + 1; }
+    if (cm && *cm) { char nm[16]; int k = 0; while (cm[k] && cm[k] != '/' && k < 15) { nm[k] = cm[k]; k++; } nm[k] = 0; sc(167, 15, (long)nm, 0, 0, 0, 0); } /* PR_SET_NAME */
+  }
   const char *prog = is_static ? argv[2] : argv[1];
   long pargc = is_static ? argc - 3 : argc - 1;
   char **pargv = is_static ? argv + 3 : argv + 1;

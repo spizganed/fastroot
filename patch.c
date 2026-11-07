@@ -24,6 +24,7 @@ extern void fr_common(void);
 extern uint8_t fr_tab[512]; extern char fr_switch; /* translate.c */
 static int patched;
 extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256]; extern int fr_nbind; extern long fr_uid;
+extern char fr_errs, fr_errs_file[300], fr_env_errs[320]; void fr_errlog(long nr, long res, long a0, const char *path);
 extern char fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
 extern size_t fr_rootlen;
 
@@ -31,7 +32,7 @@ extern size_t fr_rootlen;
 static int is_path(long nr) {
   if (nr < 0) return !getenv("FR_NOUNK");
   if (nr == 64) return 1; /* write: the stub passes it on until fr_tab[64] is set (a fake netlink socket exists) */
-  if (getenv("FR_ALL")) return 1; /* debug: hook every site, FR_TRACE then shows the call before a crash */
+  if (getenv("FR_ALL") || getenv("FR_ERRS")) return 1; /* debug: hook every site, FR_TRACE then shows the call before a crash */
   const char *only = getenv("FR_ONLY");
   if (only && atoi(only) != nr) return 0;
   for (size_t i = 0; i < NPATH; i++) if (PATHNR[i] == nr) return 1;
@@ -81,6 +82,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *uc_) {
     m[k++] = '\n';
     fr_tw(m, k);
   }
+  fr_errlog(si->si_syscall, -38, uc->uc_mcontext.regs[0], 0);
   uc->uc_mcontext.regs[0] = -38; /* ENOSYS */
 }
 
@@ -203,6 +205,8 @@ __attribute__((constructor)) static void fr_init(void) {
   fr_trace = getenv("FR_TRACE") != NULL;
   if (fr_trace) { const char *tv = getenv("FR_TRACE"); snprintf(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof fr_trace_file) strcpy(fr_trace_file, tv); }
   sys_debug = getenv("FR_DEBUG") != NULL;
+  const char *ev = getenv("FR_ERRS");
+  if (ev) { fr_errs = 1; snprintf(fr_env_errs, sizeof fr_env_errs, "FR_ERRS=%s", ev); if (ev[0] == '/' && strlen(ev) < sizeof fr_errs_file) strcpy(fr_errs_file, ev); }
   struct sigaction sa; memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = on_sigsys; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
   sigaction(SIGSYS, &sa, NULL);
@@ -227,5 +231,9 @@ __attribute__((constructor)) static void fr_init(void) {
   snprintf(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=%s", lib);
   for (size_t i = 0; i < NPATH; i++) fr_tab[PATHNR[i]] = 1;
   dl_iterate_phdr(cb, NULL);
+  /* FR_ERRS: every call goes through the hook, which logs the errors. Not with fr_switch (Go, Bun): a signal handler that makes a
+     call while the hook waits in a call would get the same stack of the thread. Not clone, clone3 and rt_sigreturn: they
+     return on another stack. Not exit and exit_group: no return. */
+  if (fr_errs && !fr_switch) for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) fr_tab[i] = 1;
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %d sites patched\n", patched);
 }
