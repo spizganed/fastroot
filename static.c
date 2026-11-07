@@ -73,6 +73,7 @@ void fr_static_setup(char **envp) {
   const char *exe = genv(envp, "FR_EXE");
   if (exe && sl(exe) < sizeof fr_exe) put(fr_exe, sizeof fr_exe, exe);
   fr_uid = sc(174, 0, 0, 0, 0, 0, 0);
+  { extern void fr_ids_init(const char *); fr_ids_init(genv(envp, "FR_IDS")); }
   for (size_t i = 0; i < FR_NPATH; i++) fr_tab[FR_PATHNR[i]] = 1;
   fr_switch = genv(envp, "FR_NOSWITCH") ? 0 : 1; /* Go has stacks of 2 KiB to 16 KiB: the hook needs a stack of its own */
 }

@@ -60,6 +60,11 @@ unsigned long fr_stack_for(unsigned long unused) {
   return 0;
 }
 static uint32_t fid[2][3]; /* the fake ids: [uid, gid][real, effective, saved] */
+/* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Was: a new program was root again
+   (pg_createcluster sets the uid of postgres, then initdb said "cannot be run as root"). */
+void fr_ids_init(const char *v) {
+  for (int i = 0; i < 6 && v && *v; i++) { uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0'); fid[i / 3][i % 3] = x; if (*v == ',') v++; }
+}
 char fr_trace;
 char fr_trace_file[300]; /* FR_TRACE=<file>: the trace goes to this file (a daemon has no stderr) */
 void fr_tw(const char *m, size_t n);
@@ -300,7 +305,12 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   size_t s = 40, na = argc;
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
-  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=")) e[ne++] = envp[i];
+  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=")) e[ne++] = envp[i];
+  if (fid[0][0] | fid[0][1] | fid[0][2] | fid[1][0] | fid[1][1] | fid[1][2]) {
+    char *ev = pool; mcopy(ev, "FR_IDS=", 7); size_t k = 7;
+    for (int i = 0; i < 6; i++) { uint32_t x = fid[i / 3][i % 3]; char d[12]; int dn = 0; do { d[dn++] = '0' + x % 10; x /= 10; } while (x); while (dn) ev[k++] = d[--dn]; ev[k++] = i < 5 ? ',' : 0; }
+    pool += k; e[ne++] = ev;
+  }
   { /* FR_COMM: the kernel names a process after the file of execve (ps, pgrep, tmux). The launcher sets that name (PR_SET_NAME);
        the kernel would show "libfastroot-lau". 15 bytes, like the kernel. */
     const char *b = cur; for (const char *q = cur; *q; q++) if (*q == '/' && q[1]) b = q + 1;
@@ -414,11 +424,31 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
 }
 
 // Android does not allow link(). Like proot --link2symlink: the file moves to ".l2s.NAME.dddd" and both names become symlinks to it.
+/* The link count of a hidden file of --link2symlink. fastroot keeps it in the xattr user.fr.nlink; proot keeps it in the name
+   (".l2s.NAME0001.0116": 116 names). -1: no count known. Was: st_nlink 1 always; shadow-utils checks for 2 after its lock link
+   ("lock file already used"), so groupadd and useradd failed and dpkg could not configure packages that add a group. */
+static int is_l2s(const char *p) { size_t n = slen(p), b = n; while (b && p[b - 1] != '/') b--; return n - b > 5 && pre(p + b, ".l2s."); }
+static long l2s_get(const char *p) {
+  char v[16]; long n = sc(8, (long)p, (long)"user.fr.nlink", (long)v, sizeof v - 1, 0, 0); /* getxattr */
+  long c = 0;
+  if (n > 0) { for (long i = 0; i < n && v[i] >= '0' && v[i] <= '9'; i++) c = c * 10 + v[i] - '0'; return c; }
+  size_t l = slen(p), d = l; while (d && p[d - 1] >= '0' && p[d - 1] <= '9') d--;
+  if (l - d < 4 || !d || p[d - 1] != '.') return -1;
+  for (size_t i = d; i < l; i++) c = c * 10 + p[i] - '0';
+  return c;
+}
+static void l2s_set(const char *p, long c) {
+  char v[16]; int k = 0; char d[12]; int dn = 0; do { d[dn++] = '0' + c % 10; c /= 10; } while (c); while (dn) v[k++] = d[--dn];
+  sc(5, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); /* setxattr */
+}
+static void l2s_nlink(const char *p, uint32_t *nl) { if (p && *nl == 1 && is_l2s(p)) { long c = l2s_get(p); if (c > 1) *nl = (uint32_t)c; } }
 static long emulate_link(const char *oldp, const char *newp, char *rest, char *lnk) {
   long n = sc(78, AT_FDCWD, (long)oldp, (long)lnk, PATHMAX - 1, 0, 0);
   if (n > 0) { /* old is a symlink: the new name gets the same link */
     lnk[n] = 0;
-    return sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
+    long r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
+    if (r == 0 && is_l2s(lnk)) { long c = l2s_get(lnk); if (c >= 2) l2s_set(lnk, c + 1); }
+    return r;
   }
   size_t ol = slen(oldp), b = ol;
   while (b > 0 && oldp[b - 1] != '/') b--;
@@ -440,11 +470,14 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   if (r < 0) { sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); return r; }
   r = sc(36, (long)rest, AT_FDCWD, (long)oldp, 0, 0, 0);
   if (r < 0) { sc(35, AT_FDCWD, (long)newp, 0, 0, 0, 0); sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); }
+  else l2s_set(rest, 2);
   return r;
 }
 
 // st_uid and st_gid (two words in a row): the files of the app belong to root.
-static void fake_owner(uint32_t *ug) { if (ug[0] == (uint32_t)fr_uid) ug[0] = 0; if (ug[1] == (uint32_t)fr_uid || ug[1] == (uint32_t)(fr_uid & 0xffff) ) ug[1] = 0; }
+/* A file of the app shows the effective fake ids as its owner, as with proot -0 (it takes the saved ids). Was: always 0; PostgreSQL
+   under the uid of postgres said "data directory has wrong ownership". */
+static void fake_owner(uint32_t *ug) { if (ug[0] == (uint32_t)fr_uid) ug[0] = fid[0][1]; if (ug[1] == (uint32_t)fr_uid || ug[1] == (uint32_t)(fr_uid & 0xffff) ) ug[1] = fid[1][1]; }
 
 
 // ---- Fake netlink (NETLINK_ROUTE). Android blocks it for apps, so getifaddrs fails. A socketpair stands in: a request sent on the
@@ -643,6 +676,7 @@ void fr_errlog(long nr, long res, long a0, const char *path) {
   if (fr_errs_file[0]) sc(57, fd, 0, 0, 0, 0, 0);
 }
 static int hook(long *r, char *scr);
+long fr_sysv(long nr, long *r); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
    return to the hook, or return on a new stack. */
 int fr_hook(long *r, char *scr) {
@@ -687,6 +721,8 @@ static int hook(long *r, char *scr) {
       m[k++] = '\n'; tw(m, k);
     }
     return 0;
+  case 186: case 187: case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:
+    r[0] = fr_sysv(nr, r); return 1;                             /* SysV IPC: no kernel support in Android (sysv.c) */
   case 18: case 42: case 51: case 58: case 99: case 293: r[0] = -38; return 1; /* the app filter kills these (SIGSYS, also when a thread blocks it): ENOSYS */
   /* ids: the root user; a program that drops its rights (apt does) sees what it set. State of this process only. */
   case 174: r[0] = fid[0][0]; return 1;                          /* getuid */
@@ -756,18 +792,29 @@ static int hook(long *r, char *scr) {
   case 79: {                                                    /* newfstatat */
     TR(1, r[0], !(r[3] & 0x100), out);
     long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);
-    if (n == 0) fake_owner((uint32_t *)((char *)r[2] + 24));
+    if (n == 0) { fake_owner((uint32_t *)((char *)r[2] + 24)); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
     r[0] = n; return 1;
   }
   case 291: {                                                   /* statx: uid at 20, gid at 24 */
     TR(1, r[0], !(r[2] & 0x100), out);
     long n = sc(291, r[0], r[1], r[2], r[3], r[4], 0);
-    if (n == 0) fake_owner((uint32_t *)((char *)r[4] + 20));
+    if (n == 0) { fake_owner((uint32_t *)((char *)r[4] + 20)); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
     r[0] = n; return 1;
   }
   case 48: TR(1, r[0], 1, out); break;                          /* faccessat */
   case 439: TR(1, r[0], !(r[3] & 0x100), out); break;           /* faccessat2 */
-  case 35: TR(1, r[0], KEEP_L2S, out); break; /* unlinkat: the link goes, not the file */
+  case 35: {                                                    /* unlinkat: the link goes, not the file */
+    TR(1, r[0], KEEP_L2S, out);
+    if (r[2] & 0x200) break;                                      /* AT_REMOVEDIR */
+    long m = sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0);
+    if (m <= 0) break;
+    lnk[m] = 0;
+    if (!is_l2s(lnk)) break;
+    long n = sc(35, r[0], r[1], 0, 0, 0, 0);
+    if (n == 0) { long c = l2s_get(lnk); char v[2]; /* only a count that fastroot keeps (the xattr): the last name deletes the file */
+      if (c >= 1 && sc(8, (long)lnk, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { if (c <= 1) sc(35, AT_FDCWD, (long)lnk, 0, 0, 0, 0); else l2s_set(lnk, c - 1); } }
+    r[0] = n; return 1;
+  }
   case 34: TR(1, r[0], 0, out); break;                          /* mkdirat */
   case 33: {                                                    /* mknodat */
     TR(1, r[0], 0, out);
@@ -875,6 +922,10 @@ static int hook(long *r, char *scr) {
       fake[nfake].fd = sv[0]; fake[nfake].peer = sv[1]; fake[nfake].ino = ino_of(sv[0]); nfake++;
       fr_tab[64] = 1; /* write goes through the hook from now on: Firefox writes its requests to the netlink socket */
       r[0] = sv[0]; return 1;
+    }
+    if ((r[0] & 0xffffffff) == 16) { /* another netlink protocol: SELinux says EACCES. libaudit (groupadd, useradd, su) goes on
+                                        only for EPROTONOSUPPORT, as on a kernel without it (proot gives that). Was: "Cannot open audit interface". */
+      long n = sc(198, r[0], r[1], r[2], 0, 0, 0); r[0] = n == -13 ? -93 : n; return 1;
     }
     return 0;
   case 64: { /* write: only to a fake netlink socket */

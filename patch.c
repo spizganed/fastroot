@@ -212,6 +212,7 @@ __attribute__((constructor)) static void fr_init(void) {
   sigaction(SIGSYS, &sa, NULL);
   if (getenv("FR_TRACE")) { fr_where = where; struct sigaction sg; memset(&sg, 0, sizeof sg); sg.sa_sigaction = on_segv; sg.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sg, NULL); sigaction(SIGBUS, &sg, NULL); sigaction(SIGILL, &sg, NULL); }
   fr_uid = getuid();
+  { extern void fr_ids_init(const char *); fr_ids_init(getenv("FR_IDS")); }
   const char *bi = getenv("FR_BINDS");
   if (bi && strlen(bi) < 8000) snprintf(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=%s", bi);
   while (bi && *bi && fr_nbind < 48) { /* "virt=host;virt=host" */

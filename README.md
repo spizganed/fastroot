@@ -5,7 +5,7 @@ The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
 
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".
 
-Status (2026-11-07): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 60 checks; all pass in the Dev app (Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons. `docs/GAPS.md` lists what differs from Linux and how to find it (`FR_ERRS`).
+Status (2026-11-07): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 62 checks; all pass in the Dev app (Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons. `docs/GAPS.md` lists what differs from Linux and how to find it (`FR_ERRS`).
 Speed on 75 378 files: `find` 0.16 to 0.37 s (native 0.36 s), `du` 0.44 s (native 0.26 s).
 
 ## How it works
@@ -54,7 +54,8 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - The stub keeps the return address in x16 and uses no stack for a call that takes no path. A program can share its stack with a child (vfork through `clone`), and a frame on it would break. A path call gets a frame of 160 bytes on the caller stack; no FP register is saved (`fr_hook` is built with `-mgeneral-regs-only`). A patched site clobbers x16 and x17.
 - The static launcher has no libc: `static.c` has `memset`, `memcpy` and `memmove`; the build uses `-mno-outline-atomics`.
 - O_TMPFILE: `openat` answers EOPNOTSUPP. Qt (KConfig, QSaveFile) then uses a named temp file. Before, `linkat("/proc/self/fd/N")` made a dangling link and Plasma lost its config.
-- Hard links: `ln` works as proot `--link2symlink` does. The hidden file stays when the last name goes. `st_nlink` is 1.
+- Hard links: `ln` works as proot `--link2symlink` does. The xattr `user.fr.nlink` of the hidden file keeps the count: `stat` shows it, and the last `unlink` deletes the file. A link that proot made shows the count of its name; its hidden file stays.
+- SysV IPC (`sysv.c`): shared memory, semaphores and message queues are files in `/dev/shm/.fr-sysv` of the root, mapped by each process. PostgreSQL 18 runs on it.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
 - AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.
 - Tested 2026-11-05 in the Dev app (Ubuntu 26.04, a copy of the main system): Syncthing (GUI, relay, folder scan and file watcher), tailscaled with headscale as the control server (two nodes, direct ping 2 ms, Tailscale SSH with and without a pty), headscale itself. compat.sh on Debian 13: 34 pass.

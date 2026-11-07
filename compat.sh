@@ -4,6 +4,7 @@
 #   sh compat.sh [name-filter]    one line for each check: PASS or FAIL, the name, 1 line of output
 # Needs the programs of the Dev Ubuntu. A program that is not installed gives SKIP.
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+D=$(cd "$(dirname "$0")" && pwd); SYSV=$D/bench/sysv-test.py; [ -f "$SYSV" ] || SYSV=$D/sysv-test.py; export SYSV
 W=/tmp/compat.$$
 mkdir -p "$W" && cd "$W" || exit 1
 FILTER=${1:-}
@@ -48,6 +49,8 @@ check pgrep-f pgrep 'sleep 7.5 & p=$!; sleep 0.3; pgrep -f "sleep 7.5"; kill $p'
 check fexecve python3 'python3 -c "import os; fd=os.open(\"/usr/bin/git\", os.O_RDONLY); os.execve(fd, [\"git\", \"--version\"], {})"' 'git version'
 check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
 check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' 'not supported.*a'
+check groupadd groupadd 'groupadd -g 4242 compatg && getent group compatg; groupdel compatg' 'compatg'
+check sysv-ipc python3 'python3 "$SYSV" 2>&1 | tail -1' '^25 passed, 0 failed'
 check tcp-loopback python3 'python3 -c "
 import socket
 s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1)
