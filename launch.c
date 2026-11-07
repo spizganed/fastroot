@@ -28,6 +28,7 @@ typedef struct { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align
 // The seccomp filter of an app kills a program with SIGSYS when it makes a call that is not allowed. proot answers ENOSYS. So do we,
 // from the first instruction. The handler stays installed when the loader runs. launch prints the number when FR_DEBUG is set.
 static int dbg_on, novdso;
+static const char *execfn; /* FR_EXE: AT_EXECFN */
 void fr_errlog(long nr, long res, long a0, const char *path); /* translate.c */
 static void on_sys(int sig, char *si, char *uc) {
   (void)sig;
@@ -93,6 +94,7 @@ void start_c(u64 *sp) {
       if (v[0] == 'F' && v[1] == 'R' && v[2] == '_' && v[3] == 'C' && v[4] == 'O' && v[5] == 'M' && v[6] == 'M' && v[7] == '=') cm = v + 8;
       if (v[0] == 'F' && v[1] == 'R' && v[2] == '_' && v[3] == 'E' && v[4] == 'X' && v[5] == 'E' && v[6] == '=') ex = v + 7;
     }
+    execfn = ex;
     if (!cm && ex) { cm = ex; for (const char *q = ex; *q; q++) if (*q == '/' && q[1]) cm = q + 1; }
     if (cm && *cm) { char nm[16]; int k = 0; while (cm[k] && cm[k] != '/' && k < 15) { nm[k] = cm[k]; k++; } nm[k] = 0; sc(167, 15, (long)nm, 0, 0, 0, 0); } /* PR_SET_NAME */
   }
@@ -166,7 +168,7 @@ void start_c(u64 *sp) {
   *w++ = 5; *w++ = eh->phnum;
   *w++ = 7; *w++ = 0;
   *w++ = 9; *w++ = base + eh->entry;
-  *w++ = 31; *w++ = (u64)prog;
+  *w++ = 31; *w++ = (u64)(execfn ? execfn : prog); /* AT_EXECFN: the path in the root (FR_EXE), not the loader on the phone. Was: the phone path */
   *w++ = 0; *w++ = 0;
   __asm__ volatile("mov sp, %0\n\tmov x0, xzr\n\tbr %1" : : "r"(nsp), "r"(base + eh->entry) : "memory");
   for (;;) { }

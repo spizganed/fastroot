@@ -51,6 +51,12 @@ t('semop-blocks-then-wakes', r == 0 and 0.2 < dt < 3, dt)
 ts = (ctypes.c_long * 2)(0, 200000000)
 b = sembuf(1, -1, 0); t0 = time.time()
 t('semtimedop-timeout', l.semtimedop(s, ctypes.byref(b), 1, ts) == -1 and ctypes.get_errno() == 11 and time.time() - t0 >= 0.15)
+pid = os.fork()
+if pid == 0:
+    b = sembuf(1, 3, 0x1000); l.semop(s, ctypes.byref(b), 1); os._exit(0)
+os.waitpid(pid, 0)
+t('sem-undo', l.semctl(s, 1, GETVAL) == 0)
+t('proc-sysvipc', any(str(s) in line.split()[1:2] for line in open('/proc/sysvipc/sem')))
 t('sem-rmid', l.semctl(s, 0, IPC_RMID) == 0 and l.semctl(s, 0, GETVAL) == -1)
 
 # message queues

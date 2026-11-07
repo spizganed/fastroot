@@ -55,10 +55,20 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
   Cost for a fake user: pgbench as postgres the same (about 2000 tps, within the noise); `find` +45 %, `du` +12 % as `nobody`.
   `FR_DAC=1` only for a system whose unpack kept the modes: the old unpack of the app made each file without x 0600, and
   a fake user could then read nothing. The app sets it when `/var/lib/fastroot/modes-kept` exists.
+- Capabilities of the fake root: `capget` shows all, `capset` and `prctl` (KEEPCAPS, CAPBSET_DROP, SECUREBITS, CAP_AMBIENT) succeed;
+  after `setuid` with KEEPCAPS the caps stay. Was: EPERM (`setpriv`).
+- Path calls of newer kernels: `fanotify_mark`, `name_to_handle_at`, `open_tree`, `getxattrat` and friends (6.13), `file_getattr` (6.17).
+- `getsockname` and `getpeername` of a socket with a long path show the path of the program (a table of 32 sockets).
+- `/proc`: `maps` without the root prefix, `environ` without the `FR_` variables, `status` of the process with the fake ids
+  and groups, and `AT_EXECFN` (getauxval) is the path in the root. The launcher sets it, and the shim sets it again after glibc's loader.
+- SysV: `SEM_UNDO` is undone at `exit_group` (not after a kill by a signal or an exec); `/proc/sysvipc/*` lists the objects (`ipcs`).
+- `chroot`: a new root for the process and its programs (`FR_ROOT`, `FR_LIBPATH` from the new root). Was: ENOSYS.
+- With `FR_DAC=1`, `stat` checks x on the folders of its path. A one-entry cache (the last folder that passed) keeps
+  `du` as `nobody` at +26 % (root: no change).
 
 ## Limits of Android (no fix possible, or a fake only)
 
-- The app seccomp filter kills `chroot`, `set_robust_list`, `rseq`, `vhangup`, `lookup_dcookie` and `nfsservctl` (`probe.c`
+- The app seccomp filter kills `chroot` (fastroot emulates it), `set_robust_list`, `rseq`, `vhangup`, `lookup_dcookie` and `nfsservctl` (`probe.c`
   finds them). fastroot answers ENOSYS. Robust mutexes are not cleaned up when a thread dies. `accept` gets ENOSYS: fastroot uses `accept4`.
 - SELinux: no `io_uring` (Node falls back), no `perf_event_open`, no `bpf`, no `userfaultfd`, no raw and packet sockets,
   no NETLINK other than the fake route socket, no other uid in `/proc/<pid>`, no `security.*` xattr writes.
@@ -68,14 +78,10 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 
 ## Open, in order
 
-1. **Old systems**: their files are 0600, so `FR_DAC` stays off there. A repair needs the real modes: `apt-get install --reinstall`
-   of all packages, or the modes from the package files. Also: `stat` does not check x on the folders of its path; a check costs
-   one `stat` for each folder (no cache yet); `prctl(PR_SET_KEEPCAPS)` gets EPERM (`setpriv`).
-2. **musl systems (Alpine)**: they still go to proot. The plan is the static path of the launcher for the musl loader.
-3. **`chroot`**: ENOSYS. proot emulates it. A fake needs a new root for the process and its children (`FR_ROOT`, the loader, `FR_LIBPATH`).
-4. **Path calls of new kernels**: `getxattrat` and friends (6.13), `file_getattr` (6.17), `name_to_handle_at`, `fanotify_mark`.
-   glibc 2.42 does not use them yet.
-5. **Leaks of the host**: `/proc/self/maps` and `AT_EXECFN` show real paths; `/proc/self/environ` shows the `FR_` variables;
-   `getsockname` of a socket with a long path shows `/proc/self/fd/N/name`.
-6. **Borrowed test suites**: LTP (the syscalls part), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot
+1. **Old systems** (their files are 0600 from the old unpack of the app): Settings, Linux systems, "Fix file modes" downloads the
+   tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). Built, not tested yet.
+2. **Borrowed test suites**: LTP (the syscalls part), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot
    with `FR_ERRS`, and the same suites on Linux on the PC, then compare.
+3. **Other systems**: Arch next (glibc, so the same path), then musl (Alpine): its loader must be patched at each `mmap` of a text.
+4. **Small**: a symbolic link always belongs to root (no user xattr on a link); `status` of another process shows the real ids;
+   `stat` in a folder of another process sees a change of rights only at the next folder (the walk cache).

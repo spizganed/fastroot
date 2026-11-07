@@ -64,7 +64,7 @@ static uint32_t fid[2][3]; /* the fake ids: [uid, gid][real, effective, saved] *
 /* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Was: a new program was root again
    (pg_createcluster sets the uid of postgres, then initdb said "cannot be run as root"). */
 #define NGRP 64
-static uint32_t fgrp[NGRP]; static int nfgrp; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
+static uint32_t fgrp[NGRP]; static int nfgrp; static char fkeepcaps; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
 void fr_ids_init(const char *v) { /* after the 6 ids: the groups */
   for (int i = 0; i < 6 + NGRP && v && *v; i++) {
     uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0');
@@ -312,7 +312,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   size_t s = 40, na = argc;
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
-  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=")) e[ne++] = envp[i];
+  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=")) e[ne++] = envp[i];
   if (fid[0][0] | fid[0][1] | fid[0][2] | fid[1][0] | fid[1][1] | fid[1][2] | nfgrp) {
     char *ev = pool; mcopy(ev, "FR_IDS=", 7); size_t k = 7; int all = 6 + nfgrp;
     for (int i = 0; i < all; i++) { uint32_t x = i < 6 ? fid[i / 3][i % 3] : fgrp[i - 6]; char d[12]; int dn = 0; do { d[dn++] = '0' + x % 10; x /= 10; } while (x); while (dn) ev[k++] = d[--dn]; ev[k++] = i < all - 1 ? ',' : 0; }
@@ -329,6 +329,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
+    if (k != 0 && k != 2) /* FR_ROOT and FR_LIBPATH: always ours (chroot changes them) */
     for (size_t i = 0; i < envc; i++) { size_t j = 0; while (j <= nl && envp[i][j] == want[k][j]) j++; if (j > nl) have = 1; }
     if (!have) e[ne++] = (char *)want[k];
   }
@@ -682,52 +683,103 @@ static long fake_request(int i, const unsigned char *req, long n) {
    or "launch --static prog A args". ps, pgrep -f and pkill -f must see "A args", as the kernel shows them without fastroot.
    The open gets a memfd with that text. Returns the fd, or 0 when the file is not such a cmdline (the open runs as it is). */
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static void put_dec(char *m, long *k, uint32_t v) { char d[12]; int n = 0; do { d[n++] = '0' + v % 10; v /= 10; } while (v); while (n) m[(*k)++] = d[--n]; }
+/* The /proc files that show fastroot: cmdline (the launcher and the loader), maps (the root prefix), environ (the FR_ variables),
+   status of this process (the real ids). An open of one gets a memfd with what Linux would show. Returns the fd, or 0 when the
+   file is none of them (the open runs as it is). */
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
+  int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status */
+  const char *q;
   if (pre(p, "/proc/")) {
-    const char *q = p + 6;
-    if (pre(q, "self/")) q += 5; else if (pre(q, "thread-self/")) q += 12;
-    else { const char *d = q; while (*q >= '0' && *q <= '9') q++; if (q == d || *q++ != '/') return 0;
+    q = p + 6;
+    if (pre(q, "self/")) { q += 5; self = 1; } else if (pre(q, "thread-self/")) { q += 12; self = 1; }
+    else { const char *d = q; long v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (q == d || *q++ != '/') return 0;
+           self = v == sc(172, 0, 0, 0, 0, 0, 0);
            if (pre(q, "task/")) { q += 5; d = q; while (*q >= '0' && *q <= '9') q++; if (q == d || *q++ != '/') return 0; } }
-    if (!streq(q, "cmdline")) return 0;
   } else {
-    if (!streq(p, "cmdline") || dfd == AT_FDCWD) return 0;
+    if (dfd == AT_FDCWD) return 0;
     char ln[32]; fdlink(ln, dfd);
     long m = sc(78, AT_FDCWD, (long)ln, (long)lnk, 64, 0, 0);
     if (m < 7 || !pre(lnk, "/proc/")) return 0;
+    lnk[m] = 0; const char *t = lnk + 6; long v = 0; while (*t >= '0' && *t <= '9') v = v * 10 + (*t++ - '0');
+    self = v == sc(172, 0, 0, 0, 0, 0, 0);
+    q = p;
   }
+  if (streq(q, "cmdline")) kind = 1; else if (streq(q, "maps")) kind = 2; else if (streq(q, "environ")) kind = 3; else if (streq(q, "status") && self) kind = 4;
+  if (!kind) return 0;
   long fd = sc(56, dfd, (long)p, 0x80000, 0, 0, 0);
   if (fd < 0) return fd;
-  enum { BUF = 128 << 10 };
-  long m = sc(222, 0, BUF, 3, 0x22, -1, 0);
+  unsigned long cap = 256 << 10;
+  long m = sc(222, 0, cap, 3, 0x22, -1, 0);
   if (m < 0 && m > -4096) { sc(57, fd, 0, 0, 0, 0, 0); return 0; }
-  char *b = (char *)m; long n = 0, k;
-  while (n < BUF && (k = sc(63, fd, (long)b + n, BUF - n, 0, 0, 0)) > 0) n += k;
-  long i = 0, out = -1; const char *argv0 = 0;
+  long n = 0, k;
+  for (;;) {                                                       /* the whole file; a big maps grows the buffer */
+    if ((unsigned long)n == cap) { if (cap >= (16UL << 20)) break; long m2 = sc(216, m, cap, cap * 2, 1 /* MREMAP_MAYMOVE */, 0, 0); if (m2 < 0 && m2 > -4096) break; m = m2; cap *= 2; }
+    k = sc(63, fd, m + n, cap - n, 0, 0, 0); if (k <= 0) break; n += k;
+  }
+  sc(57, fd, 0, 0, 0, 0, 0);
+  char *b = (char *)m;
+  long mf = -1;
+  if (kind == 1) {
+    long i = 0, out = -1; const char *argv0 = 0;
 #define NEXT() do { while (i < n && b[i]) i++; i++; } while (0)
-  if (fr_launch[0] && i < n && streq(b, fr_launch)) NEXT();
-  if (i < n && streq(b + i, "--static")) { NEXT(); NEXT(); out = i; }                    /* --static prog: argv0 and args follow */
-  else if (i < n) {
-    const char *a = b + i; size_t al = slen(a);
-    if (al >= 21 && streq(a + al - 21, "ld-linux-aarch64.so.1")) {                      /* the loader, its options, then the program */
-      NEXT();
-      while (i < n && b[i] == '-' && b[i + 1] == '-') {
-        int arg = streq(b + i, "--library-path") || streq(b + i, "--preload") || streq(b + i, "--argv0") || streq(b + i, "--audit");
-        int is_a0 = streq(b + i, "--argv0");
-        NEXT(); if (arg) { if (is_a0) argv0 = b + i; NEXT(); }
-      }
-      if (i < n) { long prog = i; NEXT(); out = i; if (!argv0) argv0 = b + prog; }
+    if (fr_launch[0] && i < n && streq(b, fr_launch)) NEXT();
+    if (i < n && streq(b + i, "--static")) {
+      NEXT(); NEXT(); out = i;
     }
-  }
+    else if (i < n) {
+      const char *a = b + i; size_t al = slen(a);
+      if (al >= 21 && streq(a + al - 21, "ld-linux-aarch64.so.1")) {
+        NEXT();
+        while (i < n && b[i] == '-' && b[i + 1] == '-') {
+          int arg = streq(b + i, "--library-path") || streq(b + i, "--preload") || streq(b + i, "--argv0") || streq(b + i, "--audit");
+          int is_a0 = streq(b + i, "--argv0");
+          NEXT(); if (arg) { if (is_a0) argv0 = b + i; NEXT(); }
+        }
+        if (i < n) { long prog = i; NEXT(); out = i; if (!argv0) argv0 = b + prog; }
+      }
+    }
 #undef NEXT
-  if (out < 0 || out > n) { sc(215, m, BUF, 0, 0, 0, 0); sc(57, fd, 0, 0, 0, 0, 0); return 0; }  /* munmap: not a fastroot process */
-  long mf = sc(279, (long)"cmdline", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);       /* memfd_create, MFD_CLOEXEC */
-  if (mf >= 0) {
-    if (argv0) { long l = slen(argv0) + 1; char *t = lnk; if (l <= PATHMAX) { mcopy(t, argv0, l); long tl = l - 1; strip_root(t, &tl); t[tl] = 0; sc(64, mf, (long)t, tl + 1, 0, 0, 0); } }
-    if (n > out) sc(64, mf, (long)b + out, n - out, 0, 0, 0);
-    while ((k = sc(63, fd, m, BUF, 0, 0, 0)) > 0) sc(64, mf, m, k, 0, 0, 0);       /* a longer cmdline: the rest as it is */
-    sc(62, mf, 0, 0, 0, 0, 0);                                                         /* lseek to the start */
+    if (out >= 0 && out <= n) {
+      mf = sc(279, (long)"cmdline", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
+      if (mf >= 0) {
+        if (argv0) { long l = slen(argv0) + 1; if (l <= PATHMAX) { mcopy(lnk, argv0, l); long tl = l - 1; strip_root(lnk, &tl); lnk[tl] = 0; sc(64, mf, (long)lnk, tl + 1, 0, 0, 0); } }
+        if (n > out) sc(64, mf, (long)b + out, n - out, 0, 0, 0);
+      }
+    }
+  } else {
+    /* the other kinds change in place: they only get shorter, except status (rewritten by line) */
+    long w = 0;
+    if (kind == 2) {                                               /* maps: " <root>/" becomes " /" */
+      for (long i = 0; i < n;) {
+        if (b[i] == ' ' && i + 1 + (long)fr_rootlen <= n && fr_rootlen > 1 && pre(b + i + 1, fr_root) && (i + 1 + (long)fr_rootlen == n || b[i + 1 + fr_rootlen] == '/' || b[i + 1 + fr_rootlen] == '\n'))
+          { b[w++] = ' '; i += 1 + fr_rootlen; if (i >= n || b[i] != '/') b[w++] = '/'; continue; }
+        b[w++] = b[i++];
+      }
+    } else if (kind == 3) {                                        /* environ: no FR_ entries */
+      for (long i = 0; i < n;) { long e = i; while (e < n && b[e]) e++; if (!pre(b + i, "FR_")) { for (long t = i; t <= e && t < n; t++) b[w++] = b[t]; } i = e + 1; }
+    } else {                                                       /* status: Uid, Gid and Groups of the fake ids */
+      char *o = lnk; long ow = 0;                                  /* the 3 lines go into lnk first */
+      for (long i = 0; i < n;) {
+        long e = i; while (e < n && b[e] != '\n') e++;
+        if (pre(b + i, "Uid:\t") || pre(b + i, "Gid:\t")) {
+          int g = b[i] == 'G'; long t = 0; mcopy(o, b + i, 5); t = 5;
+          put_dec(o, &t, fid[g][0]); o[t++] = '\t'; put_dec(o, &t, fid[g][1]); o[t++] = '\t'; put_dec(o, &t, fid[g][2]); o[t++] = '\t'; put_dec(o, &t, fid[g][1]); o[t++] = '\n';
+          if (w + t <= e + 1) { mcopy(b + w, o, t); w += t; ow += t; } else { for (long x = i; x <= e && x < n; x++) b[w++] = b[x]; }
+        } else if (pre(b + i, "Groups:")) {
+          long t = 0; mcopy(o, "Groups:\t", 8); t = 8; for (int x = 0; x < nfgrp && t < 3000; x++) { put_dec(o, &t, fgrp[x]); o[t++] = ' '; } o[t++] = '\n';
+          if (w + t <= e + 1) { mcopy(b + w, o, t); w += t; } else { for (long x = i; x <= e && x < n; x++) b[w++] = b[x]; }
+        } else { for (long t = i; t <= e && t < n; t++) b[w++] = b[t]; }
+        i = e + 1;
+      }
+      (void)ow;
+    }
+    mf = sc(279, (long)"proc", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
+    if (mf >= 0) sc(64, mf, m, w, 0, 0, 0);
   }
-  sc(215, m, BUF, 0, 0, 0, 0); sc(57, fd, 0, 0, 0, 0, 0);
+  sc(215, m, cap, 0, 0, 0, 0);
+  if (mf < 0) return 0;
+  sc(62, mf, 0, 0, 0, 0, 0);
   return mf;
 }
 /* The root override. The real root may open, write and change any file; the app may not when the owner bits say no (dpkg puts
@@ -807,12 +859,18 @@ static const char *absp(long dfd, const char *p, char *b) {
   size_t pl = slen(p); if ((size_t)n + pl + 2 > PATHMAX) return 0;
   b[n] = '/'; mcopy(b + n + 1, p, pl + 1); return b;
 }
+/* The last folder whose path passed the walk: the next call in the same folder (du, find, ls -l) needs no walk. A chmod,
+   chown, rename or unlink of this process empties it; a change by another process is seen at the next folder. */
+static char walk_ok[PATHMAX]; static volatile long walk_ok_len;
+static void walk_forget(void) { walk_ok_len = 0; }
 /* x on each folder of the path inside the root, the root itself too. Not the last name. */
 static long walk(const char *a, char *t, char *buf) {
   if (!underroot(a)) return 0;
   size_t n = slen(a); if (n >= PATHMAX || n <= fr_rootlen) return 0;
   mcopy(t, a, n + 1);
   size_t last = n; while (last > fr_rootlen && t[last - 1] == '/') last--; while (last > fr_rootlen && t[last - 1] != '/') last--;
+  long cl = walk_ok_len;
+  if (cl && (size_t)cl == last && pre(t, walk_ok) && cl == (long)slen(walk_ok)) return 0;
   char c = t[fr_rootlen]; t[fr_rootlen] = 0;
   long e = check(AT_FDCWD, fr_rootlen ? t : "/", 1, 1, buf);
   t[fr_rootlen] = c;
@@ -822,6 +880,7 @@ static long walk(const char *a, char *t, char *buf) {
     t[i] = 0; e = check(AT_FDCWD, t, 1, 1, buf); t[i] = '/';
     if (e) return e;
   }
+  if (last < PATHMAX) { walk_ok_len = 0; mcopy(walk_ok, t, last); walk_ok[last] = 0; walk_ok_len = last; }
   return 0;
 }
 /* The folder of a path: w and x for a new or removed name. A removed name in a sticky folder: the caller must own the file or
@@ -846,12 +905,17 @@ static long parent_ok(long dfd, const char *p, int removes, char *b1, char *b2, 
   return 0;
 }
 static long path_ok(long dfd, const char *p, int follow, uint32_t want, char *b1, char *b2, char *b3) {
+  if (p[0] != '/' && !want) { /* a name in the folder of dfd: x on that folder only (its path passed when it was opened) */
+    const char *q = p; while (*q && *q != '/') q++;
+    if (!*q) return check(dfd, ".", 1, 1, b3);
+  }
   const char *a = absp(dfd, p, b1); if (!a || !underroot(a)) return 0;
   long e = walk(a, b2, b3); if (e) return e;
   return want ? check(AT_FDCWD, a, follow, want, b3) : 0;
 }
 static long dac(long nr, long *r) {
   if (!fid[0][1] || !fr_dac) return 0;
+  if (nr == 53 || nr == 452 || nr == 35 || nr == 38 || nr == 276) walk_forget();
   char b1[PATHMAX], b2[PATHMAX], b3[PATHMAX];
   const char *p = (const char *)r[1];
   switch (nr) {
@@ -895,6 +959,7 @@ static long dac(long nr, long *r) {
 }
 /* fchmod: the owner only (fd). */
 static long dac_fd_owner(long fd) {
+  walk_forget();
   if (!fid[0][1] || !fr_dac) return 0;
   char b[PATHMAX]; uint32_t u, g;
   kst st; if (sc(80, fd, (long)&st, 0, 0, 0, 0) < 0 || st.uid != (uint32_t)fr_uid) return 0;
@@ -904,6 +969,7 @@ static long dac_fd_owner(long fd) {
 }
 /* chown by a fake user: only the owner, only to a group of its own, and the uid stays. */
 static long dac_chown(long dfd, const char *p, int follow, uint32_t nu, uint32_t ng) {
+  walk_forget();
   if (!fid[0][1] || !fr_dac) return 0;
   char b[PATHMAX]; uint32_t u = 0, g = 0, mode = 0; long q;
   if (!p) { kst st; if (sc(80, dfd, (long)&st, 0, 0, 0, 0) < 0 || st.uid != (uint32_t)fr_uid) return 0; long m = mark(); if (m < 0 || st.gid == (uint32_t)m) owner_get(dfd, 0, 1, &u, &g, b); q = 1; }
@@ -935,6 +1001,20 @@ static long fake_access(long dfd, const char *p, long mode, long flags) {
   int ok = may(id, u, g, st.mode, mode & 7);
   fid[1][1] = eg;
   return ok ? 0 : -13;
+}
+/* A unix socket bound or connected through "/proc/self/fd/N/name" (a long path): the kernel keeps that name, getsockname and
+   getpeername must show the path that the program gave. Entries: fd, its inode (an fd number comes back), peer or own, path. */
+#define NLSOCK 32
+static struct { long fd; unsigned long ino; int peer; char p[108]; } lsock[NLSOCK];
+static void lsock_put(long fd, int peer, const char *p, long n) {
+  int slot = 0; unsigned long ino = ino_of((int)fd);
+  for (int i = 0; i < NLSOCK; i++) if (!lsock[i].ino || (lsock[i].fd == fd && lsock[i].peer == peer) || ino_of((int)lsock[i].fd) != lsock[i].ino) { slot = i; break; }
+  if (n > 107) n = 107; if (n < 0) n = 0;
+  lsock[slot].fd = fd; lsock[slot].ino = ino; lsock[slot].peer = peer; mcopy(lsock[slot].p, p, n); lsock[slot].p[n] = 0;
+}
+static const char *lsock_get(long fd, int peer) {
+  for (int i = 0; i < NLSOCK; i++) if (lsock[i].ino && lsock[i].fd == fd && lsock[i].peer == peer && ino_of((int)fd) == lsock[i].ino) return lsock[i].p;
+  return 0;
 }
 /* The first string argument of a path call, or 0. */
 static const char *path_of(long nr, long *r) {
@@ -968,7 +1048,7 @@ void fr_errlog(long nr, long res, long a0, const char *path) {
   if (fr_errs_file[0]) sc(57, fd, 0, 0, 0, 0, 0);
 }
 static int hook(long *r, char *scr);
-long fr_sysv(long nr, long *r); /* sysv.c */
+long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int kind, long flags); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
    return to the hook, or return on a new stack. */
 int fr_hook(long *r, char *scr) {
@@ -1001,7 +1081,8 @@ static int hook(long *r, char *scr) {
 #define TR(pi, dfd, follow, buf) do { if (r[pi]) { e = resolve(dfd, (const char *)r[pi], follow, buf, rest, lnk); \
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
   switch (nr) {
-  case 93: case 94:                                              /* exit exit_group: trace only */
+  case 93: case 94:                                              /* exit exit_group: SEM_UNDO, and the trace */
+    if (nr == 94) fr_sysv_exit();
     if (fr_trace) {
       char m[96] = "exit "; size_t k = 5; long code = r[0] & 0xff; char d[8]; int dn = 0;
       do { d[dn++] = '0' + code % 10; code /= 10; } while (code);
@@ -1015,7 +1096,38 @@ static int hook(long *r, char *scr) {
     return 0;
   case 186: case 187: case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:
     r[0] = fr_sysv(nr, r); return 1;                             /* SysV IPC: no kernel support in Android (sysv.c) */
-  case 18: case 42: case 51: case 58: case 99: case 293: r[0] = -38; return 1; /* the app filter kills these (SIGSYS, also when a thread blocks it): ENOSYS */
+  case 51: {                                                    /* chroot: a new root for this process and its programs */
+    /* The app filter kills chroot. fastroot changes FR_ROOT and FR_LIBPATH: paths, the loader and the libraries of an execve
+       come from the new root. Binds stay. Was: ENOSYS (debootstrap, arch-chroot, chroot of a build tree). */
+    if (fid[0][1]) { r[0] = -1; return 1; }
+    if (!r[0]) { r[0] = -14; return 1; }
+    TR(0, AT_FDCWD, 1, out);
+    const char *h = (const char *)r[0];
+    char cw[PATHMAX];
+    if (h[0] != '/') { long n = sc(17, (long)cw, PATHMAX, 0, 0, 0, 0); if (n <= 0) { r[0] = n; return 1; } size_t cl = slen(cw), hl = slen(h); if (cl + hl + 2 > PATHMAX) { r[0] = -ENAMETOOLONG_; return 1; } cw[cl] = '/'; mcopy(cw + cl + 1, h, hl + 1); h = cw; }
+    long fd = sc(56, AT_FDCWD, (long)h, 0x10000 | 0x200000 | 0x80000, 0, 0, 0); /* O_DIRECTORY|O_PATH|O_CLOEXEC: the real path of the folder */
+    if (fd < 0) { r[0] = fd; return 1; }
+    char ln[32]; fdlink(ln, fd); long n = sc(78, AT_FDCWD, (long)ln, (long)lnk, 255, 0, 0); sc(57, fd, 0, 0, 0, 0, 0);
+    if (n <= 0 || n >= 250) { r[0] = n <= 0 ? n : -ENAMETOOLONG_; return 1; }
+    lnk[n] = 0;
+    while (n > 1 && lnk[n - 1] == '/') lnk[--n] = 0;
+    if (n == 1) { r[0] = 0; return 1; }                           /* chroot("/") of the phone: not inside a root, nothing to do */
+    mcopy(fr_root, lnk, n + 1); fr_rootlen = n;
+    mcopy(fr_env_root, "FR_ROOT=", 8); mcopy(fr_env_root + 8, fr_root, n + 1);
+    static const char *const libs[] = {"/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/aarch64-linux-gnu", "/lib64", "/lib", 0};
+    size_t k = 0;
+    for (int i = 0; libs[i]; i++) {
+      size_t ll = slen(libs[i]); if (k + n + ll + 2 >= sizeof fr_libpath) break;
+      mcopy(cw, fr_root, n); mcopy(cw + n, libs[i], ll + 1);
+      long st[16]; if (sc(79, AT_FDCWD, (long)cw, (long)st, 0, 0, 0) < 0 || (((uint32_t *)st)[4] & 0170000) != 0040000) continue;
+      if (k) fr_libpath[k++] = ':';
+      mcopy(fr_libpath + k, cw, n + ll); k += n + ll;
+    }
+    fr_libpath[k] = 0;
+    if (k + 12 < sizeof fr_env_lib) { mcopy(fr_env_lib, "FR_LIBPATH=", 11); mcopy(fr_env_lib + 11, fr_libpath, k + 1); }
+    r[0] = 0; return 1;
+  }
+  case 18: case 42: case 58: case 99: case 293: r[0] = -38; return 1; /* the app filter kills these (SIGSYS, also when a thread blocks it): ENOSYS */
   /* ids: the root user; a program that drops its rights (apt does) sees what it set. State of this process only. */
   case 174: r[0] = fid[0][0]; return 1;                          /* getuid */
   case 175: r[0] = fid[0][1]; return 1;                          /* geteuid */
@@ -1093,6 +1205,10 @@ static int hook(long *r, char *scr) {
   }
   case 56:                                                      /* openat */
     if ((r[2] & 0x404000) == 0x404000) { r[0] = -95; return 1; }   /* O_TMPFILE: Qt then makes a named temp file; linkat of /proc/self/fd/N would make a dangling link */
+    if (r[1] && pre((const char *)r[1], "/proc/sysvipc/")) {      /* ipcs: the SysV objects of sysv.c */
+      const char *k = (const char *)r[1] + 14; int kind = streq(k, "shm") ? 0 : streq(k, "sem") ? 1 : streq(k, "msg") ? 2 : -1;
+      if (kind >= 0) { r[0] = fr_sysv_proc(kind, r[2]); return 1; }
+    }
     if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != 0) { r[0] = e; return 1; }
     TR(1, r[0], !(r[2] & 0x8000), out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
@@ -1111,12 +1227,14 @@ static int hook(long *r, char *scr) {
     TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
   case 79: {                                                    /* newfstatat */
     TR(1, r[0], !(r[3] & 0x100), out);
+    if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; } /* x on the folders */
     long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);
     if (n == 0) { stat_owner(r[0], (r[3] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[3] & 0x100), *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 24), out2); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
     r[0] = n; return 1;
   }
   case 291: {                                                   /* statx: uid at 20, gid at 24 */
     TR(1, r[0], !(r[2] & 0x100), out);
+    if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; }
     long n = sc(291, r[0], r[1], r[2], r[3], r[4], 0);
     if (n == 0) { stat_owner(r[0], (r[2] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[2] & 0x100), *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 20), out2); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
     r[0] = n; return 1;
@@ -1187,6 +1305,30 @@ static int hook(long *r, char *scr) {
   case 43: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
   case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); break; /* lsetxattr lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
+  /* Path calls of newer kernels; glibc 2.42 uses none of them yet. Was: not translated. */
+  case 263: TR(4, r[3], !(r[1] & 0x4), out); break;              /* fanotify_mark: FAN_MARK_DONT_FOLLOW */
+  case 264: TR(1, r[0], !!(r[4] & 0x400), out); break;           /* name_to_handle_at: AT_SYMLINK_FOLLOW */
+  case 428: TR(1, r[0], !(r[2] & 0x100), out); break;            /* open_tree */
+  case 464: case 465: case 466: case 467: TR(1, r[0], !(r[2] & 0x100), out); break; /* getxattrat setxattrat listxattrat removexattrat (6.13) */
+  case 468: case 469: TR(1, r[0], !(r[4] & 0x100), out); break;  /* file_getattr file_setattr (6.17) */
+  /* Capabilities of the fake root. The app has none: setpriv, su and daemons that drop them got EPERM. */
+  case 167: {                                                    /* prctl */
+    long n = sc(167, r[0], r[1], r[2], r[3], r[4], 0); int o = (int)r[0];
+    if (o == 8) fkeepcaps = r[1] != 0;
+    if (n == -1 && (o == 8 /* PR_SET_KEEPCAPS */ || (!fid[0][1] && (o == 24 /* PR_CAPBSET_DROP */ || o == 28 /* PR_SET_SECUREBITS */ || o == 47 /* PR_CAP_AMBIENT */)))) n = 0;
+    r[0] = n; return 1;
+  }
+  case 90: {                                                     /* capget(header, data): root has all, others none */
+    long n = sc(90, r[0], r[1], 0, 0, 0, 0);
+    if (n == 0 && r[1] && !fid[0][1]) { uint32_t *d = (uint32_t *)r[1]; uint32_t v = ((uint32_t *)r[0])[0];
+      int two = v == 0x20071026 || v == 0x20080522; d[0] = d[1] = 0xffffffff; d[2] = 0; if (two) { d[3] = d[4] = 0x1ff; d[5] = 0; } }
+    r[0] = n; return 1;
+  }
+  case 91: {                                                     /* capset: root may set any */
+    long n = sc(91, r[0], r[1], 0, 0, 0, 0);
+    if (n == -1 && (!fid[0][1] || fkeepcaps)) n = 0;           /* after setuid with PR_SET_KEEPCAPS the caps stay (setpriv) */
+    r[0] = n; return 1;
+  }
   case 78: {                                                    /* readlinkat: strip the root from the answer */
     if (fr_exe[0] && r[1] && self_exe((const char *)r[1])) {
       long n = slen(fr_exe); if (n > r[3]) n = r[3];
@@ -1215,8 +1357,10 @@ static int hook(long *r, char *scr) {
           if (dfd < 0) { r[0] = dfd; return 1; }
           char *a = out2; a[0] = 1; a[1] = 0; fdlink(a + 2, dfd);
           size_t al = slen(a + 2); a[2 + al++] = '/'; mcopy(a + 2 + al, out + sl, ol - sl + 1); al += ol - sl;
-          r[0] = sc(nr, r[0], (long)a, 2 + al + 1, 0, 0, 0);
+          long sfd = r[0];
+          r[0] = sc(nr, sfd, (long)a, 2 + al + 1, 0, 0, 0);
           sc(57, dfd, 0, 0, 0, 0, 0);
+          if (r[0] == 0 || r[0] == -115 /* EINPROGRESS */) lsock_put(sfd, nr == 203, sa + 2, len - 2);
           return 1;
         }
         out2[0] = 1; out2[1] = 0; mcopy(out2 + 2, out, ol + 1);
@@ -1226,8 +1370,11 @@ static int hook(long *r, char *scr) {
     break;
   }
   case 205: sockname: {                                          /* getsockname getpeername: a unix socket path without the root */
+    int cap0 = r[2] ? *(int *)r[2] : 0;                          /* the size of the buffer: the kernel writes the length over it */
     long n = sc(nr, r[0], r[1], r[2], 0, 0, 0);
     char *sa = (char *)r[1]; int *lp = (int *)r[2];
+    const char *lp_name = n == 0 && sa && lp && *lp > 3 && *(uint16_t *)sa == 1 ? lsock_get(r[0], nr == 205) : 0;
+    if (lp_name) { long l = slen(lp_name); long c = cap0 - 2 < l + 1 ? cap0 - 2 : l + 1; if (c > 0) mcopy(sa + 2, lp_name, c); *lp = 2 + l + 1; r[0] = 0; return 1; }
     if (n == 0 && sa && lp && *lp > 3 && *(uint16_t *)sa == 1 && sa[2] == '/') {
       long pl = *lp - 2; if (pl > 108) pl = 108;
       while (pl > 0 && !sa[2 + pl - 1]) pl--;                         /* the length counts the NUL when there is one */

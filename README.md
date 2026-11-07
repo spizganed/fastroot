@@ -58,7 +58,8 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - The fake root: `chown` keeps the owner in the xattr `user.fr.owner`, and `stat` shows it (a file with a stored owner has the shared group of the app as a mark, so other files cost nothing). The ids and the groups of `setuid` and `setgroups` go through `execve` (`FR_IDS`). A call of the root that gets EACCES runs again with the owner bits it needs. With `FR_DAC=1`, a fake user other than root gets the rights of the mode bits, as on Linux (`docs/GAPS.md`).
 - SysV IPC (`sysv.c`): shared memory, semaphores and message queues are files in `/dev/shm/.fr-sysv` of the root, mapped by each process. PostgreSQL 18 runs on it.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
-- AT_EXECFN and `/proc/self/maps` show real paths. `getcwd` in a bound folder shows the phone path.
+- AT_EXECFN and `/proc/self/maps` show paths in the root (`/proc` files that show fastroot are memfds: `cmdline`, `maps`, `environ`, `status`). `getcwd` in a bound folder shows the phone path.
+- `chroot` gives the process and its programs a new root (`FR_ROOT`, `FR_LIBPATH`).
 - Tested 2026-11-05 in the Dev app (Ubuntu 26.04, a copy of the main system): Syncthing (GUI, relay, folder scan and file watcher), tailscaled with headscale as the control server (two nodes, direct ping 2 ms, Tailscale SSH with and without a pty), headscale itself. compat.sh on Debian 13: 34 pass.
 - Not tested: the desktop under load, Fedora, Alpine, the speed of a real agent session.
 - The app switch is the file `files/fastroot-on`, set by the Settings switch. It is off by default; the default is decided after more use.

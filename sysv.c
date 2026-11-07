@@ -9,7 +9,8 @@
 //   shmk.<key>, semk.<key>, msgk.<key>   a symbolic link to "<id>": the key of the object
 // A header has a lock (a futex word) and a sequence number. A process that must wait (semop, msgsnd, msgrcv) waits on the
 // sequence with FUTEX_WAIT; a change bumps it and wakes all. Futexes on a shared file mapping work across processes.
-// The root user owns all: no permission checks. Not done: SEM_UNDO (ignored), MSG_COPY, /proc/sysvipc, nattch after fork.
+// The root user owns all: no permission checks. SEM_UNDO is undone at exit_group (not after a kill by a signal, not after exec).
+// /proc/sysvipc/{shm,sem,msg} are made from the files (ipcs). Not done: MSG_COPY, nattch after fork.
 #include <stdint.h>
 #include <stddef.h>
 #include "sys.h"
@@ -271,6 +272,29 @@ static long x_shmctl(long id, long cmd, char *buf) {
 typedef struct { int32_t val, pid, ncnt, zcnt; } sem;
 #define SEMS(h) ((sem *)((char *)(h) + sizeof(hdr)))
 
+/* SEM_UNDO: the changes of this process, undone at its exit. pid: the process that made the entry (a fork child has none). */
+#define NUNDO 256
+static struct { long id; int num, adj, pid; } undo[NUNDO];
+static void undo_add(long id, int num, int op) {
+  int me = (int)pid(), free = -1;
+  for (int i = 0; i < NUNDO; i++) {
+    if (undo[i].pid == me && undo[i].id == id && undo[i].num == num) { undo[i].adj -= op; return; }
+    if (free < 0 && undo[i].pid != me) free = i;
+  }
+  if (free >= 0) { undo[free].id = id; undo[free].num = num; undo[free].adj = -op; undo[free].pid = me; }
+}
+void fr_sysv_exit(void) {
+  int me = (int)pid();
+  for (int i = 0; i < NUNDO; i++) {
+    if (undo[i].pid != me || !undo[i].adj) continue;
+    hdr *h; if (get(1, undo[i].id, &h)) continue;
+    lock(h);
+    if (!h->removed && undo[i].num < h->size) { sem *s = (sem *)((char *)h + sizeof(hdr)) + undo[i].num; int v = s->val + undo[i].adj; s->val = v < 0 ? 0 : v > 32767 ? 32767 : v; changed(h); }
+    unlock(h);
+    undo[i].adj = 0;
+  }
+}
+
 static long x_semop(long id, const uint16_t *ops, long nops, const long *timeout) {
   if (nops < 1 || nops > 500) return nops < 1 ? E(EINVAL_) : E(E2BIG_S);
   if (!ops) return E(EFAULT_);
@@ -294,6 +318,7 @@ static long x_semop(long id, const uint16_t *ops, long nops, const long *timeout
     }
     if (block < 0) {
       for (long i = 0; i < nops; i++) { int n = ops[i * 3]; s[n].val += (int16_t)ops[i * 3 + 1]; s[n].pid = (int32_t)pid(); }
+      for (long i = 0; i < nops; i++) if ((ops[i * 3 + 2] & 0x1000) && (int16_t)ops[i * 3 + 1]) undo_add(id, ops[i * 3], (int16_t)ops[i * 3 + 1]);
       h->atime = now(); changed(h); unlock(h);
       return 0;
     }
@@ -430,6 +455,51 @@ static long x_msgctl(long id, long cmd, char *buf) {
   }
   unlock(h);
   return r;
+}
+
+/* /proc/sysvipc/shm, sem, msg: the table that ipcs reads, made from the files. kind: 0 shm, 1 sem, 2 msg. Returns a memfd, or < 0. */
+static void pad(char *m, size_t *k, long v, int w, int oct) {
+  char d[24]; int n = 0; unsigned long u = v < 0 ? -v : v;
+  do { d[n++] = '0' + (oct ? u % 8 : u % 10); u = oct ? u / 8 : u / 10; } while (u);
+  if (v < 0) d[n++] = '-';
+  for (int i = n; i < w; i++) m[(*k)++] = ' ';
+  while (n) m[(*k)++] = d[--n];
+}
+long fr_sysv_proc(int kind, long flags) {
+  static const char *const head[3] = {
+    "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
+    "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+    "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n"};
+  if (setdir()) return E(ENOMEM_);
+  long mf = sc(279, (long)"sysvipc", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
+  if (mf < 0) return mf;
+  sc(64, mf, (long)head[kind], ln(head[kind]), 0, 0, 0);
+  long dfd = sc(56, AT_FDCWD, (long)dir, 0x10000 | 0x80000, 0, 0, 0);
+  char buf[4096], m[400];
+  for (long n; dfd >= 0 && (n = sc(61, dfd, (long)buf, sizeof buf, 0, 0, 0)) > 0;) {
+    for (long o = 0; o < n;) {
+      uint16_t rl = *(uint16_t *)(buf + o + 16); const char *nm = buf + o + 19; o += rl;
+      const char *pfx = KIND[kind]; int i = 0; while (pfx[i] && nm[i] == pfx[i]) i++;
+      if (pfx[i] || nm[i] != '.') continue;
+      long id = 0; const char *q = nm + i + 1; if (!*q) continue; while (*q >= '0' && *q <= '9') id = id * 10 + (*q++ - '0'); if (*q) continue;
+      hdr *h; if (get(kind, id, &h)) continue;
+      size_t k = 0;
+      pad(m, &k, h->key, 10, 0); m[k++] = ' '; pad(m, &k, id, 10, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->mode, 4, 1); m[k++] = ' ';
+      if (kind == 0) { pad(m, &k, h->size, 21, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->nattch, 5, 0); }
+      else if (kind == 1) pad(m, &k, h->size, 10, 0);
+      else { m[k++] = ' '; pad(m, &k, h->cbytes, 10, 0); m[k++] = ' '; pad(m, &k, h->nattch, 10, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); }
+      for (int j = 0; j < 4; j++) { m[k++] = ' '; pad(m, &k, 0, 5, 0); }                /* uid gid cuid cgid: root */
+      if (kind == 0) { m[k++] = ' '; pad(m, &k, h->atime, 10, 0); m[k++] = ' '; pad(m, &k, h->dtime, 10, 0); m[k++] = ' '; pad(m, &k, h->ctime, 10, 0);
+                       m[k++] = ' '; pad(m, &k, h->size, 21, 0); m[k++] = ' '; pad(m, &k, 0, 21, 0); }
+      else if (kind == 1) { m[k++] = ' '; pad(m, &k, h->atime, 10, 0); m[k++] = ' '; pad(m, &k, h->ctime, 10, 0); }
+      else { m[k++] = ' '; pad(m, &k, h->atime, 10, 0); m[k++] = ' '; pad(m, &k, h->dtime, 10, 0); m[k++] = ' '; pad(m, &k, h->ctime, 10, 0); }
+      m[k++] = '\n';
+      sc(64, mf, (long)m, k, 0, 0, 0);
+    }
+  }
+  if (dfd >= 0) sc(57, dfd, 0, 0, 0, 0, 0);
+  sc(62, mf, 0, 0, 0, 0, 0);
+  return mf;
 }
 
 /* The hook calls this for the numbers 186 to 197. r: the registers. */
