@@ -579,17 +579,34 @@ static unsigned long ino_of(int fd) { /* st_ino of an fd, 0 when closed */
   if (sc(80, fd, (long)st, 0, 0, 0, 0) < 0) return 0;
   return st[1];
 }
-static void drop_fake(int i) { sc(57, fake[i].peer, 0, 0, 0, 0, 0); fake[i] = fake[--nfake]; }
+/* The table is shared by all threads (Go: many). Was: no lock. Two threads dropped the same entry, nfake went to -1, and the next
+   fake[nfake] write landed on fr_rootlen (syncthing 2.1.7, Go 1.27: SIGSEGV in the first path call). Is: a lock, and nfake never
+   goes below 0 or above MAXFAKE. The lock spins a short time only: a signal handler that makes a call while the thread holds it
+   must not wait for ever, so after the spin the table is used without the lock (the clamps keep it inside the array). */
+static volatile int fake_lk;
+static void fake_lock(void) { for (int n = 0; n < 20000 && __atomic_exchange_n(&fake_lk, 1, __ATOMIC_ACQUIRE); n++) if (n > 100) sc(124, 0, 0, 0, 0, 0, 0); }
+static void fake_unlock(void) { __atomic_store_n(&fake_lk, 0, __ATOMIC_RELEASE); }
+static void drop_fake(int i) {
+  int n = nfake;
+  if (n <= 0 || n > MAXFAKE || i < 0 || i >= n) return;
+  sc(57, fake[i].peer, 0, 0, 0, 0, 0);
+  fake[i] = fake[n - 1]; nfake = n - 1;
+}
 static void purge_fake(void) { /* entries whose fd was closed (or reused by another file) go, with their peer fd */
-  for (int i = 0; i < nfake;) { if (ino_of(fake[i].fd) == fake[i].ino) i++; else drop_fake(i); }
+  fake_lock();
+  for (int i = 0; i < nfake && i < MAXFAKE;) { if (ino_of(fake[i].fd) == fake[i].ino) i++; else drop_fake(i); }
+  fake_unlock();
 }
 static int is_fake(long fd) { /* a closed fd that was reused is dropped from the table; the entry of the new socket can follow it */
-  for (int i = 0; i < nfake;) {
+  int found = 0;
+  fake_lock();
+  for (int i = 0; i < nfake && i < MAXFAKE;) {
     if (fake[i].fd != (int)fd) { i++; continue; }
-    if (ino_of(fake[i].fd) == fake[i].ino) return i + 1;
+    if (ino_of(fake[i].fd) == fake[i].ino) { found = i + 1; break; }
     drop_fake(i); /* the entry that took its place is checked next */
   }
-  return 0;
+  fake_unlock();
+  return found;
 }
 static void put32(unsigned char *p, unsigned v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 static void put16(unsigned char *p, unsigned v) { p[0] = v; p[1] = v >> 8; }
@@ -1410,8 +1427,11 @@ static int hook(long *r, char *scr) {
       purge_fake(); /* a program (Go) opens and closes one socket for each request: the table must not fill up */
       int sv[2]; long t = (r[1] & 0x80800) | 2; /* SOCK_DGRAM + CLOEXEC/NONBLOCK of the request */
       long e2 = sc(199, 1, t, 0, (long)sv, 0, 0);
-      if (e2 < 0 || nfake >= MAXFAKE) { if (e2 >= 0) { sc(57, sv[0], 0, 0, 0, 0, 0); sc(57, sv[1], 0, 0, 0, 0, 0); } r[0] = e2 < 0 ? e2 : -24; return 1; }
-      fake[nfake].fd = sv[0]; fake[nfake].peer = sv[1]; fake[nfake].ino = ino_of(sv[0]); nfake++;
+      fake_lock();
+      int slot = nfake;
+      if (e2 < 0 || slot < 0 || slot >= MAXFAKE) { fake_unlock(); if (e2 >= 0) { sc(57, sv[0], 0, 0, 0, 0, 0); sc(57, sv[1], 0, 0, 0, 0, 0); } r[0] = e2 < 0 ? e2 : -24; return 1; }
+      fake[slot].fd = sv[0]; fake[slot].peer = sv[1]; fake[slot].ino = ino_of(sv[0]); nfake = slot + 1;
+      fake_unlock();
       fr_tab[64] = 1; /* write goes through the hook from now on: Firefox writes its requests to the netlink socket */
       r[0] = sv[0]; return 1;
     }

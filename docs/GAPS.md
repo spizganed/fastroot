@@ -76,6 +76,13 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 - No user namespaces (`unshare` EINVAL), no mounts. `ptrace` works.
 - The fake root: `/proc/self/status` shows the real uid. A symbolic link always belongs to root (no user xattr on a link).
 
+## Fixed 2026-11-07: a race in the fake netlink table
+
+Go (syncthing 2.1.7, go 1.27.3) crashed in the first path call. The table of fake netlink sockets (`fake[]`, `nfake`) had no lock: two threads
+dropped the same entry, `nfake` went to -1, and the next `fake[nfake]` write landed on `fr_rootlen` (the inode of the socket pair). Then `mcopy(out, fr_root, fr_rootlen)`
+read far past the data. Was: no lock. Is: `fake_lock` (a bounded spin) and clamps on `nfake`. Found with a debug launcher that checked `fr_rootlen`, and `addr2line` on the fault.
+`compat.sh` had a bug too: `W` was not exported, so the `syncthing-gui` check used the home `/st` of the Syncthing of the app. Is: `export W`.
+
 ## Open, in order
 
 1. **Old systems** (their files are 0600 from the old unpack of the app): Settings, Linux systems, "Fix file modes" downloads the

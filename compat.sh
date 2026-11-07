@@ -5,7 +5,7 @@
 # Needs the programs of the Dev Ubuntu. A program that is not installed gives SKIP.
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 D=$(cd "$(dirname "$0")" && pwd); SYSV=$D/bench/sysv-test.py; [ -f "$SYSV" ] || SYSV=$D/sysv-test.py; export SYSV
-W=/tmp/compat.$$
+export W=/tmp/compat.$$
 mkdir -p "$W" && cd "$W" || exit 1
 FILTER=${1:-}
 pass=0; fail=0
