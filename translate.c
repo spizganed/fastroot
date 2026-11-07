@@ -62,8 +62,14 @@ unsigned long fr_stack_for(unsigned long unused) {
 static uint32_t fid[2][3]; /* the fake ids: [uid, gid][real, effective, saved] */
 /* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Was: a new program was root again
    (pg_createcluster sets the uid of postgres, then initdb said "cannot be run as root"). */
-void fr_ids_init(const char *v) {
-  for (int i = 0; i < 6 && v && *v; i++) { uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0'); fid[i / 3][i % 3] = x; if (*v == ',') v++; }
+#define NGRP 64
+static uint32_t fgrp[NGRP]; static int nfgrp; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
+void fr_ids_init(const char *v) { /* after the 6 ids: the groups */
+  for (int i = 0; i < 6 + NGRP && v && *v; i++) {
+    uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0');
+    if (i < 6) fid[i / 3][i % 3] = x; else fgrp[nfgrp++] = x;
+    if (*v == ',') v++;
+  }
 }
 char fr_trace;
 char fr_trace_file[300]; /* FR_TRACE=<file>: the trace goes to this file (a daemon has no stderr) */
@@ -306,9 +312,9 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
   for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=")) e[ne++] = envp[i];
-  if (fid[0][0] | fid[0][1] | fid[0][2] | fid[1][0] | fid[1][1] | fid[1][2]) {
-    char *ev = pool; mcopy(ev, "FR_IDS=", 7); size_t k = 7;
-    for (int i = 0; i < 6; i++) { uint32_t x = fid[i / 3][i % 3]; char d[12]; int dn = 0; do { d[dn++] = '0' + x % 10; x /= 10; } while (x); while (dn) ev[k++] = d[--dn]; ev[k++] = i < 5 ? ',' : 0; }
+  if (fid[0][0] | fid[0][1] | fid[0][2] | fid[1][0] | fid[1][1] | fid[1][2] | nfgrp) {
+    char *ev = pool; mcopy(ev, "FR_IDS=", 7); size_t k = 7; int all = 6 + nfgrp;
+    for (int i = 0; i < all; i++) { uint32_t x = i < 6 ? fid[i / 3][i % 3] : fgrp[i - 6]; char d[12]; int dn = 0; do { d[dn++] = '0' + x % 10; x /= 10; } while (x); while (dn) ev[k++] = d[--dn]; ev[k++] = i < all - 1 ? ',' : 0; }
     pool += k; e[ne++] = ev;
   }
   { /* FR_COMM: the kernel names a process after the file of execve (ps, pgrep, tmux). The launcher sets that name (PR_SET_NAME);
@@ -479,6 +485,85 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
    under the uid of postgres said "data directory has wrong ownership". */
 static void fake_owner(uint32_t *ug) { if (ug[0] == (uint32_t)fr_uid) ug[0] = fid[0][1]; if (ug[1] == (uint32_t)fr_uid || ug[1] == (uint32_t)(fr_uid & 0xffff) ) ug[1] = fid[1][1]; }
 
+/* Stored owners. chown keeps the owner in the xattr user.fr.owner ("uid:gid"); a file that a fake user other than root
+   makes gets one too, as on Linux. stat shows it; a file of the app with no xattr belongs to root. A symbolic link can have no
+   user xattr: it belongs to root. Was: no store; stat showed the effective fake ids for each file, and programs that check
+   owners as root failed (pg_ctlcluster: "must not be owned by root"; the SSL key of PostgreSQL). */
+#define OWNX "user.fr.owner"
+/* The mark: a file with a stored owner gets the shared group of the app (all_aNNN, 50000 + the app id) as its real group, so a
+   stat reads the xattr only for these files. Measured on 75 000 files: du 1.08 s with no store, 1.58 s with a getxattr for each
+   stat. -1: the process is not in that group; then each stat reads the xattr. */
+static long mark_gid = -2, real_gid;
+static long mark(void) {
+  if (mark_gid != -2) return mark_gid;
+  real_gid = sc(176, 0, 0, 0, 0, 0, 0);
+  long want = 50000 + (fr_uid % 100000) - 10000, m = -1; uint32_t g[64];
+  long n = sc(158, 64, (long)g, 0, 0, 0, 0);
+  for (long i = 0; i < n; i++) if (g[i] == (uint32_t)want) m = want;
+  mark_gid = m; return m;
+}
+/* where: fd >= 0 with p = 0 (an fd), else dfd and p. follow: 0 for the link itself. Returns 0 and the ids, or < 0. */
+static long owner_get(long dfd, const char *p, int follow, uint32_t *u, uint32_t *g, char *buf) {
+  char v[32]; long n;
+  if (!p) n = sc(10, dfd, (long)OWNX, (long)v, sizeof v - 1, 0, 0);
+  else {
+    const char *q = p;
+    if (p[0] != '/' && dfd != AT_FDCWD) { fdlink(buf, dfd); size_t k = slen(buf), pl = slen(p); if (k + pl + 2 > PATHMAX) return -36; buf[k++] = '/'; mcopy(buf + k, p, pl + 1); q = buf; }
+    n = sc(follow ? 8 : 9, (long)q, (long)OWNX, (long)v, sizeof v - 1, 0, 0);
+  }
+  if (n <= 0) return n ? n : -61;
+  v[n] = 0; uint32_t a = 0, b = 0; int i = 0;
+  while (v[i] >= '0' && v[i] <= '9') a = a * 10 + (v[i++] - '0');
+  if (v[i++] != ':') return -61;
+  while (v[i] >= '0' && v[i] <= '9') b = b * 10 + (v[i++] - '0');
+  *u = a; *g = b; return 0;
+}
+static long owner_set(long dfd, const char *p, int follow, uint32_t u, uint32_t g, char *buf) {
+  const char *q = p;
+  if (p && p[0] != '/' && dfd != AT_FDCWD) { fdlink(buf, dfd); size_t k = slen(buf), pl = slen(p); if (k + pl + 2 > PATHMAX) return -36; buf[k++] = '/'; mcopy(buf + k, p, pl + 1); q = buf; }
+  long m = mark();
+  if (!u && !g) { /* root: no xattr, and the group of the app again */
+    long n = !p ? sc(16, dfd, (long)OWNX, 0, 0, 0, 0) : sc(follow ? 14 : 15, (long)q, (long)OWNX, 0, 0, 0, 0);
+    if (n == 0 && m >= 0) { if (!p) sc(55, dfd, -1, real_gid, 0, 0, 0); else sc(54, AT_FDCWD, (long)q, -1, real_gid, follow ? 0 : 0x100, 0); }
+    return n == -61 ? 0 : n;
+  }
+  char v[32]; size_t k = 0; uint32_t x[2] = {u, g};
+  for (int j = 0; j < 2; j++) { char d[12]; int dn = 0; uint32_t t = x[j]; do { d[dn++] = '0' + t % 10; t /= 10; } while (t); while (dn) v[k++] = d[--dn]; if (!j) v[k++] = ':'; }
+  long n = !p ? sc(7, dfd, (long)OWNX, (long)v, k, 0, 0) : sc(follow ? 5 : 6, (long)q, (long)OWNX, (long)v, k, 0, 0);
+  if (n == 0 && m >= 0) { if (!p) sc(55, dfd, -1, m, 0, 0, 0); else sc(54, AT_FDCWD, (long)q, -1, m, follow ? 0 : 0x100, 0); }
+  return n;
+}
+/* The owner that stat shows. ug: uid and gid in the stat buffer; mode: its file type. */
+static void stat_owner(long dfd, const char *p, int follow, uint32_t mode, uint32_t *ug, char *buf) {
+  long m = mark();
+  int marked = m >= 0 && ug[1] == (uint32_t)m;
+  int app_u = ug[0] == (uint32_t)fr_uid, app_g = marked || ug[1] == (uint32_t)fr_uid || ug[1] == (uint32_t)(fr_uid & 0xffff) || ug[1] == (uint32_t)(fr_uid + 10000);
+  if (!app_u && !app_g) return;
+  if (app_u) ug[0] = 0;
+  if (app_g) ug[1] = 0;
+  if ((mode & 0170000) == 0120000 || (m >= 0 && !marked)) return;
+  uint32_t u, g;
+  if (owner_get(dfd, p, follow, &u, &g, buf) == 0) { if (app_u) ug[0] = u; if (app_g) ug[1] = g; }
+}
+/* A new file of a fake user other than root: the owner is that user. */
+static void new_owner(long dfd, const char *p, char *buf) { if (fid[0][1] || fid[1][1]) owner_set(dfd, p, 1, fid[0][1], fid[1][1], buf); }
+static void new_owner_fd(long fd, char *buf) { if (fid[0][1] || fid[1][1]) owner_set(fd, 0, 1, fid[0][1], fid[1][1], buf); }
+/* chown: -1 keeps the old id. */
+static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g, char *buf) {
+  struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } st;
+  long n = !p ? sc(80, dfd, (long)&st, 0, 0, 0, 0) : sc(79, dfd, (long)p, (long)&st, follow ? 0 : 0x100, 0, 0);
+  if (n < 0) return n;
+  if ((st.mode & 0170000) == 0120000) return 0; /* a symbolic link: no xattr; it stays root */
+  /* A user xattr needs read and write rights, also for the owner: dpkg makes a folder with mode 0, then chowns it. */
+  int lend = (st.mode & 0600) != 0600;
+  if (lend) { if (!p) sc(52, dfd, (st.mode & 07777) | 0600, 0, 0, 0, 0); else sc(53, dfd, (long)p, (st.mode & 07777) | 0600, 0, 0, 0); }
+  uint32_t ou = 0, og = 0;
+  if (u == 0xffffffff || g == 0xffffffff) owner_get(dfd, p, follow, &ou, &og, buf);
+  n = owner_set(dfd, p, follow, u == 0xffffffff ? ou : u, g == 0xffffffff ? og : g, buf);
+  if (lend) { if (!p) sc(52, dfd, st.mode & 07777, 0, 0, 0, 0); else sc(53, dfd, (long)p, st.mode & 07777, 0, 0, 0); }
+  return n == -95 ? 0 : n; /* no xattrs in this file system: as before, no change */
+}
+
 
 // ---- Fake netlink (NETLINK_ROUTE). Android blocks it for apps, so getifaddrs fails. A socketpair stands in: a request sent on the
 // fake socket gets its answer written into the other end. Only the dumps of links and addresses are answered: lo and one interface.
@@ -644,6 +729,45 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   sc(215, m, BUF, 0, 0, 0, 0); sc(57, fd, 0, 0, 0, 0, 0);
   return mf;
 }
+/* The root override. The real root may open, write and change any file; the app may not when the owner bits say no (dpkg puts
+   files with mode 0444; a postinst then overwrites one with cp). A call of the fake root that gets EACCES on a file of the app
+   runs again with the owner bits that it needs, and the mode goes back after it. Was: EACCES ("cp: cannot create regular file"). */
+static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *old) {
+  struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } st;
+  if (sc(79, dfd, (long)p, (long)&st, follow ? 0 : 0x100, 0, 0) < 0) return 0;
+  if (st.uid != (uint32_t)fr_uid || (st.mode & 0170000) == 0120000 || (st.mode & bits) == bits) return 0;
+  if (sc(53, dfd, (long)p, (st.mode & 07777) | bits, 0, 0, 0) < 0) return 0;
+  *old = st.mode & 07777; return 1;
+}
+/* The folder that holds p, in b: a write in it needs w and x. */
+static int lend_parent(long dfd, const char *p, char *b, uint32_t *old) {
+  size_t n = slen(p), k = n; while (k && p[k - 1] == '/') k--; while (k && p[k - 1] != '/') k--;
+  if (!k) { b[0] = '.'; b[1] = 0; } else { if (k > PATHMAX - 1) return 0; mcopy(b, p, k); b[k] = 0; }
+  return lend(dfd, b, 1, 0300, old);
+}
+static long run_root(long nr, long *r, char *b1, char *b2) {
+  long n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+  if (n != -13 || fid[0][1] != 0) return n;
+  uint32_t o1 = 0, o2 = 0; int l1 = 0, l2 = 0, kind1 = 0; long d1 = AT_FDCWD, d2 = AT_FDCWD; const char *p1 = 0, *p2 = 0;
+  switch (nr) {
+  case 56: {
+    long f = r[2]; uint32_t bits = ((f & 3) != 1 ? 0400 : 0) | ((f & 3) || (f & 01000) ? 0200 : 0) | ((f & 040000) ? 0100 : 0);
+    d1 = r[0]; p1 = (const char *)r[1]; l1 = lend(d1, p1, !(f & 0100000), bits, &o1); kind1 = 1;
+    if (!l1 && (f & 0100)) { kind1 = 0; l1 = lend_parent(d1, p1, b1, &o1); }
+    break;
+  }
+  case 33: case 34: case 35: d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1); break;
+  case 36: d1 = r[1]; p1 = (const char *)r[2]; l1 = lend_parent(d1, p1, b1, &o1); break;
+  case 38: case 276:
+    d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1);
+    d2 = r[2]; p2 = (const char *)r[3]; l2 = lend_parent(d2, p2, b2, &o2); break;
+  }
+  if (!l1 && !l2) return n;
+  n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+  if (l2) sc(53, d2, (long)b2, o2, 0, 0, 0);
+  if (l1) sc(53, d1, (long)(kind1 ? p1 : b1), o1, 0, 0, 0);
+  return n;
+}
 /* The first string argument of a path call, or 0. */
 static const char *path_of(long nr, long *r) {
   int pathcall = nr == 56 || nr == 79 || nr == 78 || nr == 48 || nr == 291 || nr == 439 || nr == 437 || nr == 35 || nr == 34 || nr == 33 || nr == 53 || nr == 452 || nr == 88 || nr == 37 || nr == 38 || nr == 276 || nr == 36 || nr == 5 || nr == 6 || nr == 8 || nr == 9 || nr == 11 || nr == 12 || nr == 14 || nr == 15 || nr == 43 || nr == 45 || nr == 49 || nr == 221 || nr == 27;
@@ -729,14 +853,30 @@ static int hook(long *r, char *scr) {
   case 175: r[0] = fid[0][1]; return 1;                          /* geteuid */
   case 176: r[0] = fid[1][0]; return 1;                          /* getgid */
   case 177: r[0] = fid[1][1]; return 1;                          /* getegid */
-  case 158: case 159: r[0] = 0; return 1;                        /* getgroups setgroups: none */
+  case 158: {                                                    /* getgroups(size, list) */
+    long n = r[0] & 0xffffffff;
+    if (!n) { r[0] = nfgrp; return 1; }
+    if (n < nfgrp) { r[0] = -22; return 1; }
+    for (int i = 0; i < nfgrp; i++) ((uint32_t *)r[1])[i] = fgrp[i];
+    r[0] = nfgrp; return 1;
+  }
+  case 159: {                                                    /* setgroups(size, list): kept for this process and its programs */
+    long n = r[0] & 0xffffffff;
+    if (n > NGRP) { r[0] = -22; return 1; }
+    for (long i = 0; i < n; i++) fgrp[i] = ((uint32_t *)r[1])[i];
+    nfgrp = (int)n; r[0] = 0; return 1;
+  }
   case 146: case 144: { int k = nr == 144; fid[k][0] = fid[k][1] = fid[k][2] = r[0] & 0xffffffff; r[0] = 0; return 1; }  /* setuid setgid */
   case 145: case 143: { int k = nr == 143; if ((r[0] & 0xffffffff) != 0xffffffff) fid[k][0] = r[0] & 0xffffffff;
                         if ((r[1] & 0xffffffff) != 0xffffffff) fid[k][1] = r[1] & 0xffffffff; r[0] = 0; return 1; }  /* setreuid setregid */
   case 147: case 149: { int k = nr == 149; for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) fid[k][i] = r[i] & 0xffffffff; r[0] = 0; return 1; } /* setresuid setresgid */
   case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
-  case 54: r[0] = 0; return 1;                                    /* fchownat: no change; the root user owns all */
-  case 55: r[0] = 0; return 1;                                    /* fchown */
+  case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
+    if (r[1] && !((const char *)r[1])[0] && (r[4] & 0x1000)) { r[0] = do_chown(r[0], 0, 1, r[2], r[3], out2); return 1; } /* AT_EMPTY_PATH */
+    TR(1, r[0], !(r[4] & 0x100), out);
+    r[0] = do_chown(r[0], (const char *)r[1], !(r[4] & 0x100), r[2], r[3], out2); return 1;
+  }
+  case 55: r[0] = do_chown(r[0], 0, 1, r[1], r[2], out2); return 1; /* fchown */
   case 61: {                                                      /* getdents64 */
     /* A bind whose folder is not in the root (/system, /data/app) is not in the listing of its parent. proot shows it, so
        does fastroot: at the end of a listing, one entry for each such bind. dents_done keeps "added" for each fd until the
@@ -776,13 +916,20 @@ static int hook(long *r, char *scr) {
   }
   case 80: {                                                      /* fstat */
     long n = sc(80, r[0], r[1], 0, 0, 0, 0);
-    if (n == 0) fake_owner((uint32_t *)((char *)r[1] + 24));
+    if (n == 0) stat_owner(r[0], 0, 1, *(uint32_t *)((char *)r[1] + 16), (uint32_t *)((char *)r[1] + 24), out2);
     r[0] = n; return 1;
   }
   case 56:                                                      /* openat */
     if ((r[2] & 0x404000) == 0x404000) { r[0] = -95; return 1; }   /* O_TMPFILE: Qt then makes a named temp file; linkat of /proc/self/fd/N would make a dangling link */
     if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != 0) { r[0] = e; return 1; }
-    TR(1, r[0], !(r[2] & 0x8000), out); break;
+    TR(1, r[0], !(r[2] & 0x8000), out);
+    if ((fid[0][1] || fid[1][1]) && (r[2] & 0100) && r[1]) {       /* O_CREAT by a fake user other than root: a new file gets its owner */
+      int had = sc(48, r[0], r[1], 0, 0, 0, 0) == 0;
+      long fd = sc(56, r[0], r[1], r[2], r[3], 0, 0);
+      if (fd >= 0 && !had) new_owner_fd(fd, out2);
+      r[0] = fd; return 1;
+    }
+    r[0] = run_root(56, r, rest, lnk); return 1;
   case 437:                                                     /* openat2 */
     /* A resolve flag (RESOLVE_BENEATH, RESOLVE_IN_ROOT, ...) keeps the path inside the folder of the dirfd, a host folder already.
        A translated path is absolute and fails (GNU tar 1.35: "Cannot open: Invalid cross-device link"). So the path stays as it is.
@@ -792,43 +939,47 @@ static int hook(long *r, char *scr) {
   case 79: {                                                    /* newfstatat */
     TR(1, r[0], !(r[3] & 0x100), out);
     long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);
-    if (n == 0) { fake_owner((uint32_t *)((char *)r[2] + 24)); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
+    if (n == 0) { stat_owner(r[0], (r[3] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[3] & 0x100), *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 24), out2); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
     r[0] = n; return 1;
   }
   case 291: {                                                   /* statx: uid at 20, gid at 24 */
     TR(1, r[0], !(r[2] & 0x100), out);
     long n = sc(291, r[0], r[1], r[2], r[3], r[4], 0);
-    if (n == 0) { fake_owner((uint32_t *)((char *)r[4] + 20)); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
+    if (n == 0) { stat_owner(r[0], (r[2] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[2] & 0x100), *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 20), out2); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
     r[0] = n; return 1;
   }
   case 48: TR(1, r[0], 1, out); break;                          /* faccessat */
   case 439: TR(1, r[0], !(r[3] & 0x100), out); break;           /* faccessat2 */
   case 35: {                                                    /* unlinkat: the link goes, not the file */
     TR(1, r[0], KEEP_L2S, out);
-    if (r[2] & 0x200) break;                                      /* AT_REMOVEDIR */
-    long m = sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0);
-    if (m <= 0) break;
-    lnk[m] = 0;
-    if (!is_l2s(lnk)) break;
-    long n = sc(35, r[0], r[1], 0, 0, 0, 0);
+    long m = (r[2] & 0x200) ? 0 : sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0); /* not for AT_REMOVEDIR */
+    if (m > 0) lnk[m] = 0;
+    if (m <= 0 || !is_l2s(lnk)) { r[0] = run_root(35, r, rest, out2); return 1; }
+    long n = run_root(35, r, rest, out2);
     if (n == 0) { long c = l2s_get(lnk); char v[2]; /* only a count that fastroot keeps (the xattr): the last name deletes the file */
       if (c >= 1 && sc(8, (long)lnk, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { if (c <= 1) sc(35, AT_FDCWD, (long)lnk, 0, 0, 0, 0); else l2s_set(lnk, c - 1); } }
     r[0] = n; return 1;
   }
-  case 34: TR(1, r[0], 0, out); break;                          /* mkdirat */
+  case 34: {                                                    /* mkdirat */
+    TR(1, r[0], 0, out);
+    long n = run_root(34, r, rest, lnk);
+    if (n == 0) new_owner(r[0], (const char *)r[1], out2);
+    r[0] = n; return 1;
+  }
   case 33: {                                                    /* mknodat */
     TR(1, r[0], 0, out);
-    long n = sc(33, r[0], r[1], r[2], r[3], 0, 0);
+    long n = run_root(33, r, rest, lnk);
     /* A device node (dpkg, tar of a root file system): the app may not make one. The fake root gets an empty file, as with proot -0. */
     uint32_t t = r[2] & 0170000;
     if (n == -1 && (t == 0020000 || t == 0060000)) n = sc(56, r[0], r[1], 0x80000 | 0100 | 0200 | 1 /* O_CLOEXEC|O_CREAT|O_EXCL|O_WRONLY */, r[2] & 07777, 0, 0);
     if (n > 0) { sc(57, n, 0, 0, 0, 0, 0); n = 0; }
+    if (n == 0) new_owner(r[0], (const char *)r[1], out2);
     r[0] = n; return 1;
   }
   case 53: TR(1, r[0], 1, out); break;                          /* fchmodat */
   case 452: TR(1, r[0], !(r[3] & 0x100), out); break;           /* fchmodat2 (kernel 6.6): glibc uses it for AT_SYMLINK_NOFOLLOW; was not translated */
   case 88: TR(1, r[0], !(r[3] & 0x100), out); break;           /* utimensat */
-  case 36: TR(2, r[1], 0, out); break;                          /* symlinkat: the target text stays */
+  case 36: TR(2, r[1], 0, out); r[0] = run_root(36, r, rest, lnk); return 1; /* symlinkat: the target text stays */
   case 37: {                                                    /* linkat */
     TR(1, r[0], !!(r[4] & 0x400) | FORCE_ABS | KEEP_L2S, out);
     TR(3, r[2], FORCE_ABS, out2);
@@ -838,9 +989,19 @@ static int hook(long *r, char *scr) {
       n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
     r[0] = n; return 1;
   }
-  case 38: case 276: TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2); break; /* renameat renameat2: the names move */
-  case 43: case 45: case 49: case 5: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
-  case 6: case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); break; /* lsetxattr lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
+  case 38: case 276: TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2); r[0] = run_root(nr, r, rest, lnk); return 1; /* renameat renameat2: the names move */
+  case 5: case 6: case 7: {                                     /* setxattr lsetxattr fsetxattr */
+    if (nr != 7) TR(0, AT_FDCWD, nr == 5, out);
+    const char *nm = (const char *)r[1]; const char *o = OWNX; int i = 0;
+    while (nm && o[i] && nm[i] == o[i]) i++;
+    if (!nm || o[i] || nm[i]) return 0;
+    /* a copy of a stored owner (cp -a, tar --xattrs, rsync -X): the file gets the mark too */
+    long n = sc(nr, r[0], r[1], r[2], r[3], r[4], 0), m = mark();
+    if (n == 0 && m >= 0) { if (nr == 7) sc(55, r[0], -1, m, 0, 0, 0); else sc(54, AT_FDCWD, r[0], -1, m, nr == 6 ? 0x100 : 0, 0); }
+    r[0] = n; return 1;
+  }
+  case 43: case 45: case 49: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
+  case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); break; /* lsetxattr lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
   case 78: {                                                    /* readlinkat: strip the root from the answer */
     if (fr_exe[0] && r[1] && self_exe((const char *)r[1])) {

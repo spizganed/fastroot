@@ -51,6 +51,9 @@ check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
 check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' 'not supported.*a'
 check groupadd groupadd 'groupadd -g 4242 compatg && getent group compatg; groupdel compatg' 'compatg'
 check sysv-ipc python3 'python3 "$SYSV" 2>&1 | tail -1' '^25 passed, 0 failed'
+check chown-stored - 'echo a > co; chown 1234:5678 co; stat -c %u:%g co; chown 0:0 co; stat -c %u:%g co' '1234:5678 0:0'
+check root-override - 'echo a > rw; chmod 444 rw; echo b > rw; cat rw; mkdir rd; chmod 555 rd; touch rd/x && ls rd; chmod 755 rd' 'b x'
+check fake-user runuser 'runuser -u nobody -- sh -c "id -u; touch /tmp/compat-fu.$$; stat -c %u /tmp/compat-fu.$$"; rm -f /tmp/compat-fu.$$' '65534 65534'
 check tcp-loopback python3 'python3 -c "
 import socket
 s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1)

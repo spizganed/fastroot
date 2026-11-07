@@ -118,9 +118,9 @@ def inotify():
     except BlockingIOError:
         return 'no event'
 probe('inotify', inotify)
-probe('sysv-shm', lambda: raw(194, 0, 4096, 0o1600))
-probe('sysv-sem', lambda: raw(190, 0, 1, 0o1600))
-probe('sysv-msg', lambda: raw(186, 0, 0o1600))
+probe('sysv-shm', lambda: (lambda i: (raw(195, i, 0, 0) if isinstance(i, int) else 0, 'ok' if isinstance(i, int) else i)[1])(raw(194, 0, 4096, 0o1600)))
+probe('sysv-sem', lambda: (lambda i: (raw(191, i, 0, 0) if isinstance(i, int) else 0, 'ok' if isinstance(i, int) else i)[1])(raw(190, 0, 1, 0o1600)))
+probe('sysv-msg', lambda: (lambda i: (raw(187, i, 0, 0) if isinstance(i, int) else 0, 'ok' if isinstance(i, int) else i)[1])(raw(186, 0, 0o1600)))
 probe('posix-shm', lambda: (lambda f: (os.write(f, b'x'), 'ok')[1])(os.open('/dev/shm/sus', os.O_CREAT | os.O_RDWR)))
 probe('eventfd', lambda: raw(19, 0, 0))
 probe('io_uring', lambda: raw(425, 4, ctypes.create_string_buffer(120)))

@@ -21,7 +21,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps
   with `MAP_SHARED`; a futex in its header is the lock, a second one the wait for a change. A key is a symbolic link to the id.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh`: 62 checks to run under fastroot. `bench/`: fastroot against proot, 29 tasks (`merge.py` makes the table, `data/` keeps the raw runs);
+- `compat.sh`: 65 checks to run under fastroot. `bench/`: fastroot against proot, 29 tasks (`merge.py` makes the table, `data/` keeps the raw runs);
   `suspects.py` and `errs.py` for the gap hunt (`docs/GAPS.md`).
 - Debug: `probe.c` lists the calls that the app filter blocks. `t*.c` are small tests.
 
@@ -50,6 +50,9 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   so programs fall back as they do under proot.
 - **proot stays.** A system with no glibc loader (Alpine) and a call with extra binds use proot. In MeowTTY the switch
   is Settings, Linux systems, "Fast files (fastroot)".
+- **Stored owners in an xattr, with a group as the mark.** proot `-0` keeps no owners, or keeps them in meta files. An xattr goes with
+  the file (rename, `cp -a`, tar). A `getxattr` for each `stat` made du 46 % slower, so a file with a stored owner gets the shared
+  group of the app (an app may give its files that group) and `stat` reads the xattr only then.
 - **SysV IPC in files, not in a server.** fastroot has no process of its own (proot keeps the state in its tracer). A file that all
   processes map needs no server, and a futex on a shared mapping works across processes. Was: ENOSYS.
 - **Thread `exit` (93) is not hooked.** A musl thread ends in `__unmapself`: `munmap` of its own stack, then `exit`. A hook frame for that

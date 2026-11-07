@@ -12,7 +12,7 @@ and what Android does not allow at all. Write a new finding here, with the progr
 - `python3 bench/errs.py <file>...`: counts the lines by call and error, with the programs and sample paths.
 - `bench/suspects.py`: 72 probes of known suspects, one line each (`name: answer`). Run it under fastroot and under
   proot (`bench/run-in.sh`) and compare. Real Linux is the reference: a line that differs from Linux is a gap.
-- `compat.sh`: 62 checks; the score is the PASS count. Add a check for each fixed gap.
+- `compat.sh`: 65 checks; the score is the PASS count. Add a check for each fixed gap.
 - `bench/run-in.sh` takes `SHIM=` and `LAUNCH=`: test a new build with `adb run-as` and no app build.
 
 Noise in a log: `set_robust_list` ENOSYS (fastroot answers it, see the limits), `ioctl` 0x5413 and 0x802c542a EACCES on
@@ -38,7 +38,15 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 - Netlink audit. Was: EACCES, and libaudit stopped `groupadd`, `useradd` and `su` ("Cannot open audit interface"). Is: EPROTONOSUPPORT, as proot gives.
 - Hard link count. Was: `st_nlink` 1; the lock of shadow-utils checks for 2. Is: a count in the xattr `user.fr.nlink` (see the README).
 - Fake ids through `execve`. Was: each new program was root again (`initdb`: "cannot be run as root"). Is: `FR_IDS` in the env.
-- Owner of the app files. Was: always 0. Is: the effective fake ids, as with proot `-0`.
+- Stored owners. Was: `chown` kept nothing, and `stat` showed one owner for all files (`pg_ctlcluster` as root: "must not be owned
+  by root"). Is: the xattr `user.fr.owner`, set by `chown` and by a new file of a fake user other than root. A file with a stored
+  owner has the shared group of the app (all_aNNN) as its real group, so `stat` reads the xattr only for those files.
+  Measured on 75 000 files (median of 5): find 0.95 s and du 1.06 s with no store; 1.15 s and 1.58 s with a `getxattr` for each `stat`;
+  0.95 s and 1.10 s with the mark. A file with mode 0 gets the owner bits for a moment: a user xattr needs read and write rights.
+- Root override. Was: the fake root got EACCES where the real root does not (`cp` over a file with mode 0444, a write in a folder
+  with mode 0555). Is: `openat`, `mkdirat`, `mknodat`, `unlinkat`, `symlinkat` and `renameat` run again with the owner bits that they need.
+- Supplementary groups. Was: `setgroups` kept nothing, so postgres was not in `ssl-cert` and PostgreSQL had no SSL. Is: kept, and passed through `execve` in `FR_IDS`.
+  PostgreSQL 18 now runs as on Linux: `pg_ctlcluster` as root, SSL (TLS 1.3), pgbench 2507 tps.
 
 ## Limits of Android (no fix possible, or a fake only)
 
@@ -48,13 +56,12 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
   no NETLINK other than the fake route socket, no other uid in `/proc/<pid>`, no `security.*` xattr writes.
 - A memfd cannot be opened again through `/proc/self/fd`, so the exec of a memfd fails (EACCES). Firefox needs `MOZ_SHM_NO_SEALS=1`.
 - No user namespaces (`unshare` EINVAL), no mounts. `ptrace` works.
-- The fake root: `chown` changes nothing, and `stat` shows the effective fake ids as the owner of every file; `/proc/self/status` shows the real uid.
+- The fake root: `/proc/self/status` shows the real uid. A symbolic link always belongs to root (no user xattr on a link).
 
 ## Open, in order
 
-1. **Stored owners**: `chown` keeps nothing. A program that checks owners as root fails: `pg_ctlcluster` as root
-   ("must not be owned by root"); PostgreSQL with SSL ("private key file has group or world access"). A fix: the owner in an xattr
-   at `chown`, read at each `stat`. It costs one call more for each `stat`: measure `du` and `find` first. Also `prctl(PR_SET_KEEPCAPS)` gets EPERM (`setpriv`).
+1. **Rights of a fake user other than root**: the kernel sees the app uid, which owns all files, so `nobody` can write to `/etc`.
+   proot does the same. A check needs the stored owner and the mode at each open. Also `prctl(PR_SET_KEEPCAPS)` gets EPERM (`setpriv`).
 2. **musl systems (Alpine)**: they still go to proot. The plan is the static path of the launcher for the musl loader.
 3. **`chroot`**: ENOSYS. proot emulates it. A fake needs a new root for the process and its children (`FR_ROOT`, the loader, `FR_LIBPATH`).
 4. **Path calls of new kernels**: `getxattrat` and friends (6.13), `file_getattr` (6.17), `name_to_handle_at`, `fanotify_mark`.
