@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs programs of the Linux system and checks their output. Run it inside fastroot (the Dev app with files/fastroot-on),
+# Runs programs of the Linux system and checks their output. Run it inside fastroot (the Dev app with fastroot on, the default),
 # then inside proot (delete the marker), and compare the lists: a line with FAIL under fastroot only is a fastroot bug.
 #   sh compat.sh [name-filter]    one line for each check: PASS or FAIL, the name, 1 line of output
 # Needs the programs of the Dev Ubuntu. A program that is not installed gives SKIP.

@@ -32,7 +32,7 @@ Set `FR_ROOT` (the root directory), `FR_SHIM` (the path of `libfastroot.so`) and
 
 ## In the app (Dev app, 2026-11-04)
 
-`Userland.kt` starts fastroot instead of proot when the file `files/fastroot-on` exists, the APK has `libfastroot.so` and
+`Userland.kt` starts fastroot instead of proot unless the file `files/fastroot-off` exists, the APK has `libfastroot.so` and
 `libfastroot-launch.so` (`make -C tools/fastroot install-app` puts them in `jniLibs`), and the system has a glibc loader.
 It is off by default. The app cannot `execve` a file of its data folder (SELinux), so `launch.c` maps the loader and jumps to it.
 The seccomp filter of an app kills a call that it blocks (SIGSYS); the launcher and the shim answer ENOSYS, like proot.
@@ -62,7 +62,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - `chroot` gives the process and its programs a new root (`FR_ROOT`, `FR_LIBPATH`).
 - Tested 2026-11-05 in the Dev app (Ubuntu 26.04): Syncthing (GUI, relay, folder scan, file watcher), tailscaled with headscale (direct ping 2 ms, Tailscale SSH), headscale itself. compat.sh on Debian 13: 34 pass.
 - Not tested: the desktop under load, Fedora, Alpine, the speed of a real agent session.
-- The app switch is the file `files/fastroot-on`, set by the Settings switch. It is off by default; the default is decided after more use.
+- The app switch is on by default (since 2026-11-08); the Settings switch writes the file `files/fastroot-off` when off.
 
 ## Benchmarks (bench/)
 
