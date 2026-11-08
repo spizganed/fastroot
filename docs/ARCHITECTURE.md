@@ -22,6 +22,8 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   sites in `<root>/var/cache/fastroot/<key>`. The key is a hash of the segment layout, the build id and 64 words of the text, not of the path (the shim
   does not know the real file). A load checks that each site is still a `svc #0`, else the scan runs. Was: a scan of the whole text at each start
   (Bun, 113 MB: 12 ms warm, 160 ms with a cold page cache). Is: 4 ms warm. `FR_NOCACHE=1` turns it off, `FR_TIME=1` prints the time of each object.
+- The fake root (`translate.c`): `chown` keeps the owner in the xattr `user.fr.owner`, and `stat` shows it (a file with a stored owner has the shared group of the app as a mark, so other files cost nothing). A call of the root that gets EACCES runs again with the owner bits it needs.
+- The stub (`stub.S`) keeps the return address in x16 and uses no stack for a call that takes no path: a program can share its stack with a child (vfork through `clone`). A path call gets a frame of 160 bytes on the caller stack; no FP register is saved (`-mgeneral-regs-only`). A patched site clobbers x16 and x17.
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps
   with `MAP_SHARED`; a futex in its header is the lock, a second one the wait for a change. A key is a symbolic link to the id.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.
