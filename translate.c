@@ -205,7 +205,11 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
         if (!keep_l2s) { /* a link of --link2symlink as the last name (sem_open links in /dev/shm and opens with O_NOFOLLOW): the file it stands for */
           long n2 = sc(78, AT_FDCWD, (long)out, (long)lnk, PATHMAX - 1, 0, 0), b2 = n2;
           while (b2 > 0 && lnk[b2 - 1] != '/') b2--;
-          if (n2 > 0 && lnk[0] == '/' && n2 - b2 > 5 && pre(lnk + b2, ".l2s.")) { lnk[n2] = 0; mcopy(out, lnk, n2 + 1); }
+          if (n2 > 0 && n2 - b2 > 5 && pre(lnk + b2, ".l2s.")) {
+            lnk[n2] = 0;
+            if (lnk[0] == '/') mcopy(out, lnk, n2 + 1);
+            else { size_t d = slen(out); while (d && out[d - 1] != '/') d--; if (d + (size_t)n2 + 1 < PATHMAX) mcopy(out + d, lnk, n2 + 1); } /* a relative path: from the folder of the name */
+          }
         }
         return 0;
       }
@@ -458,13 +462,32 @@ static void l2s_set(const char *p, long c) {
   sc(5, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); /* setxattr */
 }
 static void l2s_nlink(const char *p, uint32_t *nl) { if (p && *nl == 1 && is_l2s(p)) { long c = l2s_get(p); if (c > 1) *nl = (uint32_t)c; } }
+/* The path that a symbolic link at [linkp] needs to reach [target] (both absolute): "../x/.l2s.f.0001". A link of --link2symlink with a
+   relative path survives the rename of a folder above both names (uv unpacks a wheel in a temp folder and renames it; with an
+   absolute path every hard link made before the rename pointed into the old folder: "unable to read METADATA"). */
+static void relpath(const char *linkp, const char *target, char *out) {
+  size_t dl = slen(linkp); while (dl && linkp[dl - 1] != '/') dl--;          /* the folder of the link, with its last slash */
+  size_t c = 0, i = 0;                                                       /* c: the end of the common folders */
+  while (i < dl && target[i] == linkp[i]) { if (linkp[i] == '/') c = i + 1; i++; }
+  size_t k = 0;
+  for (size_t j = c; j < dl; j++) if (linkp[j] == '/') { out[k++] = '.'; out[k++] = '.'; out[k++] = '/'; }
+  size_t tl = slen(target + c);
+  mcopy(out + k, target + c, tl + 1);
+}
 static long emulate_link(const char *oldp, const char *newp, char *rest, char *lnk) {
   long n = sc(78, AT_FDCWD, (long)oldp, (long)lnk, PATHMAX - 1, 0, 0);
-  if (n > 0) { /* old is a symlink: the new name gets the same link */
+  if (n > 0) { /* old is a symlink */
     lnk[n] = 0;
-    long r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
-    if (r == 0 && is_l2s(lnk)) { long c = l2s_get(lnk); if (c >= 2) l2s_set(lnk, c + 1); }
-    return r;
+    if (is_l2s(lnk)) { /* a link of --link2symlink: the new name links to the same hidden file, with a relative path */
+      size_t ol = slen(oldp), d = ol; while (d && oldp[d - 1] != '/') d--;
+      if (lnk[0] == '/') mcopy(rest, lnk, (size_t)n + 1);
+      else { if (d + (size_t)n + 1 >= PATHMAX) return -ENAMETOOLONG_; mcopy(rest, oldp, d); mcopy(rest + d, lnk, (size_t)n + 1); }
+      relpath(newp, rest, lnk);
+      long r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
+      if (r == 0) { long c = l2s_get(rest); if (c >= 2) l2s_set(rest, c + 1); }
+      return r;
+    }
+    return sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0); /* an ordinary symlink: the new name gets the same text */
   }
   size_t ol = slen(oldp), b = ol;
   while (b > 0 && oldp[b - 1] != '/') b--;
@@ -481,10 +504,11 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   }
   if (r < 0) return r;
   tnum("rename", r);
-  r = sc(36, (long)rest, AT_FDCWD, (long)newp, 0, 0, 0);
+  relpath(newp, rest, lnk);
+  r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
   tnum("symlink new", r);
   if (r < 0) { sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); return r; }
-  r = sc(36, (long)rest, AT_FDCWD, (long)oldp, 0, 0, 0);
+  r = sc(36, (long)(rest + b), AT_FDCWD, (long)oldp, 0, 0, 0); /* the old name: the hidden file is in the same folder, so just its name */
   if (r < 0) { sc(35, AT_FDCWD, (long)newp, 0, 0, 0, 0); sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); }
   else l2s_set(rest, 2);
   return r;
@@ -1277,6 +1301,10 @@ static int hook(long *r, char *scr) {
     long m = (r[2] & 0x200) ? 0 : sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0); /* not for AT_REMOVEDIR */
     if (m > 0) lnk[m] = 0;
     if (m <= 0 || !is_l2s(lnk)) { r[0] = run_root(35, r, rest, out2); return 1; }
+    if (lnk[0] != '/') { /* a relative path (see relpath): make it the path of the hidden file, from the folder of the name that goes */
+      const char *nm = (const char *)r[1]; size_t d = slen(nm), t = (size_t)m; while (d && nm[d - 1] != '/') d--;
+      if (nm[0] == '/' && d + t + 1 < PATHMAX) { mcopy(out2, nm, d); mcopy(out2 + d, lnk, t + 1); mcopy(lnk, out2, d + t + 1); }
+    }
     long n = run_root(35, r, rest, out2);
     if (n == 0) { long c = l2s_get(lnk); char v[2]; /* only a count that fastroot keeps (the xattr): the last name deletes the file */
       if (c >= 1 && sc(8, (long)lnk, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { if (c <= 1) sc(35, AT_FDCWD, (long)lnk, 0, 0, 0, 0); else l2s_set(lnk, c - 1); } }

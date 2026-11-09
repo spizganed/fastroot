@@ -100,3 +100,12 @@ read far past the data. Was: no lock. Is: `fake_lock` (a bounded spin) and clamp
 the program counted as a static one (Go): the launcher mapped it with no `ld.so` and no libc, and the first call (`__libc_start_main@plt`) jumped to a GOT slot
 that nobody had relocated (`pc` = the address of `.plt`). Fix: when the header of `PT_INTERP` points past the first block, read the string with `pread` (`ibuf`, up to 255 bytes).
 How it showed: gdb `pc` at the link-time address of `.plt`, and no `ld.so` or libc in `info proc mappings`. Seen in the Dev app (fastroot, Ubuntu): `agy --version` prints 1.5.3, `agy acp --help` works, `agy -p` asks for a sign-in. The shim prints "89 sites out of branch range, not patched" for `agy`: its text is 170 MB, and those 89 raw `svc` sites keep their native path calls (not translated). Open: check that no needed call is among them.
+
+## Fixed 2026-11-09: a hard link did not survive the rename of a folder (uv, Hermes)
+
+`link()` is emulated (`--link2symlink`): the file moves to `.l2s.NAME.0001` and both names become symlinks with an **absolute** path. A program that links
+files in a temp folder and then renames the folder (uv: a wheel is unpacked in a temp folder, then renamed into its cache) left every link pointing into the old folder.
+Hermes: `packaging` was "broken or incomplete (unable to read METADATA)". Now the old name links to the hidden file by its bare name, and a new name by a
+relative path (`relpath` in `translate.c`). A link made by an older build keeps its absolute path and still works. Seen with a test on the Dev app:
+link in a folder, rename the folder, link again: all three names read the data and `stat` shows 3 links.
+Open: `ls -la NAME` (an explicit name) gives EINVAL when the first name of a link is removed and the other names stay. Old and new build do it; `ls` of the folder and `cat` work.
