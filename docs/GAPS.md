@@ -99,4 +99,4 @@ read far past the data. Was: no lock. Is: `fake_lock` (a bounded spin) and clamp
 4096 bytes of the file and looked for the `PT_INTERP` string there. In `agy` the string is at file offset 0xe0b5118, near the end. No string found, so
 the program counted as a static one (Go): the launcher mapped it with no `ld.so` and no libc, and the first call (`__libc_start_main@plt`) jumped to a GOT slot
 that nobody had relocated (`pc` = the address of `.plt`). Fix: when the header of `PT_INTERP` points past the first block, read the string with `pread` (`ibuf`, up to 255 bytes).
-How it showed: gdb `pc` at the link-time address of `.plt`, and no `ld.so` or libc in `info proc mappings`. Not seen on the phone yet: needs the new APK.
+How it showed: gdb `pc` at the link-time address of `.plt`, and no `ld.so` or libc in `info proc mappings`. Seen in the Dev app (fastroot, Ubuntu): `agy --version` prints 1.5.3, `agy acp --help` works, `agy -p` asks for a sign-in. The shim prints "89 sites out of branch range, not patched" for `agy`: its text is 170 MB, and those 89 raw `svc` sites keep their native path calls (not translated). Open: check that no needed call is among them.
