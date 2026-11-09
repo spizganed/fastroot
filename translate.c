@@ -370,9 +370,17 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
       uint64_t phoff = *(uint64_t *)(lnk + 32);
       uint16_t phes = *(uint16_t *)(lnk + 54), phn = *(uint16_t *)(lnk + 56);
       const char *interp = 0;
+      char ibuf[256];
       for (unsigned i = 0; i < phn && phoff + (uint64_t)(i + 1) * phes <= (uint64_t)n; i++) {
         char *ph = lnk + phoff + (uint64_t)i * phes;
-        if (*(uint32_t *)ph == 3) { uint64_t off = *(uint64_t *)(ph + 8), fs = *(uint64_t *)(ph + 32); if (off + fs <= (uint64_t)n) interp = lnk + off; }
+        if (*(uint32_t *)ph == 3) {
+          uint64_t off = *(uint64_t *)(ph + 8), fs = *(uint64_t *)(ph + 32);
+          if (off + fs <= (uint64_t)n) interp = lnk + off;
+          else if (fs > 1 && fs < sizeof ibuf) { /* the path is past the first block (agy has it at the end of 235 MB): read it from the file */
+            long f2 = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
+            if (f2 >= 0) { long got = sc(67, f2, (long)ibuf, (long)fs, (long)off, 0, 0); sc(57, f2, 0, 0, 0, 0, 0); if (got == (long)fs) { ibuf[fs] = 0; interp = ibuf; } }
+          }
+        }
       }
       if (interp) {
         char *prog = put(&pool, end, real, slen(real));

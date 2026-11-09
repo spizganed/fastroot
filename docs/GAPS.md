@@ -92,3 +92,11 @@ read far past the data. Was: no lock. Is: `fake_lock` (a bounded spin) and clamp
 3. **Other systems**: Arch next (glibc, so the same path), then musl (Alpine): its loader must be patched at each `mmap` of a text.
 4. **Small**: a symbolic link always belongs to root (no user xattr on a link); `status` of another process shows the real ids;
    `stat` in a folder of another process sees a change of rights only at the next folder (the walk cache).
+
+## Fixed 2026-11-09: a program with its loader path far from the start (`agy`)
+
+`agy` (Google Antigravity CLI, 235 MB, Go with cgo, dynamic glibc) crashed at start with SIGSEGV. Cause: `translate.c` (execve) read only the first
+4096 bytes of the file and looked for the `PT_INTERP` string there. In `agy` the string is at file offset 0xe0b5118, near the end. No string found, so
+the program counted as a static one (Go): the launcher mapped it with no `ld.so` and no libc, and the first call (`__libc_start_main@plt`) jumped to a GOT slot
+that nobody had relocated (`pc` = the address of `.plt`). Fix: when the header of `PT_INTERP` points past the first block, read the string with `pread` (`ibuf`, up to 255 bytes).
+How it showed: gdb `pc` at the link-time address of `.plt`, and no `ld.so` or libc in `info proc mappings`. Not seen on the phone yet: needs the new APK.
