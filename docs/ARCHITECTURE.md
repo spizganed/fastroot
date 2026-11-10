@@ -43,8 +43,8 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 
 ## Why it is built this way
 
-- **No ptrace.** proot stops each system call in a tracer process. That is slow on file work: `du` is 64 to 94 times
-  faster with fastroot. The cost moves to the start of each program (the patch), so 200 starts of `/bin/true` are
+- **No ptrace.** proot stops each system call in a tracer process. That is slow on file work: `du` is about 67 times
+  faster with fastroot (benchmark of 2026-11-07, `tools/fastroot/README.md`). The cost moves to the start of each program (the patch), so 200 starts of `/bin/true` are
   about as fast as proot.
 - **A scan, not a table.** The `mov x8, #nr` before a site gives the call number. One build works for each glibc
   version.
@@ -54,7 +54,8 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   a file of its native library folder and map a data file with `PROT_EXEC`.
 - **ENOSYS, not SIGSYS.** The seccomp filter of an app kills a blocked call. The launcher and the shim answer ENOSYS,
   so programs fall back as they do under proot.
-- **proot stays.** A system with no glibc loader (Alpine) and a call with extra binds use proot. In MeowTTY the switch
+- **proot stays as the fallback.** A system with no glibc loader uses proot. So does a start of agentd that dies under
+  fastroot (`fastrootFailed`, until the app restarts). Extra binds run under fastroot too (`FR_BINDS`). In MeowTTY the switch
   is Settings, Linux systems, "Fast files (fastroot)".
 - **Stored owners in an xattr, with a group as the mark.** proot `-0` keeps no owners, or keeps them in meta files. An xattr goes with
   the file (rename, `cp -a`, tar). A `getxattr` for each `stat` made du 46 % slower, so a file with a stored owner gets the shared

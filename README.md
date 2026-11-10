@@ -5,7 +5,7 @@ The MeowTTY app uses this repo as the folder `tools/fastroot` (a git submodule).
 
 A proot replacement with no ptrace. It runs a program of a root file system (a Linux system in the app) so that the program sees the root as "/".
 
-Status (2026-11-08): in use behind a switch in MeowTTY (Settings, Linux systems, "Fast files (fastroot)"). `compat.sh` runs 66 checks (all pass in the Dev app, Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons. `docs/GAPS.md` lists what differs from Linux and how to find it (`FR_ERRS`).
+Status (2026-11-10): the default engine of MeowTTY (Settings, Linux systems, "Fast files (fastroot)" turns it off). `compat.sh` runs 66 checks (all pass in the Dev app, Ubuntu). `docs/ARCHITECTURE.md` has the parts and the reasons. `docs/GAPS.md` lists what differs from Linux and how to find it (`FR_ERRS`).
 Speed on 75 378 files: `find` 0.16 to 0.37 s (native 0.36 s), `du` 0.44 s (native 0.26 s).
 
 ## How it works
@@ -34,7 +34,7 @@ Set `FR_ROOT` (the root directory), `FR_SHIM` (the path of `libfastroot.so`) and
 
 `Userland.kt` starts fastroot instead of proot unless the file `files/fastroot-off` exists, the APK has `libfastroot.so` and
 `libfastroot-launch.so` (`make -C tools/fastroot install-app` puts them in `jniLibs`), and the system has a glibc loader.
-It is off by default. The app cannot `execve` a file of its data folder (SELinux), so `launch.c` maps the loader and jumps to it.
+The app cannot `execve` a file of its data folder (SELinux), so `launch.c` maps the loader and jumps to it.
 The seccomp filter of an app kills a call that it blocks (SIGSYS); the launcher and the shim answer ENOSYS, like proot.
 The shim also answers for `getuid` and friends (the root user), `ioctl` TCGETS2 (blocked in an app), `SO_PEERCRED`, unix socket paths and binds.
 
@@ -66,7 +66,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 
 ## Benchmarks (bench/)
 
-fastroot against proot, on the same Linux system of the MeowTTY Dev app, through `adb run-as`. 29 tasks: file work (tree, find,
+fastroot against proot, on the same Linux system of the MeowTTY Dev app, through `adb run-as`. 28 tasks: file work (tree, find,
 du, unpack, rm, rg), packages (dpkg, npm ci), program starts (true, python3, node, agent CLIs), git, Firefox, ffmpeg (control),
 and builds in C, C++, Rust, Go, Java, TypeScript, Python, C# and Kotlin/Android. No task uses the network.
 

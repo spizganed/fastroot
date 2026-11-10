@@ -1,6 +1,6 @@
 # Gaps
 
-fastroot must be a full replacement for proot: no proot fallback. This file lists what differs from Linux, what is fixed,
+Goal: fastroot covers every case, so proot can go. This file lists what differs from Linux, what is fixed,
 and what Android does not allow at all. Write a new finding here, with the program that showed it.
 
 ## How to find gaps
