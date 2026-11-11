@@ -25,6 +25,10 @@ check id - 'id -u' '^0'
 check shebang - 'printf "#!/bin/sh\necho shebang-ok\n" > s.sh; chmod +x s.sh; ./s.sh' 'shebang-ok'
 check symlink - 'echo a > f; ln -s f l; cat l; readlink l' 'a f'
 check hardlink - 'echo a > f; ln f g; echo b >> g; cat f' 'a b'
+# esbuild: a hard link moves into a deeper folder, over an old file
+check hardlink-rename - 'mkdir -p hd/bin; echo a > hf; ln hf hd/t; echo s > hd/bin/x; mv hd/t hd/bin/x; cat hd/bin/x' '^a'
+# uv: the cache folder goes (rm -rf), the venv keeps its links
+check hardlink-rmdir - 'mkdir -p hc hv; echo a > hc/f; ln hc/f hv/f; rm -rf hc; cat hv/f' '^a'
 check cp-a-folder - 'mkdir -p cps/d cpd; echo a > cps/d/f; cp -a cps/. cpd/ && cat cpd/d/f' '^a *$'
 check rename - 'echo a > r1; mv r1 r2; cat r2; ls r1 2>&1' 'a.*(No such|cannot)'
 check tmpfile-python - 'python3 -c "import tempfile; f=tempfile.TemporaryFile(); f.write(b\"x\"); f.seek(0); print(f.read())"' "b'x'"

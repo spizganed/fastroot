@@ -492,15 +492,30 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   size_t ol = slen(oldp), b = ol;
   while (b > 0 && oldp[b - 1] != '/') b--;
   if (ol + 16 >= PATHMAX) return -ENAMETOOLONG_;
-  mcopy(rest, oldp, b); mcopy(rest + b, ".l2s.", 5); mcopy(rest + b + 5, oldp + b, ol - b);
-  size_t k = b + 5 + (ol - b);
-  rest[k] = '.';
-  long r;
-  int c;
-  for (c = 1; c < 10000; c++) {
-    rest[k + 1] = '0' + c / 1000; rest[k + 2] = '0' + c / 100 % 10; rest[k + 3] = '0' + c / 10 % 10; rest[k + 4] = '0' + c % 10; rest[k + 5] = 0;
+  long r = -18;
+  /* The hidden file goes to the store /.l2s of the Linux system, named by its inode. Was: next to the old name; an rm -rf of
+     that folder deleted the hidden file, and every other name pointed nowhere (Hermes prunes its uv cache: the venv lost its
+     METADATA files). A file on another file system (a bind) keeps the old place: a rename cannot cross to the store. */
+  uint64_t st[16];
+  if (underroot(oldp) && fr_rootlen + 32 < PATHMAX && sc(79, AT_FDCWD, (long)oldp, (long)st, 0x100, 0, 0) == 0) {
+    mcopy(rest, fr_root, fr_rootlen); mcopy(rest + fr_rootlen, "/.l2s", 6);
+    sc(34, AT_FDCWD, (long)rest, 0700, 0, 0, 0); /* mkdirat: EEXIST after the first link */
+    size_t k = fr_rootlen + 5; mcopy(rest + k, "/.l2s.i", 7); k += 7;
+    uint64_t v = st[1]; char d[20]; int dn = 0; do { d[dn++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
+    while (dn) rest[k++] = d[--dn];
+    rest[k] = 0;
     r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)rest, 1 /* RENAME_NOREPLACE */, 0);
-    if (r != -17) break; /* EEXIST: try the next number */
+    if (r == -17) { rest[k] = '_'; for (int c = 1; c < 100 && r == -17; c++) { rest[k + 1] = '0' + c / 10; rest[k + 2] = '0' + c % 10; rest[k + 3] = 0; r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)rest, 1, 0); } }
+  }
+  if (r < 0) { /* EXDEV, or no store: next to the old name, as proot does */
+    mcopy(rest, oldp, b); mcopy(rest + b, ".l2s.", 5); mcopy(rest + b + 5, oldp + b, ol - b);
+    size_t k = b + 5 + (ol - b);
+    rest[k] = '.';
+    for (int c = 1; c < 10000; c++) {
+      rest[k + 1] = '0' + c / 1000; rest[k + 2] = '0' + c / 100 % 10; rest[k + 3] = '0' + c / 10 % 10; rest[k + 4] = '0' + c % 10; rest[k + 5] = 0;
+      r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)rest, 1 /* RENAME_NOREPLACE */, 0);
+      if (r != -17) break; /* EEXIST: try the next number */
+    }
   }
   if (r < 0) return r;
   tnum("rename", r);
@@ -508,10 +523,70 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
   tnum("symlink new", r);
   if (r < 0) { sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); return r; }
-  r = sc(36, (long)(rest + b), AT_FDCWD, (long)oldp, 0, 0, 0); /* the old name: the hidden file is in the same folder, so just its name */
+  relpath(oldp, rest, lnk);
+  r = sc(36, (long)lnk, AT_FDCWD, (long)oldp, 0, 0, 0); /* the old name: a relative path too (only the name, next to it) */
   if (r < 0) { sc(35, AT_FDCWD, (long)newp, 0, 0, 0, 0); sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); }
   else l2s_set(rest, 2);
   return r;
+}
+/* Fold "." and ".." out of the absolute path [q], in place: its new length. */
+static size_t fold(char *q) {
+  size_t n = slen(q), w = 0;
+  for (size_t i = 0; i < n;) {
+    while (i < n && q[i] == '/') i++;
+    size_t s = i; while (i < n && q[i] != '/') i++;
+    size_t l = i - s;
+    if (!l || (l == 1 && q[s] == '.')) continue;
+    if (l == 2 && q[s] == '.' && q[s + 1] == '.') { if (w) w--; while (w && q[w - 1] != '/') w--; if (w) w--; continue; }
+    q[w++] = '/'; for (size_t x = 0; x < l; x++) q[w++] = q[s + x];
+  }
+  q[w] = 0;
+  return w;
+}
+/* The folder of [p] (from [dfd]), absolute and with its last slash, in [b]: its length, or 0. "." and ".." go away. */
+static size_t absdir(long dfd, const char *p, char *b) {
+  size_t n = 0;
+  if (p[0] != '/') {
+    long m;
+    dfd = (int)dfd;
+    if (dfd == AT_FDCWD) m = sc(17, (long)b, PATHMAX, 0, 0, 0, 0) - 1; /* getcwd returns the size with the NUL */
+    else {
+      char fdp[32] = "/proc/self/fd/"; size_t k = 14; char d[12]; int dn = 0; long v = dfd;
+      if (v < 0) return 0;
+      do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+      while (dn) fdp[k++] = d[--dn];
+      fdp[k] = 0;
+      m = sc(78, AT_FDCWD, (long)fdp, (long)b, PATHMAX - 1, 0, 0);
+    }
+    if (m <= 0) return 0;
+    n = (size_t)m; b[n++] = '/';
+  }
+  size_t d = slen(p); while (d && p[d - 1] != '/') d--;
+  if (n + d + 1 >= PATHMAX) return 0;
+  mcopy(b + n, p, d); n += d; b[n] = 0;
+  size_t w = fold(b);
+  b[w++] = '/'; b[w] = 0;
+  return w;
+}
+/* A rename moves a link of --link2symlink with a relative path (see relpath) into another folder: give it the new path to the
+   hidden file. Was: the text stayed and the link pointed nowhere (esbuild links its binary to bin-esbuild and renames that to
+   bin/esbuild: "spawnSync bin/esbuild ENOENT", so the Hermes install failed). [op] is not read after [out] is written. */
+static void l2s_moved(long od, const char *op, long nd, const char *np, char *out, char *rest, char *lnk) {
+  long m = sc(78, nd, (long)np, (long)lnk, PATHMAX - 1, 0, 0);
+  if (m <= 0) return;
+  lnk[m] = 0;
+  if (lnk[0] == '/' || !is_l2s(lnk)) return;
+  size_t k = absdir(od, op, rest);
+  if (!k || k + (size_t)m + 1 >= PATHMAX) return;
+  mcopy(rest + k, lnk, (size_t)m + 1);       /* the hidden file: the old folder, then the link text */
+  size_t j = absdir(nd, np, out), b = slen(np); while (b && np[b - 1] != '/') b--;
+  if (k == j) { size_t i = 0; while (i < k && out[i] == rest[i]) i++; if (i == k) return; } /* the same folder: the text stays right */
+  size_t tl = slen(np + b);
+  if (!j || j + tl + 1 >= PATHMAX) return;
+  mcopy(out + j, np + b, tl + 1);            /* the new name, absolute */
+  fold(rest); /* the ".." of the link text: relpath needs one plain path */
+  relpath(out, rest, lnk);
+  if (sc(35, nd, (long)np, 0, 0, 0, 0) == 0) sc(36, (long)lnk, nd, (long)np, 0, 0, 0);
 }
 
 // st_uid and st_gid (two words in a row): the files of the app belong to root.
@@ -1343,7 +1418,13 @@ static int hook(long *r, char *scr) {
       n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
     r[0] = n; return 1;
   }
-  case 38: case 276: TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(nr, r, rest, lnk); return 1; /* renameat renameat2: the names move */
+  case 38: case 276: {                                          /* renameat renameat2: the names move */
+    TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2);
+    if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
+    long n = run_root(nr, r, rest, lnk);
+    if (n == 0 && r[1] && r[3] && !(nr == 276 && (r[4] & 2))) l2s_moved(r[0], (const char *)r[1], r[2], (const char *)r[3], out, rest, lnk); /* not RENAME_EXCHANGE */
+    r[0] = n; return 1;
+  }
   case 5: case 6: case 7: {                                     /* setxattr lsetxattr fsetxattr */
     if (nr != 7) TR(0, AT_FDCWD, nr == 5, out);
     const char *nm = (const char *)r[1]; const char *o = OWNX; int i = 0;

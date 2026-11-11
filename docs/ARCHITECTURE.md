@@ -14,7 +14,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
     anonymous memory, patched there, and `mremap` puts it over the original page. Only these pages are copied.
   - `translate.c`: `fr_hook`, called by the stub. It rewrites path arguments (the root prefix, links resolved inside
     the root, `..` clamped at the root), and runs `execve` through the loader. It also fakes what an app cannot see:
-    the root user, `/proc/stat` and friends, a NETLINK_ROUTE socket, link2symlink hard links, binds. A bind whose folder
+    the root user, `/proc/stat` and friends, a NETLINK_ROUTE socket, link2symlink hard links (the hidden files in the store `/.l2s`, so an `rm -rf` of the first folder keeps them), binds. A bind whose folder
     the root lacks is added to the listing of its parent (`getdents64`) and found by a lookup with a directory fd (`bind_by_name`).
     It names each process after its file (`FR_COMM`, set by the launcher) and gives `/proc/<pid>/cmdline` without the
     launcher and the loader (a memfd). With `FR_ERRS` the hook runs every call itself and logs the errors (`fr_errlog`).

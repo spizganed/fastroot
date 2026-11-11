@@ -54,7 +54,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - The stub keeps the return address in x16 and uses no stack for a call that takes no path; a path call gets a frame of 160 bytes. A patched site clobbers x16 and x17.
 - The static launcher has no libc: `static.c` has `memset`, `memcpy` and `memmove`; the build uses `-mno-outline-atomics`.
 - O_TMPFILE: `openat` answers EOPNOTSUPP. Qt (KConfig, QSaveFile) then uses a named temp file. Before, `linkat("/proc/self/fd/N")` made a dangling link and Plasma lost its config.
-- Hard links: `ln` works as proot `--link2symlink` does. The xattr `user.fr.nlink` of the hidden file keeps the count: `stat` shows it, and the last `unlink` deletes the file. A link that proot made shows the count of its name; its hidden file stays.
+- Hard links: `ln` works as proot `--link2symlink` does, with one change: the hidden file goes to the store `/.l2s` (`.l2s.i<inode>`), not next to the first name. Each name is a relative symlink to it, and a rename into another folder writes the new path. The xattr `user.fr.nlink` of the hidden file keeps the count: `stat` shows it, and the last `unlink` deletes the file. A link that proot made shows the count of its name; its hidden file stays.
 - The fake root: `chown` keeps the owner in the xattr `user.fr.owner`; the ids and groups go through `execve` (`FR_IDS`); with `FR_DAC=1` a fake user gets the rights of the mode bits (`docs/GAPS.md`).
 - SysV IPC (`sysv.c`): shared memory, semaphores and message queues are files in `/dev/shm/.fr-sysv` of the root, mapped by each process. PostgreSQL 18 runs on it.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.

@@ -1,6 +1,7 @@
 // fastroot patcher: an LD_PRELOAD shim. At load time it patches the path syscall sites of libc: each
 // "svc #0" with a known path syscall number becomes "b stub". The stub calls fr_hook. Licence: Apache-2.0.
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <link.h>
 #include <signal.h>
 #include <ucontext.h>
@@ -33,6 +34,7 @@ static int is_path(long nr) {
   if (nr < 0) return !getenv("FR_NOUNK");
   if (nr == 64) return 1; /* write: the stub passes it on until fr_tab[64] is set (a fake netlink socket exists) */
   if (getenv("FR_ALL") || getenv("FR_ERRS")) return 1; /* debug: hook every site, FR_TRACE then shows the call before a crash */
+  { const char *ad = getenv("FR_ADD"); if (ad) { long a = atol(ad); const char *m = strchr(ad, '-'); long b = m ? atol(m + 1) : a; if (nr >= a && nr <= b) return 1; } } /* debug: also hook the numbers a-b */
   const char *only = getenv("FR_ONLY");
   if (only && atoi(only) != nr) return 0;
   for (size_t i = 0; i < NPATH; i++) if (PATHNR[i] == nr) return 1;
@@ -303,6 +305,26 @@ static int cb(struct dl_phdr_info *info, size_t size, void *u) {
   return 0;
 }
 
+/* A library that the program loads later (dlopen: a Node addon, a Python module) gets its own svc sites patched too. Was: only the
+   objects at start; rolldown (a Rust addon of Node, raw calls through rustix) saw the phone paths, and vite said "Cannot resolve
+   entry module web/index.html" (Hermes web UI). [seen] holds the objects done; at start all of them count as done (cb). */
+static uintptr_t seen[1024];
+static int nseen;
+static int cb_new(struct dl_phdr_info *info, size_t size, void *later) {
+  if (!info->dlpi_name[0] || strstr(info->dlpi_name, "libfastroot")) return 0;
+  for (int i = 0; i < nseen; i++) if (seen[i] == info->dlpi_addr) return 0;
+  if (nseen < (int)(sizeof seen / sizeof seen[0])) seen[nseen++] = info->dlpi_addr;
+  if (later) patch_obj(info);
+  return 0;
+}
+__attribute__((visibility("default"))) void *dlopen(const char *file, int flags) {
+  static void *(*real)(const char *, int);
+  if (!real) real = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+  void *h = real(file, flags);
+  if (h && fr_rootlen) dl_iterate_phdr(cb_new, (void *)1);
+  return h;
+}
+
 __attribute__((constructor)) static void fr_init(void) {
   const char *root = getenv("FR_ROOT"), *shim = getenv("FR_SHIM"), *lib = getenv("FR_LIBPATH");
   if (!root || !shim || !lib) return; /* no root: the shim does nothing */
@@ -345,6 +367,7 @@ __attribute__((constructor)) static void fr_init(void) {
   snprintf(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=%s", lib);
   for (size_t i = 0; i < NPATH; i++) fr_tab[PATHNR[i]] = 1;
   dl_iterate_phdr(cb, NULL);
+  dl_iterate_phdr(cb_new, NULL); /* the objects of the start: done */
   /* FR_ERRS: every call goes through the hook, which logs the errors. Not with fr_switch (Go, Bun): a signal handler that makes a
      call while the hook waits in a call would get the same stack of the thread. Not clone, clone3 and rt_sigreturn: they
      return on another stack. Not exit and exit_group: no return. */

@@ -109,3 +109,15 @@ Hermes: `packaging` was "broken or incomplete (unable to read METADATA)". Now th
 relative path (`relpath` in `translate.c`). A link made by an older build keeps its absolute path and still works. Seen with a test on the Dev app:
 link in a folder, rename the folder, link again: all three names read the data and `stat` shows 3 links.
 Open: `ls -la NAME` (an explicit name) gives EINVAL when the first name of a link is removed and the other names stay. Old and new build do it; `ls` of the folder and `cat` work.
+
+## Fixed 2026-11-11: hard links broke on a move into another folder and on rm -rf of the first folder (esbuild, uv, Hermes)
+
+Was: the hidden file of a link sat next to the first name, and each name held a relative path. esbuild links its binary to `bin-esbuild` and renames it to `bin/esbuild`: the text stayed, so the link pointed nowhere ("spawnSync bin/esbuild ENOENT"). Hermes prunes its uv cache: the hidden files went with the cache folder, and the venv lost its `METADATA` files.
+Is: the hidden file goes to the store `/.l2s` of the Linux system (a file on a bind keeps the old place). A rename of a link into another folder writes the new relative path (`l2s_moved`). Checks: `compat.sh` `hardlink-rename` and `hardlink-rmdir` (FAIL on the old build, PASS on the new one).
+Open: a folder that moves to another depth keeps the old text in the links inside it. Hermes and uv rename at the same depth.
+
+## Fixed 2026-11-11: a library loaded with dlopen kept its raw calls (rolldown)
+
+Was: the shim patched the svc sites of libc, ld.so and the main program at start only. A Node addon (`.node`) loads later with `dlopen`; rolldown (Rust, raw calls) saw phone paths, and vite said "Cannot resolve entry module web/index.html" (Hermes web UI). Is: the shim exports `dlopen`; after the real one, it patches each new object (`cb_new` in `patch.c`). proot builds the Hermes web UI; fastroot did not before (0 of 6 runs).
+Open: the build still fails in about 3 of 4 fresh runs, and passes with `FR_ALL=1`. It looks like a race between the threads of rolldown. Bisect with `FR_ADD=a-b` (also hook the numbers a to b).
+Cost: a big library scans its text at each `dlopen` (no site cache, as for the main program).
