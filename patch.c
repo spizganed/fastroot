@@ -44,6 +44,43 @@ static int is_path(long nr) {
 // A page range near lo..hi that the "b" of every site reaches.
 // k = 0 first: the gap of page alignment next to the text. Was: k = 1. Bun (a text of 112 MB, data above it) then got its
 // stubs 1 MB below the text, more than 128 MB from its last sites, and the cut branch went into its data (SIGSEGV).
+/* The free gap in /proc/self/maps closest to the text [lo, hi) that holds len bytes in branch range of all of the text. Was: only the
+   1 MB steps of alloc_near; in a busy Node process the gaps near an addon are smaller, so "no memory near libc", and rolldown
+   (17 MB of text) stayed unpatched in about half of the runs (the Hermes web UI did not build). */
+static long raw_sc(long n, long a, long b, long c, long d, long e, long f);
+static uint8_t *alloc_gap(uintptr_t lo, uintptr_t hi, size_t len) {
+  const uintptr_t reach = (120UL << 20) - len; /* under the 128 MB of a branch, with room for the stubs */
+  if (hi - lo >= reach) return NULL;
+  uintptr_t min = hi > reach ? hi - reach : 0x10000, max = lo + reach; /* the area starts in [min, max - len] */
+  size_t cap = 1 << 20;
+  char *b = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (b == MAP_FAILED) return NULL;
+  long fd = raw_sc(56, -100, (long)"/proc/self/maps", 0, 0, 0, 0), n = 0, r;
+  if (fd < 0) { munmap(b, cap); return NULL; }
+  while (n < (long)cap - 1 && (r = raw_sc(63, fd, (long)(b + n), cap - 1 - n, 0, 0, 0)) > 0) n += r;
+  raw_sc(57, fd, 0, 0, 0, 0, 0);
+  b[n] = 0;
+  uintptr_t best = 0, bestd = ~0UL, prev = 0x10000;
+  for (char *l = b; *l;) {
+    uintptr_t a = strtoul(l, &l, 16), e = strtoul(l + 1, &l, 16);
+    /* the gap [prev, a): the end next to the text, inside [min, max] */
+    uintptr_t g0 = prev > min ? prev : min, g1 = a < max ? a : max;
+    if (g1 > g0 && g1 - g0 >= len) {
+      uintptr_t c = g1 <= lo ? ((g1 - len) & ~0xfffUL) : ((g0 + 0xfff) & ~0xfffUL);
+      uintptr_t d = c < lo ? lo - c : c - hi;
+      if (c >= g0 && c + len <= g1 && d < bestd) { best = c; bestd = d; }
+    }
+    if (e > prev) prev = e;
+    while (*l && *l != '\n') l++;
+    if (*l) l++;
+  }
+  munmap(b, cap);
+  if (!best) return NULL;
+  void *p = mmap((void *)best, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (p == (void *)best) return p;
+  if (p != MAP_FAILED) munmap(p, len);
+  return NULL;
+}
 static uint8_t *alloc_near(uintptr_t lo, uintptr_t hi, size_t len) {
   for (int k = 0; k < 90; k++) {
     uintptr_t c[2] = {((lo - len) & ~0xfffUL) - ((uintptr_t)k << 20), ((hi + 0xfff) & ~0xfffUL) + ((uintptr_t)k << 20)};
@@ -53,7 +90,7 @@ static uint8_t *alloc_near(uintptr_t lo, uintptr_t hi, size_t len) {
       if (p != MAP_FAILED) munmap(p, len);
     }
   }
-  return NULL;
+  return alloc_gap(lo, hi, len);
 }
 
 // mprotect with a raw svc: while the text of libc is not executable, the libc function cannot run.
@@ -255,7 +292,7 @@ static void patch_obj_(struct dl_phdr_info *info) {
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %s: %d sites, text %lx-%lx\n", info->dlpi_name, n, (unsigned long)lo, (unsigned long)hi);
   size_t len = (32 + (size_t)n * STUB_SIZE + 0xfff) & ~0xfffUL;
   uint8_t *area = alloc_near(lo, hi, len);
-  if (!area) { fprintf(stderr, "fastroot: no memory near libc\n"); return; }
+  if (!area) { fprintf(stderr, "fastroot: %s: no free memory in branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program"); return; }
   // The veneer: ldr x16, #8; br x16; the address of fr_common.
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: stubs at %p\n", (void *)area);
   // A branch reaches 128 MB. A site out of range stays as it is (its call is not translated) and never gets a cut branch.

@@ -1190,7 +1190,7 @@ static int hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
   long nr = r[8], e;
   if (fr_trace) { /* nr, then the first string argument that looks like a path */
-    char m[640]; size_t k = 0; long v = sc(172, 0, 0, 0, 0, 0, 0); char d[12]; int dn = 0;
+    char m[640]; size_t k = 0; long v = sc(178, 0, 0, 0, 0, 0, 0); /* gettid: the threads show apart */ char d[12]; int dn = 0;
     do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
     while (dn) m[k++] = d[--dn];
     m[k++] = ':'; v = nr; dn = 0;

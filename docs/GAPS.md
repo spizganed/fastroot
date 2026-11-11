@@ -119,5 +119,5 @@ Open: a folder that moves to another depth keeps the old text in the links insid
 ## Fixed 2026-11-11: a library loaded with dlopen kept its raw calls (rolldown)
 
 Was: the shim patched the svc sites of libc, ld.so and the main program at start only. A Node addon (`.node`) loads later with `dlopen`; rolldown (Rust, raw calls) saw phone paths, and vite said "Cannot resolve entry module web/index.html" (Hermes web UI). Is: the shim exports `dlopen`; after the real one, it patches each new object (`cb_new` in `patch.c`). proot builds the Hermes web UI; fastroot did not before (0 of 6 runs).
-Open: the build still fails in about 3 of 4 fresh runs, and passes with `FR_ALL=1`. It looks like a race between the threads of rolldown. Bisect with `FR_ADD=a-b` (also hook the numbers a to b).
+Was also: about half of the fresh runs failed. The stubs must lie within 128 MB of the text, and `alloc_near` tried only 1 MB steps beside it; in a busy Node process each step hit a mapping ("fastroot: no memory near libc"), so rolldown stayed unpatched. Is: `alloc_gap` takes the closest free gap from `/proc/self/maps`. 10 of 10 fresh runs build. Bisect a missing call with `FR_ADD=a-b` (also hook the numbers a to b); `FR_TRACE` prints the thread id.
 Cost: a big library scans its text at each `dlopen` (no site cache, as for the main program).
