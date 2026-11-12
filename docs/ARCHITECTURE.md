@@ -9,7 +9,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   loader of the root (`ld.so`), builds the stack as the kernel does, and jumps to the entry.
   `launch --static <program>` maps a static program (Go, busybox, Codex) from its file and patches it (`static.c`).
 - `libfastroot.so`: the shim. The loader preloads it into each program (`--preload`).
-  - `scan.c`, `scan.h`: find the `svc #0` sites and the `mov x8, #nr` before each one.
+  - `scan.h`: find the `svc #0` sites and the `mov x8, #nr` before each one (`debug/scan.c` prints them for any program).
   - `patch.c`, `stub.S`: put a branch to a stub at each site that makes a path call. A page with a site is copied into
     anonymous memory, patched there, and `mremap` puts it over the original page. Only these pages are copied.
   - `translate.c`: `fr_hook`, called by the stub. It rewrites path arguments (the root prefix, links resolved inside
@@ -30,7 +30,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.
 - `compat.sh`: 66 checks to run under fastroot. `bench/`: fastroot against proot, 29 tasks (`merge.py` makes the table, `data/` keeps the raw runs);
   `suspects.py` and `errs.py` for the gap hunt (`docs/GAPS.md`).
-- Debug: `probe.c` lists the calls that the app filter blocks. `t*.c` are small tests.
+- `debug/`: probes that print what fastroot shows a program (`debug/README.md`); `debug/seccomp.c` lists the calls that the app filter kills.
 
 ## Main flow
 

@@ -1,27 +1,42 @@
+# fastroot. Build on an arm64 machine (CC=gcc), or on a PC with the cross compiler (the default).
 CC = aarch64-linux-gnu-gcc
 CFLAGS = -O2 -Wall
-all: scan libfastroot.so t
-scan: scan.c scan.h
-	$(CC) $(CFLAGS) -o $@ scan.c
+# The hook code runs inside libc calls: no libc, no FP registers, no stack protector, no calls that the compiler adds.
+HOOK = -fPIC -mgeneral-regs-only -mno-outline-atomics -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden
+
+all: libfastroot.so fastroot-launch
+
 translate.o: translate.c sys.h
-	$(CC) $(CFLAGS) -fPIC -mgeneral-regs-only -mno-outline-atomics -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden -c -o $@ translate.c
+	$(CC) $(CFLAGS) $(HOOK) -c -o $@ translate.c
 sysv.o: sysv.c sys.h
-	$(CC) $(CFLAGS) -fPIC -mgeneral-regs-only -mno-outline-atomics -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden -c -o $@ sysv.c
+	$(CC) $(CFLAGS) $(HOOK) -c -o $@ sysv.c
 libfastroot.so: patch.c stub.S scan.h pathnr.h translate.o sysv.o
 	$(CC) $(CFLAGS) -shared -fPIC -mgeneral-regs-only -fvisibility=hidden -Wl,-z,now -o $@ patch.c stub.S translate.o sysv.o
-t: t.c
-	$(CC) $(CFLAGS) -o $@ t.c
-test: all
-	QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static ./t
-	FR_DEBUG=1 QEMU_SET_ENV=LD_PRELOAD=./libfastroot.so,FR_DEBUG=1 QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static ./t
-clean:
-	rm -f scan libfastroot.so t translate.o sysv.o
 
-# The app ships the shim as a native library (Android starts and loads files only from there).
-# Where install-app puts the libraries: the jniLibs folder of the app that uses this repo as tools/fastroot.
+# The launcher has no libc. It is linked high (0x1000000000): python and gcc are not PIE and want 0x400000.
+fastroot-launch: launch.c static.c translate.c sysv.c stub.S sys.h scan.h pathnr.h
+	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c static.c translate.c sysv.c stub.S
+
+# Small programs that print what fastroot shows them (debug/README.md). They are not the test suite: that is compat.sh.
+PROBES = debug/scan debug/paths debug/links debug/exe debug/exec debug/pty debug/ifaddrs debug/seccomp
+debug: $(PROBES) debug/static
+debug/scan: debug/scan.c scan.h
+	$(CC) $(CFLAGS) -Wno-unused-result -o $@ $<
+debug/static: debug/static.c
+	$(CC) $(CFLAGS) -static -o $@ $<
+debug/%: debug/%.c
+	$(CC) $(CFLAGS) -Wno-unused-result -o $@ $<
+
+# The test suite runs inside a Linux system under fastroot (TESTING.md).
+test:
+	@echo "Run sh compat.sh inside a Linux system under fastroot. See TESTING.md."
+
+clean:
+	rm -f libfastroot.so fastroot-launch translate.o sysv.o $(PROBES) debug/static
+
+# The MeowTTY app ships the shim and the launcher as native libraries (Android runs files only from there).
 JNI ?= ../../app/src/main/jniLibs/arm64-v8a
 install-app: libfastroot.so fastroot-launch
 	mkdir -p $(JNI) && cp libfastroot.so $(JNI)/libfastroot.so && cp fastroot-launch $(JNI)/libfastroot-launch.so && chmod 755 $(JNI)/libfastroot*.so
 
-fastroot-launch: launch.c static.c translate.c sysv.c stub.S sys.h scan.h pathnr.h
-	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c static.c translate.c sysv.c stub.S
+.PHONY: all debug test clean install-app

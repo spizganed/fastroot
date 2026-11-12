@@ -70,7 +70,7 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 
 ## Limits of Android (no fix possible, or a fake only)
 
-- The app seccomp filter kills `chroot` (fastroot emulates it), `set_robust_list`, `rseq`, `vhangup`, `lookup_dcookie` and `nfsservctl` (`probe.c`
+- The app seccomp filter kills `chroot` (fastroot emulates it), `set_robust_list`, `rseq`, `vhangup`, `lookup_dcookie` and `nfsservctl` (`debug/seccomp.c`
   finds them). fastroot answers ENOSYS. Robust mutexes are not cleaned up when a thread dies. `accept` gets ENOSYS: fastroot uses `accept4`.
 - SELinux: no `io_uring` (Node falls back), no `perf_event_open`, no `bpf`, no `userfaultfd`, no raw and packet sockets,
   no NETLINK other than the fake route socket, no other uid in `/proc/<pid>`, no `security.*` xattr writes.

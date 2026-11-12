@@ -75,7 +75,7 @@ Debug variables:
 
 ## Build and test
 
-- `make` needs `aarch64-linux-gnu-gcc`. `make install-app` puts the libraries into the MeowTTY app.
+- `make` builds `libfastroot.so` and `fastroot-launch` (on a PC it needs `aarch64-linux-gnu-gcc`; on an arm64 machine run `make CC=gcc`). `make debug` builds the probes in `debug/`. `make install-app` puts the libraries into the MeowTTY app.
 - `sh compat.sh` runs 72 checks inside a system under fastroot: files, links, sockets, git, compilers, agents, sudo.
   Each line says PASS, FAIL or SKIP. Run it after each change of the hook.
 - `bench/` compares fastroot with proot ([bench/README.md](bench/README.md)).

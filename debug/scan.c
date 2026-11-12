@@ -1,6 +1,6 @@
 // fastroot scanner: finds the "svc #0" sites in an aarch64 ELF and reads the syscall number
 // from the "mov x8, #nr" (or "mov w8, #nr") before each site. No glibc offset table is needed.
-// Build: aarch64-linux-gnu-gcc -O2 -o scan scan.c   Run: qemu-aarch64-static -L /usr/aarch64-linux-gnu ./scan <elf>
+// Build: make debug. Run: debug/scan <elf> (on an arm64 machine, or with qemu-aarch64-static on a PC).
 // Licence: Apache-2.0.
 #include <elf.h>
 #include <fcntl.h>
@@ -10,7 +10,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "scan.h"
+#include "../scan.h"
 
 int main(int argc, char **argv) {
   if (argc < 2) { fprintf(stderr, "usage: scan <elf>\n"); return 2; }

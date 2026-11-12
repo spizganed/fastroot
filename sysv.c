@@ -429,7 +429,8 @@ static long x_msgctl(long id, long cmd, char *buf) {
   if (cmd == IPC_INFO || cmd == 12 /* MSG_INFO */) {
     if (!buf) return E(EFAULT_);
     int32_t *v = (int32_t *)buf; int32_t d[7] = {1024, 16384, 8192, 16384, 32000, 16, 16384};
-    for (int i = 0; i < 7; i++) v[i] = d[i]; *(uint16_t *)(buf + 28) = 16384;
+    for (int i = 0; i < 7; i++) v[i] = d[i];
+    *(uint16_t *)(buf + 28) = 16384;
     return 32767;
   }
   hdr *h; long e = get(2, id, &h); if (e) return e;

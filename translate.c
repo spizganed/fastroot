@@ -1216,7 +1216,8 @@ static struct { long fd; unsigned long ino; int peer; char p[108]; } lsock[NLSOC
 static void lsock_put(long fd, int peer, const char *p, long n) {
   int slot = 0; unsigned long ino = ino_of((int)fd);
   for (int i = 0; i < NLSOCK; i++) if (!lsock[i].ino || (lsock[i].fd == fd && lsock[i].peer == peer) || ino_of((int)lsock[i].fd) != lsock[i].ino) { slot = i; break; }
-  if (n > 107) n = 107; if (n < 0) n = 0;
+  if (n > 107) n = 107;
+  if (n < 0) n = 0;
   lsock[slot].fd = fd; lsock[slot].ino = ino; lsock[slot].peer = peer; mcopy(lsock[slot].p, p, n); lsock[slot].p[n] = 0;
 }
 static const char *lsock_get(long fd, int peer) {
@@ -1354,8 +1355,11 @@ static int hook(long *r, char *scr) {
     nfgrp = (int)n; r[0] = 0; return 1;
   }
   case 146: case 144: { int k = nr == 144; fid[k][0] = fid[k][1] = fid[k][2] = r[0] & 0xffffffff; r[0] = 0; return 1; }  /* setuid setgid */
-  case 145: case 143: { int k = nr == 143; if ((r[0] & 0xffffffff) != 0xffffffff) fid[k][0] = r[0] & 0xffffffff;
-                        if ((r[1] & 0xffffffff) != 0xffffffff) fid[k][1] = r[1] & 0xffffffff; r[0] = 0; return 1; }  /* setreuid setregid */
+  case 145: case 143: {                                         /* setreuid setregid */
+    int k = nr == 143;
+    if ((r[0] & 0xffffffff) != 0xffffffff) fid[k][0] = r[0] & 0xffffffff;
+    if ((r[1] & 0xffffffff) != 0xffffffff) fid[k][1] = r[1] & 0xffffffff;
+    r[0] = 0; return 1; }
   case 147: case 149: { int k = nr == 149; for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) fid[k][i] = r[i] & 0xffffffff; r[0] = 0; return 1; } /* setresuid setresgid */
   case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
   case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
@@ -1492,7 +1496,7 @@ static int hook(long *r, char *scr) {
   case 88: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* utimensat */
   case 36: TR(2, r[1], 0, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(36, r, rest, lnk); return 1; /* symlinkat: the target text stays */
   case 37: {                                                    /* linkat */
-    TR(1, r[0], !!(r[4] & 0x400) | FORCE_ABS | KEEP_L2S, out);
+    TR(1, r[0], (!!(r[4] & 0x400)) | FORCE_ABS | KEEP_L2S, out);
     TR(3, r[2], FORCE_ABS, out2);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
@@ -1649,7 +1653,8 @@ static int hook(long *r, char *scr) {
     int i = is_fake(r[0] & 0xffffffff) - 1;
     if (nr == 204) { /* getsockname: nl_family, pad, nl_pid, nl_groups */
       unsigned char *sa = (unsigned char *)r[1]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, (unsigned)sc(172, 0, 0, 0, 0, 0, 0)); put32(sa + 8, 0);
-      if (r[2]) *(int *)r[2] = 12; r[0] = 0; return 1;
+      if (r[2]) *(int *)r[2] = 12;
+      r[0] = 0; return 1;
     }
     if (nr == 208 || nr == 209) { r[0] = 0; return 1; }
     if (nr == 206) { r[0] = fake_request(i, (const unsigned char *)r[1], r[2]); return 1; } /* sendto */
