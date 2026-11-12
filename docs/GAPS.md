@@ -87,6 +87,11 @@ read far past the data. Was: no lock. Is: `fake_lock` (a bounded spin) and clamp
 
 ## Open, in order
 
+0. **16 KB pages** (found 2026-11-12, not tested): fastroot assumes 4 KB pages: `PAGE 4096UL` in `launch.c`, the `0xfff` masks and
+   `+ 0x1000` steps in `patch.c` and `translate.c`. A kernel with 16 KB pages (some Android 15 and newer phones, and the developer
+   option of Pixel 8 and newer) refuses a `mmap` or `mprotect` that is not 16 KB aligned, so the launcher and the patch fail.
+   Fix: read the page size from AT_PAGESZ, align every map and patch to it, and link the shim and the launcher with
+   `-Wl,-z,max-page-size=16384` (Google Play also needs that alignment for the native libraries of the app). Test on a 16 KB phone.
 1. **Old systems** (their files are 0600 from the old unpack of the app): Settings, Linux systems, "Fix file modes" downloads the
    tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). Tested 2026-11-07 in the Dev app on Debian: a file that the tarball lacks gets a mode from its content (ELF library 0644, program 0755), and Debian has a wider mismatch limit.
 2. **Borrowed test suites**: LTP (the syscalls part), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot
