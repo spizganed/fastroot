@@ -345,6 +345,9 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   char fdp[PATHMAX];
   { const char *q = pre(cur, "/proc/self/fd/") ? cur + 14 : pre(cur, "/dev/fd/") ? cur + 8 : 0; long v = 0;
     if (q && *q) { while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (!*q && fd_vpath(v, fdp) > 0) cur = fdp; } }
+  /* The own exe link as the program (Chromium starts its zygote and helpers with /proc/self/exe): the kernel link shows the
+     launcher, so the exec ran the launcher with no program and the child did nothing. Was: Chromium hung. Is: the program again. */
+  if (fr_exe[0] && self_exe(cur)) cur = fr_exe;
   for (int it = 0; it < 6 && !path; it++) {
     long rc = resolve(AT_FDCWD, cur, 1 | KEEP_L2S, out, rest, lnk);
     if (rc < 0) { ret = rc; break; }
