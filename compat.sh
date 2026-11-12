@@ -97,6 +97,13 @@ check vlc vlc 'vlc --version | head -1' 'VLC'
 check firefox firefox 'firefox --version' 'Firefox'
 check gcc gcc 'printf "int main(){return 7;}" > t.c; gcc t.c -o t && ./t; echo rc=$?' 'rc=7'
 check make make 'make --version | head -1' 'Make'
+# A child of make or of posix_spawn has a small stack: the execve hook must stay small (01509fc)
+check make-child make 'printf "all:\n\t@printf \"int main(){return 0;}\" > m.c; cc m.c -o m && ./m && echo child-ok\n" > Mk; make -f Mk' 'child-ok'
+check posix-spawn python3 'python3 -c "import os; print(\"rc\", os.waitpid(os.posix_spawn(\"/bin/true\", [\"true\"], os.environ), 0)[1])"' 'rc 0'
+# uutils takes the tool name from AT_EXECFN in /proc/self/auxv (01509fc)
+check uutils-name - 'ls --version | head -1' '^ls \('
+# sudo: setuid root at the start, its libraries by RUNPATH (67ce526)
+check sudo sudo 'sudo -n id -u' '^0'
 check go go 'cat > m.go <<EOF
 package main
 import "fmt"
