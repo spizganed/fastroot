@@ -38,7 +38,7 @@ The app cannot `execve` a file of its data folder (SELinux), so `launch.c` maps 
 The seccomp filter of an app kills a call that it blocks (SIGSYS); the launcher and the shim answer ENOSYS, like proot.
 The shim also answers for `getuid` and friends (the root user), `ioctl` TCGETS2 (blocked in an app), `SO_PEERCRED`, unix socket paths and binds.
 
-Works in the app: agentd, tmux sessions, bash, node, python3, git. The agentd protocol tests give the same result as with proot (5 of 16 fail with both).
+Works in the app: meowttyd, tmux sessions, bash, node, python3, git. The meowttyd protocol tests give the same result as with proot (5 of 16 fail with both).
 Two causes took long to find: python and gcc are not PIE and want the addresses at 0x400000, so the launcher is linked at 0x1000000000;
 and the app filter answers ENOSYS for `accept` (202), which the hook turns into `accept4`.
 Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each hooked call, crashes), `FR_ERRS=<file>` (each ENOSYS, EPERM and EACCES). `FR_TIME=1` prints the time of each patched object, `FR_NOCACHE=1` turns off the site cache.

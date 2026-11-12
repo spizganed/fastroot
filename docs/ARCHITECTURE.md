@@ -54,7 +54,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   a file of its native library folder and map a data file with `PROT_EXEC`.
 - **ENOSYS, not SIGSYS.** The seccomp filter of an app kills a blocked call. The launcher and the shim answer ENOSYS,
   so programs fall back as they do under proot.
-- **proot stays as the fallback.** A system with no glibc loader uses proot. So does a start of agentd that dies under
+- **proot stays as the fallback.** A system with no glibc loader uses proot. So does a start of meowttyd that dies under
   fastroot (`fastrootFailed`, until the app restarts). Extra binds run under fastroot too (`FR_BINDS`). In MeowTTY the switch
   is Settings, Linux systems, "Fast files (fastroot)".
 - **Stored owners in an xattr, with a group as the mark.** proot `-0` keeps no owners, or keeps them in meta files. An xattr goes with

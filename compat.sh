@@ -119,7 +119,7 @@ EOF
 node t.js' '^x'
 check node-spawn node 'node -e "console.log(require(\"child_process\").execSync(\"echo spawn-ok\").toString())"' 'spawn-ok'
 check node-worker node 'node -e "const {Worker}=require(\"worker_threads\");new Worker(\"console.log(\\\"w-ok\\\")\",{eval:true})"' 'w-ok'
-check node-pty node 'node -e "const p=require(\"/opt/meowtty/agentd/node_modules/node-pty\").spawn(\"echo\",[\"pty-ok\"],{});p.onData(d=>console.log(d.trim()))"' 'pty-ok'
+check node-pty node 'node -e "const p=require(\"/opt/meowtty/meowttyd/node_modules/node-pty\").spawn(\"echo\",[\"pty-ok\"],{});p.onData(d=>console.log(d.trim()))"' 'pty-ok'
 check npm npm 'npm --version' '[0-9]'
 
 # The agents
@@ -128,7 +128,7 @@ check opencode opencode 'opencode --version' '[0-9]'
 check opencode-sessions opencode 'opencode session list --format json' '\[|ses_'
 check omp omp 'omp --version' '[0-9]'
 check codex codex 'codex --version' '[0-9]'
-check agentd - 'node -e "const W=require(\"/opt/meowtty/agentd/node_modules/ws\");console.log(typeof W)"' 'function'
+check meowttyd - 'node -e "const W=require(\"/opt/meowtty/meowttyd/node_modules/ws\");console.log(typeof W)"' 'function'
 
 # Firefox writes RTM_GETROUTE to the netlink socket with write() and waits for the answer (HTTPS hung before).
 check netlink-route python3 'python3 -c "
