@@ -1,0 +1,15 @@
+name: Change or feature
+description: Agree on a change before you write the code.
+body:
+  - type: textarea
+    id: what
+    attributes: {label: What and why, description: "The program or workload that needs it."}
+    validations: {required: true}
+  - type: textarea
+    id: how
+    attributes: {label: How you would build it, description: "The parts of fastroot it touches (docs/ARCHITECTURE.md) and the test level (TESTING.md)."}
+    validations: {required: true}
+  - type: input
+    id: ai
+    attributes: {label: AI use, description: "The model and tool that wrote any part of this, or no AI.", placeholder: "no AI"}
+    validations: {required: true}

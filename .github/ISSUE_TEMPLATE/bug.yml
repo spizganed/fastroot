@@ -1,0 +1,35 @@
+name: Bug
+description: A program fails or acts differently under fastroot.
+body:
+  - type: markdown
+    attributes:
+      value: "A report with no phone, no command or no proot result is closed. Read CONTRIBUTING.md."
+  - type: input
+    id: phone
+    attributes: {label: Phone and Android version, placeholder: "Pixel 9, Android 16"}
+    validations: {required: true}
+  - type: input
+    id: host
+    attributes: {label: How you run fastroot, placeholder: "MeowTTY 0.9 / Termux 0.118.3 + proot-distro 5.10.3"}
+    validations: {required: true}
+  - type: input
+    id: distro
+    attributes: {label: Distribution and fastroot version, placeholder: "Ubuntu 26.04, fastroot 1.0 (or the commit)"}
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes: {label: The command, what you expected, what happened}
+    validations: {required: true}
+  - type: dropdown
+    id: proot
+    attributes:
+      label: The same command under proot
+      options: ["Works under proot", "Fails under proot too", "I did not try (the report is closed)"]
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes: {label: "Output of FR_ERRS=<file> (and FR_TRACE=<file> if you can)", render: text}
+  - type: input
+    id: ai
+    attributes: {label: AI use, description: "The model and tool that wrote any part of this report, or no AI.", placeholder: "no AI"}
+    validations: {required: true}

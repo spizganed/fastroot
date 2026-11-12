@@ -80,6 +80,18 @@ Debug variables:
   Each line says PASS, FAIL or SKIP. Run it after each change of the hook.
 - `bench/` compares fastroot with proot ([bench/README.md](bench/README.md)).
 
+## Not a sandbox
+
+fastroot is not a security boundary. A program can make raw system calls that the shim does not see, and it runs as your app user with all its rights.
+Use it to run your own tools, not to isolate code that you do not trust.
+Report a security problem privately: see `SECURITY.md`.
+
+## Contributing
+
+Read `CONTRIBUTING.md` and `TESTING.md` first. The rules are strict, because one wrong line can break every program:
+each pull request and issue names the AI model that wrote any part of it, and a risky change needs real tests on a real arm64 phone.
+AI agents also read `AGENTS.md`.
+
 ## License
 
 Apache-2.0 (`LICENSE`). A copy keeps the `NOTICE` file and the credit. A fork has its own name.
