@@ -45,7 +45,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 ## Why it is built this way
 
 - **No ptrace.** proot stops each system call in a tracer process. That is slow on file work: `du` is about 67 times
-  faster with fastroot (benchmark of 2026-11-07, `tools/fastroot/README.md`). The cost moves to the start of each program (the patch), so 200 starts of `/bin/true` are
+  faster with fastroot (benchmark of 2026-11-07, `bench/README.md`). The cost moves to the start of each program (the patch), so 200 starts of `/bin/true` are
   about as fast as proot.
 - **A scan, not a table.** The `mov x8, #nr` before a site gives the call number. One build works for each glibc
   version.
@@ -68,3 +68,19 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 - **Thread `exit` (93) is not hooked.** A musl thread ends in `__unmapself`: `munmap` of its own stack, then `exit`. A hook frame for that
   `exit` lands on the freed stack and the program dies with SIGSEGV (Codex, on the first thread that ended). Was: 93 and 94 hooked for the trace.
   Is: only 94 (`exit_group`, a thread has no problem there).
+
+## Details
+
+Facts that moved here from the old README (2026-11-12).
+- **Launcher address.** python and gcc are not PIE and want 0x400000, so the launcher is linked at 0x1000000000.
+- **`accept`.** The app filter answers ENOSYS for `accept` (202); the hook turns it into `accept4`.
+- **O_TMPFILE.** `openat` answers EOPNOTSUPP. Qt (KConfig, QSaveFile) then uses a named temp file. Was: a dangling link from `linkat("/proc/self/fd/N")`, and Plasma lost its config.
+- **Hard links.** Each name is a relative symlink to a hidden file `/.l2s/.l2s.i<inode>`; the xattr `user.fr.nlink` keeps the count, `stat` shows it, and the last `unlink` deletes the file. A link that proot made shows the count of its name.
+- **`/proc`.** `cmdline`, `maps`, `environ`, `status` and `auxv` of a process are memfds with paths inside the root; AT_EXECFN shows the program. `getcwd` in a bound folder shows the phone path.
+- **Binds.** A link as the last name of a bind is followed. `sem_open` links in `/dev/shm` and opens with `O_NOFOLLOW` (Python `multiprocessing`).
+- **Netlink.** A fake NETLINK_ROUTE socket (a socket pair) answers the link and address dumps (`getifaddrs`, node, Go): `lo` and one `wlan0` with the address of the phone, one route, no notifications. `write()` requests work (Firefox). The table has a lock (`docs/GAPS.md`).
+- **`chroot`** gives the process and its children a new root (`FR_ROOT`, `FR_LIBPATH`).
+- **Known break.** `clone`, `clone3` and `rt_sigreturn` through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
+- **SIGSYS.** `rt_sigaction` and `rt_sigprocmask` keep the ENOSYS handler: a program must not replace or block it.
+- **Tested.** Syncthing, tailscaled with headscale and Tailscale SSH (2026-11-05); PostgreSQL 18 on the SysV IPC; Termux 0.118.3 with proot-distro 5.10.3 and Ubuntu 26.04: `du -sh /usr` 64 times faster than proot.
+- **Not tested.** The desktop under load, Fedora in Termux.
