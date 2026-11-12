@@ -300,6 +300,57 @@ static long fd_vpath(long fd, char *b) {
   else if (!passthru(b)) return 0; /* a bind or a phone path: the program cannot name it */
   b[n] = 0; return n;
 }
+typedef struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } kst;
+static long owner_get(long dfd, const char *p, int follow, uint32_t *u, uint32_t *g, char *buf);
+/* FR_IDS=... for the ids [id] and the groups: 0 when all are 0 (root), or no room. */
+static char *ids_env(char **pool, char *end, uint32_t id[2][3]) {
+  if (!(id[0][0] | id[0][1] | id[0][2] | id[1][0] | id[1][1] | id[1][2] | nfgrp)) return 0;
+  int all = 6 + nfgrp;
+  if (end - *pool < 7 + all * 11) return 0;
+  char *ev = *pool; mcopy(ev, "FR_IDS=", 7); size_t k = 7;
+  for (int i = 0; i < all; i++) { uint32_t x = i < 6 ? id[i / 3][i % 3] : fgrp[i - 6]; char d[12]; int dn = 0; do { d[dn++] = '0' + x % 10; x /= 10; } while (x); while (dn) ev[k++] = d[--dn]; ev[k++] = i < all - 1 ? ',' : 0; }
+  *pool += k; return ev;
+}
+/* The RUNPATH (or RPATH) folders of an ELF, inside the root and ':'-separated, in [o] (cap bytes); returns the length. The loader runs
+   before the shim, so it sees only real paths: a program with its own library folder (sudo: /usr/libexec/sudo) found none of them.
+   [head]: the first [n] bytes of the file. [vprog]: the program path as the program sees it ($ORIGIN). */
+static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog, char *o, size_t cap) {
+  uint64_t phoff = *(uint64_t *)(head + 32); uint16_t phes = *(uint16_t *)(head + 54), phn = *(uint16_t *)(head + 56);
+  uint64_t doff = 0, dsz = 0, lv[8], lo[8], lf[8]; int nl = 0;
+  for (unsigned i = 0; i < phn && phoff + (uint64_t)(i + 1) * phes <= (uint64_t)n; i++) {
+    const char *ph = head + phoff + (uint64_t)i * phes; uint32_t t = *(uint32_t *)ph;
+    if (t == 2) { doff = *(uint64_t *)(ph + 8); dsz = *(uint64_t *)(ph + 32); }
+    if (t == 1 && nl < 8) { lo[nl] = *(uint64_t *)(ph + 8); lv[nl] = *(uint64_t *)(ph + 16); lf[nl] = *(uint64_t *)(ph + 32); nl++; }
+  }
+  if (!dsz) return 0;
+  uint64_t dyn[256]; if (dsz > sizeof dyn) dsz = sizeof dyn;
+  if (sc(67, fd, (long)dyn, (long)dsz, (long)doff, 0, 0) != (long)dsz) return 0;
+  uint64_t strtab = 0, rp = (uint64_t)-1;
+  for (uint64_t i = 0; i + 1 < dsz / 8 && dyn[i]; i += 2) { if (dyn[i] == 5) strtab = dyn[i + 1]; if (dyn[i] == 29 || (dyn[i] == 15 && rp == (uint64_t)-1)) rp = dyn[i + 1]; }
+  if (!strtab || rp == (uint64_t)-1) return 0;
+  long off = -1; for (int i = 0; i < nl; i++) if (strtab >= lv[i] && strtab < lv[i] + lf[i]) off = (long)(strtab - lv[i] + lo[i]);
+  if (off < 0) return 0;
+  char v[512]; long got = sc(67, fd, (long)v, sizeof v - 1, off + (long)rp, 0, 0);
+  if (got <= 0) return 0;
+  v[got] = 0;
+  size_t k = 0, ol = slen(vprog); while (ol && vprog[ol - 1] != '/') ol--; if (ol > 1) ol--; /* the folder of the program */
+  for (char *p = v; *p;) {
+    char *q = p; while (*q && *q != ':') q++;
+    char c = *q; *q = 0;
+    const char *add = p; size_t al = q - p, pl = 0; const char *pre_ = 0;
+    if (pre(p, "$ORIGIN")) { pre_ = vprog; pl = ol; add = p + 7; al -= 7; }
+    else if (pre(p, "${ORIGIN}")) { pre_ = vprog; pl = ol; add = p + 9; al -= 9; }
+    if ((pre_ || p[0] == '/') && k + fr_rootlen + pl + al + 2 < cap) {
+      if (k) o[k++] = ':';
+      mcopy(o + k, fr_root, fr_rootlen); k += fr_rootlen;
+      if (pre_) { mcopy(o + k, pre_, pl); k += pl; }
+      mcopy(o + k, add, al); k += al;
+    }
+    if (!c) break;
+    p = q + 1;
+  }
+  o[k] = 0; return k;
+}
 static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *cur = (const char *)r[0];
   char **argv = (char **)r[1], **envp = (char **)r[2];
@@ -317,11 +368,11 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
   for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=")) e[ne++] = envp[i];
-  if (fid[0][0] | fid[0][1] | fid[0][2] | fid[1][0] | fid[1][1] | fid[1][2] | nfgrp) {
-    char *ev = pool; mcopy(ev, "FR_IDS=", 7); size_t k = 7; int all = 6 + nfgrp;
-    for (int i = 0; i < all; i++) { uint32_t x = i < 6 ? fid[i / 3][i % 3] : fgrp[i - 6]; char d[12]; int dn = 0; do { d[dn++] = '0' + x % 10; x /= 10; } while (x); while (dn) ev[k++] = d[--dn]; ev[k++] = i < all - 1 ? ',' : 0; }
-    pool += k; e[ne++] = ev;
-  }
+  /* The ids of the new program. A set-user-ID or set-group-ID file gives its owner as the effective and saved id, as the kernel
+     does (sudo, su, passwd): the owner from the xattr, else root. Was: no setuid exec, so sudo said "must be owned by uid 0". */
+  uint32_t nid[2][3]; for (int i = 0; i < 6; i++) nid[i / 3][i % 3] = fid[i / 3][i % 3];
+  long ids_at = ne;
+  { char *ev = ids_env(&pool, end, nid); if (ev) e[ne++] = ev; else ids_at = -1; }
   { /* FR_COMM: the kernel names a process after the file of execve (ps, pgrep, tmux). The launcher sets that name (PR_SET_NAME);
        the kernel would show "libfastroot-lau". 15 bytes, like the kernel. */
     const char *b = cur; for (const char *q = cur; *q; q++) if (*q == '/' && q[1]) b = q + 1;
@@ -354,6 +405,16 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     const char *real = rc == 1 ? cur : out;
     long fd = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
     if (fd < 0) { ret = fd; break; }
+    { kst st; uint32_t ou = 0, og = 0;
+      if (sc(80, fd, (long)&st, 0, 0, 0, 0) == 0 && (st.mode & 06000) && (st.mode & 0111)) {
+        if (owner_get(fd, 0, 1, &ou, &og, out2) < 0) ou = og = 0;
+        if (st.mode & 04000) nid[0][1] = nid[0][2] = ou;
+        if (st.mode & 02000) nid[1][1] = nid[1][2] = og;
+        char *ev = ids_env(&pool, end, nid);
+        if (ev) { if (ids_at >= 0) e[ids_at] = ev; else { ids_at = ne; e[ne++] = ev; e[ne] = 0; } }
+        else if (ids_at >= 0) { for (long j = ids_at; j < (long)ne; j++) e[j] = e[j + 1]; ne--; ids_at = -1; } /* all root now */
+      }
+    }
     long n = sc(63, fd, (long)lnk, PATHMAX, 0, 0, 0);
     sc(57, fd, 0, 0, 0, 0, 0);
     if (n >= 2 && lnk[0] == '#' && lnk[1] == '!') { /* a script: argv = interpreter, [its argument], script, argv[1..] */
@@ -390,6 +451,17 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         }
       }
       if (interp) {
+        char *libs = fr_libpath;
+        { /* the RUNPATH folders of the program come first, as the loader would search them. Before the resolve below: it overwrites lnk */
+          long f3 = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
+          if (f3 >= 0) {
+            char vp[PATHMAX]; long vl = slen(real); if (vl < PATHMAX) { mcopy(vp, real, vl + 1); if (underroot(vp)) strip_root(vp, &vl); vp[vl] = 0; } else vp[0] = 0;
+            char rpd[1024]; size_t rl = runpath_dirs(f3, lnk, n, vp, rpd, sizeof rpd);
+            sc(57, f3, 0, 0, 0, 0, 0);
+            size_t fl = slen(fr_libpath);
+            if (rl && end - pool > (long)(rl + fl + 2)) { libs = pool; mcopy(pool, rpd, rl); pool[rl] = ':'; mcopy(pool + rl + 1, fr_libpath, fl + 1); pool += rl + fl + 2; }
+          }
+        }
         char *prog = put(&pool, end, real, slen(real));
         char *iv = put(&pool, end, interp, slen(interp));
         if (!prog || !iv || s < 8) { ret = -E2BIG_; break; }
@@ -410,7 +482,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         }
         char *argv0 = a[s] ? a[s] : (char *)"";
         a[s] = prog;
-        char *t[8] = {fr_launch, loader, (char *)"--library-path", fr_libpath, (char *)"--preload", fr_shim, (char *)"--argv0", argv0};
+        char *t[8] = {fr_launch, loader, (char *)"--library-path", libs, (char *)"--preload", fr_shim, (char *)"--argv0", argv0};
         int first = fr_launch[0] ? 0 : 1; /* without a launcher the kernel runs the loader */
         s -= 8 - first; na += 8 - first;
         for (int k = first; k < 8; k++) a[s + k - first] = t[k];
@@ -953,7 +1025,6 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
    user (euid not 0), fastroot checks the mode bits as Linux does: the owner and group from the stored owner (user.fr.owner,
    else root), the fake ids and groups, x on each folder of the path, w and x on the folder for a new or removed name, the
    sticky bit, and the owner for chmod, chown and utimes. Root does not come here. Was: nobody could write to /etc. */
-typedef struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } kst;
 static int in_groups(uint32_t g) { if (g == fid[1][1]) return 1; for (int i = 0; i < nfgrp; i++) if (fgrp[i] == g) return 1; return 0; }
 /* 1: a file of the app, with its fake owner in u, g; 0: not a file of the app (the kernel decides); < 0: the stat error. */
 static long fowner(long dfd, const char *p, int follow, uint32_t *u, uint32_t *g, uint32_t *mode, char *buf) {

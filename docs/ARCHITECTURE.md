@@ -39,7 +39,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 3. At load time the shim patches libc, ld.so and the main program.
 4. A path call jumps to the stub, then to `fr_hook`. The hook makes the real call with the real path and gives back
    the result. A call that the app filter blocks gets ENOSYS, as with proot.
-5. An `execve` of a program in the root goes again through the launcher and the loader, so the child is patched too.
+5. An `execve` of a program in the root goes again through the launcher and the loader, so the child is patched too. The loader runs before the shim, so `execve` puts the `RUNPATH` folders of the program (inside the root) in front of `--library-path`. A set-user-ID or set-group-ID file gives its owner as the effective id in `FR_IDS`, as the kernel does (`sudo`).
 
 ## Why it is built this way
 
