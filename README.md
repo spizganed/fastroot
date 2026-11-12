@@ -58,7 +58,7 @@ Debug tools: `FR_DEBUG=1` (patch counts, blocked calls), `FR_TRACE=<file>` (each
 - The fake root: `chown` keeps the owner in the xattr `user.fr.owner`; the ids and groups go through `execve` (`FR_IDS`), and a setuid file gives its owner as the effective id (`sudo` works); with `FR_DAC=1` a fake user gets the rights of the mode bits (`docs/GAPS.md`).
 - SysV IPC (`sysv.c`): shared memory, semaphores and message queues are files in `/dev/shm/.fr-sysv` of the root, mapped by each process. PostgreSQL 18 runs on it.
 - `clone`, `clone3` and `rt_sigreturn` called through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
-- AT_EXECFN and `/proc/self/maps` show paths in the root (`/proc` files that show fastroot are memfds: `cmdline`, `maps`, `environ`, `status`). `getcwd` in a bound folder shows the phone path.
+- AT_EXECFN and `/proc/self/maps` show paths in the root (`/proc` files that show fastroot are memfds: `cmdline`, `maps`, `environ`, `status`, `auxv`). `getcwd` in a bound folder shows the phone path.
 - `chroot` gives the process and its programs a new root (`FR_ROOT`, `FR_LIBPATH`).
 - Tested 2026-11-05 in the Dev app (Ubuntu 26.04): Syncthing (GUI, relay, folder scan, file watcher), tailscaled with headscale (direct ping 2 ms, Tailscale SSH), headscale itself. compat.sh on Debian 13: 34 pass.
 - Not tested: the desktop under load, Fedora, Alpine, the speed of a real agent session.

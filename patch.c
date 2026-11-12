@@ -398,7 +398,8 @@ __attribute__((constructor)) static void fr_init(void) {
   const char *exe = getenv("FR_EXE");
   if (exe && strlen(exe) < sizeof fr_exe) strcpy(fr_exe, exe);
   /* AT_EXECFN: the loader of glibc sets it to the program path it ran, a phone path. getauxval reads the auxv on the stack. */
-  if (fr_exe[0]) { extern char **environ; char **e = environ; while (*e) e++; for (unsigned long *a = (unsigned long *)(e + 1); a[0]; a += 2) if (a[0] == 31) a[1] = (unsigned long)fr_exe; }
+  { extern char **environ; extern unsigned long *fr_auxv; char **e = environ; while (*e) e++; fr_auxv = (unsigned long *)(e + 1); /* /proc/self/auxv shows it */
+    if (fr_exe[0]) for (unsigned long *a = fr_auxv; a[0]; a += 2) if (a[0] == 31) a[1] = (unsigned long)fr_exe; }
   snprintf(fr_env_root, sizeof fr_env_root, "FR_ROOT=%s", fr_root);
   snprintf(fr_env_shim, sizeof fr_env_shim, "FR_SHIM=%s", shim);
   snprintf(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=%s", lib);

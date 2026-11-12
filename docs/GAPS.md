@@ -61,6 +61,8 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 - `getsockname` and `getpeername` of a socket with a long path show the path of the program (a table of 32 sockets).
 - `/proc`: `maps` without the root prefix, `environ` without the `FR_` variables, `status` of the process with the fake ids
   and groups, and `AT_EXECFN` (getauxval) is the path in the root. The launcher sets it, and the shim sets it again after glibc's loader.
+  `/proc/self/auxv` is the auxv on the stack (with that `AT_EXECFN`). Was: the kernel auxv of the launcher, and uutils coreutils 0.7
+  (the Ubuntu 26.04 base tarball) said "unknown program 'libfastroot-launch'".
 - SysV: `SEM_UNDO` is undone at `exit_group` (not after a kill by a signal or an exec); `/proc/sysvipc/*` lists the objects (`ipcs`).
 - `chroot`: a new root for the process and its programs (`FR_ROOT`, `FR_LIBPATH` from the new root). Was: ENOSYS.
 - With `FR_DAC=1`, `stat` checks x on the folders of its path. A one-entry cache (the last folder that passed) keeps

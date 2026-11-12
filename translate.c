@@ -84,6 +84,7 @@ void fr_tw(const char *m, size_t n) {
   if (fr_trace_file[0]) sc(57, fd, 0, 0, 0, 0, 0);
 } /* FR_TRACE=1: print the path calls to stderr */
 char fr_exe[512]; /* the virtual path of the running program: /proc/self/exe shows the loader otherwise */
+unsigned long *fr_auxv; /* the auxv on the stack of this program (patch.c): AT_EXECFN is fr_exe there */
 
 static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static void mcopy(char *d, const char *s, size_t n) { for (size_t i = 0; i < n; i++) d[i] = s[i]; }
@@ -313,8 +314,9 @@ static char *ids_env(char **pool, char *end, uint32_t id[2][3]) {
 }
 /* The RUNPATH (or RPATH) folders of an ELF, inside the root and ':'-separated, in [o] (cap bytes); returns the length. The loader runs
    before the shim, so it sees only real paths: a program with its own library folder (sudo: /usr/libexec/sudo) found none of them.
-   [head]: the first [n] bytes of the file. [vprog]: the program path as the program sees it ($ORIGIN). */
-static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog, char *o, size_t cap) {
+   [head]: the first [n] bytes of the file. [vprog]: the program path as the program sees it ($ORIGIN). [work]: 2560 bytes, not on
+   the stack: the hook runs on the stack of the caller, and the child of posix_spawn has about 36 KiB (Was: cc1 of gcc crashed). */
+static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog, char *o, size_t cap, char *work) {
   uint64_t phoff = *(uint64_t *)(head + 32); uint16_t phes = *(uint16_t *)(head + 54), phn = *(uint16_t *)(head + 56);
   uint64_t doff = 0, dsz = 0, lv[8], lo[8], lf[8]; int nl = 0;
   for (unsigned i = 0; i < phn && phoff + (uint64_t)(i + 1) * phes <= (uint64_t)n; i++) {
@@ -323,14 +325,14 @@ static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog,
     if (t == 1 && nl < 8) { lo[nl] = *(uint64_t *)(ph + 8); lv[nl] = *(uint64_t *)(ph + 16); lf[nl] = *(uint64_t *)(ph + 32); nl++; }
   }
   if (!dsz) return 0;
-  uint64_t dyn[256]; if (dsz > sizeof dyn) dsz = sizeof dyn;
+  uint64_t *dyn = (uint64_t *)work; if (dsz > 2048) dsz = 2048;
   if (sc(67, fd, (long)dyn, (long)dsz, (long)doff, 0, 0) != (long)dsz) return 0;
   uint64_t strtab = 0, rp = (uint64_t)-1;
   for (uint64_t i = 0; i + 1 < dsz / 8 && dyn[i]; i += 2) { if (dyn[i] == 5) strtab = dyn[i + 1]; if (dyn[i] == 29 || (dyn[i] == 15 && rp == (uint64_t)-1)) rp = dyn[i + 1]; }
   if (!strtab || rp == (uint64_t)-1) return 0;
   long off = -1; for (int i = 0; i < nl; i++) if (strtab >= lv[i] && strtab < lv[i] + lf[i]) off = (long)(strtab - lv[i] + lo[i]);
   if (off < 0) return 0;
-  char v[512]; long got = sc(67, fd, (long)v, sizeof v - 1, off + (long)rp, 0, 0);
+  char *v = work + 2048; long got = sc(67, fd, (long)v, 511, off + (long)rp, 0, 0);
   if (got <= 0) return 0;
   v[got] = 0;
   size_t k = 0, ol = slen(vprog); while (ol && vprog[ol - 1] != '/') ol--; if (ol > 1) ol--; /* the folder of the program */
@@ -357,10 +359,11 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   size_t argc = 0, envc = 0;
   while (argv && argv[argc]) argc++;
   while (envp && envp[envc]) envc++;
-  size_t len = ((argc + envc + 80) * 8 + 24576 + 4095) & ~4095UL;
+  size_t len = ((argc + envc + 80) * 8 + 24576 + 4095) & ~4095UL, wlen = 8192; /* wlen: buffers that would not fit on the stack */
+  len += wlen;
   long m = sc(222, 0, len, 3, 0x22, -1, 0); /* mmap: PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
   if (m < 0 && m > -4096) return m;
-  char *area = (char *)m, *end = area + len;
+  char *area = (char *)m, *end = area + len - wlen, *work = end; /* work: PATHMAX + 1024 + 2560 bytes */
   char **a = (char **)area;               /* the new argv is the window a[s .. s+na): room in front for 40 words */
   char **e = a + argc + 48;               /* the new env */
   char *pool = (char *)(e + envc + 16);
@@ -455,8 +458,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         { /* the RUNPATH folders of the program come first, as the loader would search them. Before the resolve below: it overwrites lnk */
           long f3 = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
           if (f3 >= 0) {
-            char vp[PATHMAX]; long vl = slen(real); if (vl < PATHMAX) { mcopy(vp, real, vl + 1); if (underroot(vp)) strip_root(vp, &vl); vp[vl] = 0; } else vp[0] = 0;
-            char rpd[1024]; size_t rl = runpath_dirs(f3, lnk, n, vp, rpd, sizeof rpd);
+            char *vp = work; long vl = slen(real); if (vl < PATHMAX) { mcopy(vp, real, vl + 1); if (underroot(vp)) strip_root(vp, &vl); vp[vl] = 0; } else vp[0] = 0;
+            char *rpd = work + PATHMAX; size_t rl = runpath_dirs(f3, lnk, n, vp, rpd, 1024, work + PATHMAX + 1024);
             sc(57, f3, 0, 0, 0, 0, 0);
             size_t fl = slen(fr_libpath);
             if (rl && end - pool > (long)(rl + fl + 2)) { libs = pool; mcopy(pool, rpd, rl); pool[rl] = ':'; mcopy(pool + rl + 1, fr_libpath, fl + 1); pool += rl + fl + 2; }
@@ -884,10 +887,11 @@ static long fake_request(int i, const unsigned char *req, long n) {
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 static void put_dec(char *m, long *k, uint32_t v) { char d[12]; int n = 0; do { d[n++] = '0' + v % 10; v /= 10; } while (v); while (n) m[(*k)++] = d[--n]; }
 /* The /proc files that show fastroot: cmdline (the launcher and the loader), maps (the root prefix), environ (the FR_ variables),
-   status of this process (the real ids). An open of one gets a memfd with what Linux would show. Returns the fd, or 0 when the
-   file is none of them (the open runs as it is). */
+   status of this process (the real ids), auxv of this process (the kernel shows the auxv of the launcher: AT_EXECFN is the
+   launcher path, and uutils coreutils 0.7 takes its tool name from it: "unknown program 'libfastroot-launch'"). An open of one
+   gets a memfd with what Linux would show. Returns the fd, or 0 when the file is none of them (the open runs as it is). */
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
-  int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status */
+  int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status, 5 auxv */
   const char *q;
   if (pre(p, "/proc/")) {
     q = p + 6;
@@ -905,6 +909,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     q = p;
   }
   if (streq(q, "cmdline")) kind = 1; else if (streq(q, "maps")) kind = 2; else if (streq(q, "environ")) kind = 3; else if (streq(q, "status") && self) kind = 4;
+  else if (streq(q, "auxv") && self && (fr_auxv || fr_exe[0])) kind = 5;
   if (!kind) return 0;
   long fd = sc(56, dfd, (long)p, 0x80000, 0, 0, 0);
   if (fd < 0) return fd;
@@ -949,7 +954,11 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   } else {
     /* the other kinds change in place: they only get shorter, except status (rewritten by line) */
     long w = 0;
-    if (kind == 2) {                                               /* maps: " <root>/" becomes " /" */
+    if (kind == 5) {                                               /* auxv: the one on the stack, else the kernel one with AT_EXECFN */
+      unsigned long *a = (unsigned long *)b;
+      if (fr_auxv) { long na = 0; while (fr_auxv[2 * na] && (na + 1) * 16 < (long)cap) na++; mcopy(b, (const char *)fr_auxv, (na + 1) * 16); w = (na + 1) * 16; }
+      else { w = n & ~15L; for (long i = 0; i + 1 < w / 8; i += 2) if (a[i] == 31) a[i + 1] = (unsigned long)fr_exe; }
+    } else if (kind == 2) {                                        /* maps: " <root>/" becomes " /" */
       for (long i = 0; i < n;) {
         if (b[i] == ' ' && i + 1 + (long)fr_rootlen <= n && fr_rootlen > 1 && pre(b + i + 1, fr_root) && (i + 1 + (long)fr_rootlen == n || b[i + 1 + fr_rootlen] == '/' || b[i + 1 + fr_rootlen] == '\n'))
           { b[w++] = ' '; i += 1 + fr_rootlen; if (i >= n || b[i] != '/') b[w++] = '/'; continue; }

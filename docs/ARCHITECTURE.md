@@ -17,7 +17,8 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
     the root user, `/proc/stat` and friends, a NETLINK_ROUTE socket, link2symlink hard links (the hidden files in the store `/.l2s`, so an `rm -rf` of the first folder keeps them), binds. A bind whose folder
     the root lacks is added to the listing of its parent (`getdents64`) and found by a lookup with a directory fd (`bind_by_name`).
     It names each process after its file (`FR_COMM`, set by the launcher) and gives `/proc/<pid>/cmdline` without the
-    launcher and the loader (a memfd). With `FR_ERRS` the hook runs every call itself and logs the errors (`fr_errlog`).
+    launcher and the loader (a memfd). The hook runs on the stack of the caller: the child of `posix_spawn` has about 36 KiB,
+    so a big buffer of `do_execve` goes into its mmap area, not on the stack. With `FR_ERRS` the hook runs every call itself and logs the errors (`fr_errlog`).
 - Site cache (`patch.c`, `cache_key`, `cache_load`, `cache_save`): the main program of a text over 1 MB (Bun, Go) keeps the list of its patched
   sites in `<root>/var/cache/fastroot/<key>`. The key is a hash of the segment layout, the build id and 64 words of the text, not of the path (the shim
   does not know the real file). A load checks that each site is still a `svc #0`, else the scan runs. Was: a scan of the whole text at each start
