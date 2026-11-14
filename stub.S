@@ -1,13 +1,16 @@
 // fastroot: the stub template and the common handler. Licence: Apache-2.0.
 //
-// One stub for each patched site. The site becomes "b stub". The stub keeps the return address in x16 (no stack: a program
-// can share its stack with a child, for example vfork through clone, and a frame on it would break), calls fr_common through
-// a veneer (which uses x17), puts x30 back and returns to the site + 4 with a direct branch. A patched site clobbers x16
-// and x17, like a function call would.
+// One stub for each patched site. The site becomes "b stub". The stub puts x16, x17 and x30 in a frame of 32 bytes on the stack,
+// calls fr_common through a veneer (which uses x17), takes the three back and returns to the site + 4 with a direct branch.
+// A patched site changes only x0, as a real svc does: compilers (LLVM: Bun) keep values in x16 and x17 across a syscall.
+// Was: the stub kept the return address in x16 and used no stack; Claude Code then read no file above 256 KB.
+// clone and clone3 can start the child on a new stack, where the frame is not: fr_common drops the frame before the svc and
+// returns to the second tail of the stub, which takes x30 from x16 (x16 and x17 stay changed for these two calls only).
 //
-// fr_common: x16 = the return address of the site, x17 = the return address into the stub.
+// fr_common: x17 = the return address into the stub, the stub frame at [sp].
 //  - A syscall that takes no path runs at once, with no stack use (clone, rt_sigreturn and futex are such calls).
-//  - A path call (fr_tab[x8]) gets a frame of 160 bytes on the stack of the caller: x16, x17 and x0..x15. The hook runs on a stack
+//  - A path call (fr_tab[x8]) gets a frame of 288 bytes on the stack of the caller: x16, x17, x0..x15 for the hook, and x0..x15
+//    as the program gave them (they come back after the call: a real svc changes only x0). The hook runs on a stack
 //    of its own when fr_switch is set (a Go program has stacks of 2 KiB to 16 KiB: the scratch of the hook has 16 KiB) and on
 //    the caller stack otherwise. fr_hook(regs, scratch) rewrites the arguments. It returns 1 when the call is done (the
 //    result is in regs[0]) and 0 when the real svc has to run with the new arguments.
@@ -17,10 +20,14 @@
 	.globl fr_stub_tmpl
 	.hidden fr_stub_tmpl
 fr_stub_tmpl:
-	mov x16, x30
-	.inst 0x94000000          // bl veneer: the patcher sets the offset
-	mov x30, x16
-	.inst 0x14000000          // b site + 4: the patcher sets the offset
+	stp x16, x17, [sp, #-32]!   // a real svc changes only x0: keep x16, x17 and x30 for the program
+	str x30, [sp, #16]
+	.inst 0x94000000          // [2] bl veneer: the patcher sets the offset
+	ldr x30, [sp, #16]
+	ldp x16, x17, [sp], #32
+	.inst 0x14000000          // [5] b site + 4: the patcher sets the offset
+	mov x30, x16              // [6] the tail of clone and clone3 (fr_common): no stack, the child has a new one
+	.inst 0x14000000          // [7] b site + 4
 	.globl fr_stub_end
 	.hidden fr_stub_end
 fr_stub_end:
@@ -35,10 +42,19 @@ fr_common:
 	add x30, x30, :lo12:fr_tab
 	ldrb w30, [x30, x8]
 	cbnz w30, 2f
-8:	mov x30, x17                // no path: run the call here and return into the stub
+8:	cmp x8, #220                // clone and clone3 can give the child a new stack: the stub frame must go first
+	b.eq 9f
+	cmp x8, #435
+	b.eq 9f
+	mov x30, x17                // no path: run the call here and return into the stub
 	svc #0
 	ret
-2:	sub sp, sp, #160
+9:	ldr x16, [sp, #16]          // the x30 of the program; x16 and x17 stay changed for these two calls
+	add sp, sp, #32
+	add x30, x17, #12           // return to the clone tail of the stub ([6])
+	svc #0
+	ret
+2:	sub sp, sp, #288
 	stp x16, x17, [sp]
 	stp x0, x1, [sp, #16]
 	stp x2, x3, [sp, #32]
@@ -48,6 +64,14 @@ fr_common:
 	stp x10, x11, [sp, #96]
 	stp x12, x13, [sp, #112]
 	stp x14, x15, [sp, #128]
+	stp x0, x1, [sp, #160]      // the registers as the program gave them: the hook rewrites the copy above (a path in its scratch)
+	stp x2, x3, [sp, #176]
+	stp x4, x5, [sp, #192]
+	stp x6, x7, [sp, #208]
+	stp x8, x9, [sp, #224]
+	stp x10, x11, [sp, #240]
+	stp x12, x13, [sp, #256]
+	stp x14, x15, [sp, #272]
 	adrp x0, fr_switch
 	ldrb w0, [x0, :lo12:fr_switch]
 	cbz w0, 3f
@@ -76,7 +100,15 @@ fr_common:
 	svc #0                      // the scratch of the hook is still on the stack: the arguments point into it
 7:	ldr x17, [sp]
 	mov sp, x17
+	ldr x1, [sp, #168]          // x0 holds the result; x1..x15 go back to the values of the program, as after a real svc
+	ldp x2, x3, [sp, #176]
+	ldp x4, x5, [sp, #192]
+	ldp x6, x7, [sp, #208]
+	ldp x8, x9, [sp, #224]
+	ldp x10, x11, [sp, #240]
+	ldp x12, x13, [sp, #256]
+	ldp x14, x15, [sp, #272]
 	ldp x16, x17, [sp]
-	add sp, sp, #160
+	add sp, sp, #288
 	mov x30, x17
 	ret

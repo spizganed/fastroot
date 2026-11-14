@@ -17,7 +17,7 @@
 #define PATHNR FR_PATHNR
 #define NPATH FR_NPATH
 #define MAXSITES 4096
-#define STUB_SIZE 16
+#define STUB_SIZE 32
 #define RANGE (100u << 20) /* a "b" reaches 128 MiB; keep a margin */
 
 extern char fr_stub_tmpl[], fr_stub_end[];
@@ -309,8 +309,9 @@ static void patch_obj_(struct dl_phdr_info *info) {
   for (int i = 0; i < n; i++) {
     uint32_t *st = (uint32_t *)(area + 32 + (size_t)i * STUB_SIZE);
     memcpy(st, fr_stub_tmpl, STUB_SIZE);
-    st[1] = br(0x94000000, &st[1], v);
-    st[3] = br(0x14000000, &st[3], sites[i] + 1);
+    st[2] = br(0x94000000, &st[2], v);
+    st[5] = br(0x14000000, &st[5], sites[i] + 1);
+    st[7] = br(0x14000000, &st[7], sites[i] + 1);
   }
   dbg("A stubs written\n");
   { int rr = mprotect(area, len, PROT_READ | PROT_EXEC); if (rr) dbg("area rx failed\n"); }

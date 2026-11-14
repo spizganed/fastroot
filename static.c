@@ -151,8 +151,9 @@ int fr_patch_text(u64 lo, u64 hi) {
     int w = stub_of[i] >= ar[0] && ar[0] ? 0 : 1;
     u32 *st = (u32 *)stub_of[i];
     for (u64 k = 0; k < stub / 4; k++) st[k] = ((u32 *)fr_stub_tmpl)[k];
-    st[1] = br(0x94000000, &st[1], (u32 *)ar[w]);
-    st[3] = br(0x14000000, &st[3], sites[i] + 1);
+    st[2] = br(0x94000000, &st[2], (u32 *)ar[w]);
+    st[5] = br(0x14000000, &st[5], sites[i] + 1);
+    st[7] = br(0x14000000, &st[7], sites[i] + 1);
   }
   for (int w = 0; w < 2; w++) {
     if (!ar[w]) continue;

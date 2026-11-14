@@ -1296,7 +1296,7 @@ static int hook(long *r, char *scr) {
       do { d[dn++] = '0' + code % 10; code /= 10; } while (code);
       while (dn) m[k++] = d[--dn];
       mcopy(m + k, " lr=0x", 6); k += 6;
-      unsigned long lr = *(unsigned long *)((char *)r + 16912) & 0x7fffffffffUL; /* the return address is signed (PAC): keep the 39 address bits */
+      unsigned long lr = *(unsigned long *)((char *)r + 288) & 0x7fffffffffUL; /* x30 in the stub frame (stub.S), above the frame of 288 bytes; signed (PAC): keep the 39 address bits */
       for (int sh = 60; sh >= 0; sh -= 4) m[k++] = "0123456789abcdef"[(lr >> sh) & 15];
       if (fr_where) { const char *w = fr_where(lr, m + k + 1, 90); if (w) { m[k++] = ' '; while (*w && k < 94) m[k++] = *w++; } }
       m[k++] = '\n'; tw(m, k);
