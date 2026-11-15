@@ -68,6 +68,20 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 - With `FR_DAC=1`, `stat` checks x on the folders of its path. A one-entry cache (the last folder that passed) keeps
   `du` as `nobody` at +26 % (root: no change).
 
+## Fixed (2026-11-15, bug hunt)
+
+- `..` and links at pass-through folders and binds. Was: `cd /dev; ls ..` showed the real Android `/`; `/etc/mtab` (a link to `../proc/self/mounts`)
+  gave ENOENT; `/proc/../etc` and `//proc/self/fd` left the root or missed `/proc`. Is: `resolve` walks the path part by part and, when the walk
+  reaches `/proc`, `/dev`, `/sys` or a bind (also through a link or `..`), folds the rest of the path and goes to the real folder or back into the root.
+  A relative path with `..` in a pass-through or bind folder starts from the virtual folder.
+- A fork child no longer takes an attach from its parent; `exit_group` detaches the attaches of the process (SysV `nattch`, files of removed segments);
+  `shmat` after `IPC_RMID` works. The header cache keeps dropped mappings (no use after unmap) and has a lock.
+- `sendto` and `sendmsg` to a unix socket with a path are translated like `connect`.
+- The hook stack of a thread has a level for each nested call (a signal handler that makes a hooked call no longer overwrites the call it interrupted).
+- The link count of `--link2symlink` changes under `flock`; `link` of a folder gives EPERM; the netlink answer buffer is per call;
+  `getcwd` and `readlink` with a small buffer see the whole real path; `execve(NULL)` gives EFAULT; `MAXSITES` of the shim is 16384;
+  a library that is unloaded and loaded again is patched again; TCGETS2 shows the right speed for 115200 and higher.
+
 ## Limits of Android (no fix possible, or a fake only)
 
 - The app seccomp filter kills `chroot` (fastroot emulates it), `set_robust_list`, `rseq`, `vhangup`, `lookup_dcookie` and `nfsservctl` (`debug/seccomp.c`

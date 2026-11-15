@@ -127,6 +127,7 @@ int fr_patch_text(u64 lo, u64 hi) {
     long nr = fr_site_nr(code, j);
     if (nr < 0 || (nr < 512 && fr_tab[nr])) sites[n++] = &code[j];
   }
+  if (n >= MAXSITES && dbg) { static const char m[] = "launch: more call sites than MAXSITES, the rest is not patched\n"; sc(64, 2, (long)m, sizeof m - 1, 0, 0, 0); }
   if (!n) return 0;
   u64 stub = (u64)(fr_stub_end - fr_stub_tmpl), len = (32 + (u64)n * stub + 0xfff) & ~0xfffUL;
   u64 ar[2] = {area_above(hi, len), area_below(lo, len)}; /* [0]: above the text, [1]: below it */

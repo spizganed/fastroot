@@ -85,3 +85,11 @@ Facts that moved here from the old README (2026-11-12).
 - **SIGSYS.** `rt_sigaction` and `rt_sigprocmask` keep the ENOSYS handler: a program must not replace or block it.
 - **Tested.** Syncthing, tailscaled with headscale and Tailscale SSH (2026-11-05); PostgreSQL 18 on the SysV IPC; Termux 0.118.3 with proot-distro 5.10.3 and Ubuntu 26.04: `du -sh /usr` 64 times faster than proot.
 - **Not tested.** The desktop under load, Fedora in Termux.
+
+## Path walk and pass-through folders (2026-11-15)
+
+`resolve` (translate.c) walks a path part by part. After each part it asks `special_at`: is the virtual path now exactly `/proc`, `/dev`, `/sys` or a bind?
+If so (also after a link or a `..`), it folds the rest of the path (`fold`) and maps it with `bind_map` or the pass-through rule, or goes back to the root
+when the `..` leaves the folder. A relative path with `..` whose folder is outside the root starts from the virtual folder (`vcwd`).
+Was: only the start of an absolute path was tested, so `/proc/../etc`, a link to `/proc/...` and `cd /dev; ls ..` used the phone tree.
+The hook stack of a thread (fr_switch) has `NLVL` levels; the stub gives a level back after the call, so a signal handler that makes a hooked call uses the next one.

@@ -165,6 +165,21 @@ d=s.recv(8192)
 print(\"route-type\",struct.unpack(\"=IH\",d[:6])[1])
 "' 'route-type 24'
 
+# Pass-through folders and binds: ".." and links lead out of them to the virtual folders, not to the phone
+check dotdot-passthru - 'cd /dev && ls .. | grep -c "^etc$"; ls /proc/../etc | grep -c "^passwd$"; ls //proc/self/fd | grep -c "^0$"' '^1 1 1'
+check link-to-proc - 'ln -s /proc/self/mounts lp; ln -s /dev/null ld; cat lp | head -1 | grep -c "/"; cat ld | wc -c' '^1 0'
+check getcwd-small python3 'python3 -c "import os;os.chdir(\"/etc\");print(len(os.getcwd()))"' '^4'
+check link-of-folder - 'mkdir lf; ln lf lf2 2>&1; test ! -e lf2 && echo no-link' 'no-link'
+check sendto-unix python3 'python3 -c "
+import socket,os
+p=\"/tmp/cd$$.sock\"
+s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); s.bind(p); c=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+c.sendto(b\"ok\",p); s.settimeout(3); print(s.recv(4).decode()); os.unlink(p)"' '^ok'
+check shm-after-rmid python3 'python3 -c "
+import ctypes
+l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int]
+i=l.shmget(0,4096,0o1600); a=l.shmat(i,None,0); l.shmctl(i,0,None); b=l.shmat(i,None,0); print(\"attached\" if b not in (None,2**64-1) else \"failed\")"' 'attached'
+
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'

@@ -93,40 +93,56 @@ static long mapfile(long fd, size_t len, long off) {
   return m;
 }
 
-/* The objects that this process mapped: [kind][slot]. kind 0 shm (header only), 1 sem, 2 msg. */
+/* The objects that this process mapped: [kind][slot]. kind 0 shm (header only), 1 sem, 2 msg.
+   A thread may still use a header that another thread drops (a removed object, a full table): the mapping of a dropped header
+   goes to a short list of the dead and is unmapped only when 32 others came after it. Was: unmapped at once, and a thread that woke
+   from semop on a removed set used the unmapped page (SIGSEGV). The table has a lock (a short spin: get is not used in handlers). */
 #define NC 64
 static struct { long id; hdr *h; size_t len; } cache[3][NC];
 static const char *const KIND[3] = {"shm", "sem", "msg"};
+static uint32_t cache_lk;
+static struct { hdr *h; size_t len; } dead[32]; static unsigned ndead;
+static void cache_lock(void) { for (int n = 0; n < 200000 && __atomic_exchange_n(&cache_lk, 1, __ATOMIC_ACQUIRE); n++) if (n > 100) sc(124, 0, 0, 0, 0, 0, 0); }
+static void cache_unlock(void) { __atomic_store_n(&cache_lk, 0, __ATOMIC_RELEASE); }
+static void bury(hdr *h, size_t len) { /* [cache_lk] is held */
+  unsigned i = ndead++ % 32;
+  if (dead[i].h) sc(215, (long)dead[i].h, dead[i].len, 0, 0, 0, 0);
+  dead[i].h = h; dead[i].len = len;
+}
 
 static size_t flen(int kind, int64_t size) {
   if (kind == 0) return PG;
   if (kind == 1) return (sizeof(hdr) + (size_t)size * 16 + PG - 1) & ~(PG - 1);
   return (sizeof(hdr) + MSGCAP + PG - 1) & ~(PG - 1);
 }
-/* The header of object id, mapped; or an error. A removed object is dropped from the cache. */
+/* The header of object id, mapped; or an error. A removed object is dropped from the cache (its id can come back). A removed
+   segment of shared memory is mapped again as long as its file is there: it stays valid until its last detach, as on Linux. */
 static long get(int kind, long id, hdr **out) {
   if (id < 0) return E(EINVAL_);
+  long res;
+  cache_lock();
   for (int i = 0; i < NC; i++) if (cache[kind][i].h && cache[kind][i].id == id) {
     hdr *h = cache[kind][i].h;
-    if (!__atomic_load_n(&h->removed, __ATOMIC_ACQUIRE)) { *out = h; return 0; }
-    sc(215, (long)h, cache[kind][i].len, 0, 0, 0, 0); cache[kind][i].h = 0;
+    if (!__atomic_load_n(&h->removed, __ATOMIC_ACQUIRE)) { *out = h; cache_unlock(); return 0; }
+    bury(h, cache[kind][i].len); cache[kind][i].h = 0;
   }
   char p[440]; name(p, KIND[kind], id);
   long fd = sc(56, AT_FDCWD, (long)p, 2 | 0x80000, 0, 0, 0);
-  if (fd < 0) return E(EINVAL_);
+  if (fd < 0) { cache_unlock(); return E(EINVAL_); }
   hdr t; long n = sc(67, fd, (long)&t, sizeof t, 0, 0, 0);
-  if (n != sizeof t || t.magic != MAGIC) { sc(57, fd, 0, 0, 0, 0, 0); return E(EINVAL_); }
+  if (n != sizeof t || t.magic != MAGIC) { sc(57, fd, 0, 0, 0, 0, 0); cache_unlock(); return E(EINVAL_); }
   size_t len = flen(kind, t.size);
   long m = mapfile(fd, len, 0);
   sc(57, fd, 0, 0, 0, 0, 0);
-  if (m < 0 && m > -4096) return m;
+  if (m < 0 && m > -4096) { cache_unlock(); return m; }
   hdr *h = (hdr *)m;
-  if (h->removed) { sc(215, m, len, 0, 0, 0, 0); return E(EIDRM_); }
+  if (kind != 0 && h->removed) { sc(215, m, len, 0, 0, 0, 0); cache_unlock(); return E(EIDRM_); }
   int slot = -1;
   for (int i = 0; i < NC && slot < 0; i++) if (!cache[kind][i].h) slot = i;
-  if (slot < 0) { slot = (int)(id % NC); sc(215, (long)cache[kind][slot].h, cache[kind][slot].len, 0, 0, 0, 0); }
+  if (slot < 0) { slot = (int)(id % NC); bury(cache[kind][slot].h, cache[kind][slot].len); }
   cache[kind][slot].id = id; cache[kind][slot].h = h; cache[kind][slot].len = len;
-  *out = h; return 0;
+  *out = h; res = 0; cache_unlock();
+  return res;
 }
 
 /* shmget semget msgget. size: shm bytes, sem nsems, msg 0. */
@@ -196,7 +212,7 @@ static void perm_out(char *b, hdr *h, long id) { /* struct ipc64_perm: key uid g
 
 /* ---- shared memory ---- */
 #define NATT 256
-static struct { unsigned long addr, len; long id; } att[NATT];
+static struct { unsigned long addr, len; long id; int pid; } att[NATT]; /* pid: the process that attached (a fork child inherits the entry and the mapping) */
 static uint32_t att_lock;
 
 static long x_shmat(long id, unsigned long addr, long flg) {
@@ -215,30 +231,47 @@ static long x_shmat(long id, unsigned long addr, long flg) {
   if (m < 0 && m > -4096) return m == E(EEXIST_) ? E(EINVAL_) : m;
   while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
   int ok = 0;
-  for (int i = 0; i < NATT && !ok; i++) if (!att[i].addr) { att[i].addr = m; att[i].len = len; att[i].id = id; ok = 1; }
+  for (int i = 0; i < NATT && !ok; i++) if (!att[i].addr) { att[i].addr = m; att[i].len = len; att[i].id = id; att[i].pid = (int)pid(); ok = 1; }
   __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
   if (!ok) { sc(215, m, len, 0, 0, 0, 0); return E(ENOMEM_); }
   lock(h); h->nattch++; h->atime = now(); h->lpid = (int32_t)pid(); unlock(h);
   return m;
 }
-static long x_shmdt(unsigned long addr) {
-  long id = -1; unsigned long len = 0;
-  while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
-  for (int i = 0; i < NATT; i++) if (att[i].addr == addr) { id = att[i].id; len = att[i].len; att[i].addr = 0; break; }
-  __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
-  if (id < 0) return E(EINVAL_);
-  sc(215, addr, len, 0, 0, 0, 0);
-  /* the header, also when the object is removed: the last detach deletes the file */
+/* One attach less: the header of segment id, and the file goes when the segment is removed and the last attach is gone. */
+static void shm_detach_hdr(long id) {
   char p[440]; name(p, "shm", id);
   long fd = sc(56, AT_FDCWD, (long)p, 2 | 0x80000, 0, 0, 0);
-  if (fd < 0) return 0;
+  if (fd < 0) return;
   long m = mapfile(fd, PG, 0); sc(57, fd, 0, 0, 0, 0, 0);
-  if (m < 0 && m > -4096) return 0;
+  if (m < 0 && m > -4096) return;
   hdr *h = (hdr *)m; int gone = 0;
   lock(h); if (h->nattch) h->nattch--; h->dtime = now(); h->lpid = (int32_t)pid(); gone = h->removed && !h->nattch; unlock(h);
   sc(215, m, PG, 0, 0, 0, 0);
   if (gone) rmfile(0, id);
+}
+static long x_shmdt(unsigned long addr) {
+  long id = -1; unsigned long len = 0; int mine = 0, me = (int)pid();
+  while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
+  for (int i = 0; i < NATT; i++) if (att[i].addr == addr) { id = att[i].id; len = att[i].len; mine = att[i].pid == me; att[i].addr = 0; break; }
+  __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
+  if (id < 0) return E(EINVAL_);
+  sc(215, addr, len, 0, 0, 0, 0);
+  /* An attach that a fork child inherited was counted by its parent only: no change of the count. Was: the child's detach
+     took one from the parent's count. */
+  if (mine) shm_detach_hdr(id);
   return 0;
+}
+/* At exit_group: the attaches of this process go (a program does not call shmdt before it ends). Was: the count stayed, and a removed
+   segment kept its file in /dev/shm/.fr-sysv for ever. */
+static void shm_exit(void) {
+  int me = (int)pid();
+  for (int i = 0; i < NATT; i++) {
+    long id = -1;
+    while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
+    if (att[i].addr && att[i].pid == me) { id = att[i].id; att[i].addr = 0; }
+    __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
+    if (id >= 0) shm_detach_hdr(id);
+  }
 }
 static long x_shmctl(long id, long cmd, char *buf) {
   cmd &= ~0x100L; /* IPC_64 */
@@ -284,6 +317,7 @@ static void undo_add(long id, int num, int op) {
   if (free >= 0) { undo[free].id = id; undo[free].num = num; undo[free].adj = -op; undo[free].pid = me; }
 }
 void fr_sysv_exit(void) {
+  shm_exit();
   int me = (int)pid();
   for (int i = 0; i < NUNDO; i++) {
     if (undo[i].pid != me || !undo[i].adj) continue;

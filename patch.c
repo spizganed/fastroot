@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <link.h>
+#include <sched.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <stdio.h>
@@ -16,7 +17,7 @@
 #include "pathnr.h"
 #define PATHNR FR_PATHNR
 #define NPATH FR_NPATH
-#define MAXSITES 4096
+#define MAXSITES 16384 /* was 4096: a big program (Bun) has more sites, and the rest stayed unpatched with no message */
 #define STUB_SIZE 32
 #define RANGE (100u << 20) /* a "b" reaches 128 MiB; keep a margin */
 
@@ -284,6 +285,7 @@ static void patch_obj_(struct dl_phdr_info *info) {
       for (size_t j = 0; j < ph->p_filesz / 4 && n < MAXSITES; j++)
         if (code[j] == FR_SVC0 && is_path(fr_site_nr(code, j))) sites[n++] = &code[j];
     }
+    if (n >= MAXSITES) fprintf(stderr, "fastroot: %s: more than %d call sites, the rest is not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", MAXSITES);
     if (cache_path[0] && n < MAXSITES) cache_save(info, sites, n, cache_path);
   }
   if (is_libc) fr_libc_lo = lo;
@@ -348,6 +350,7 @@ static int cb(struct dl_phdr_info *info, size_t size, void *u) {
    entry module web/index.html" (Hermes web UI). [seen] holds the objects done; at start all of them count as done (cb). */
 static uintptr_t seen[1024];
 static int nseen;
+static volatile int patch_lk; /* dlopen in two threads: the list of sites and [seen] are shared */
 static int cb_new(struct dl_phdr_info *info, size_t size, void *later) {
   if (!info->dlpi_name[0] || strstr(info->dlpi_name, "libfastroot")) return 0;
   for (int i = 0; i < nseen; i++) if (seen[i] == info->dlpi_addr) return 0;
@@ -355,12 +358,33 @@ static int cb_new(struct dl_phdr_info *info, size_t size, void *later) {
   if (later) patch_obj(info);
   return 0;
 }
+static void patch_lock(void) { while (__atomic_exchange_n(&patch_lk, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
+static void patch_unlock(void) { __atomic_store_n(&patch_lk, 0, __ATOMIC_RELEASE); }
 __attribute__((visibility("default"))) void *dlopen(const char *file, int flags) {
   static void *(*real)(const char *, int);
   if (!real) real = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
   void *h = real(file, flags);
-  if (h && fr_rootlen) dl_iterate_phdr(cb_new, (void *)1);
+  if (h && fr_rootlen) { patch_lock(); dl_iterate_phdr(cb_new, (void *)1); patch_unlock(); }
   return h;
+}
+/* A library that is unloaded and loaded again (at the same address, or another one there) is a new object with no patch. */
+static int has_addr(struct dl_phdr_info *info, size_t size, void *u) { if (info->dlpi_addr == *(uintptr_t *)u) { *(uintptr_t *)u = 0; return 1; } return 0; }
+__attribute__((visibility("default"))) int dlclose(void *handle) {
+  static int (*real)(void *);
+  if (!real) real = (int (*)(void *))dlsym(RTLD_NEXT, "dlclose");
+  struct link_map *lm = 0;
+  uintptr_t base = 0;
+  if (handle && fr_rootlen && dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm) base = lm->l_addr;
+  int r = real(handle);
+  if (base) {
+    patch_lock();
+    uintptr_t q = base;
+    dl_iterate_phdr(has_addr, &q);
+    if (q == base) /* gone from the list of objects: forget it */
+      for (int i = 0; i < nseen; i++) if (seen[i] == base) { seen[i] = seen[--nseen]; break; }
+    patch_unlock();
+  }
+  return r;
 }
 
 __attribute__((constructor)) static void fr_init(void) {

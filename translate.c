@@ -32,33 +32,53 @@ uint8_t fr_tab[512]; /* fr_tab[nr] = 1: the syscall is handled by fr_hook (stub.
 char fr_switch; /* 1: fr_hook runs on a stack of its own for each thread (Go, Bun: small stacks) */
 // The key is the thread id (gettid). Go on arm64 gives a new thread no thread pointer of its own: tpidr_el0 is the same for all.
 // A vfork child has an id of its own too; its entry stays until the table is full, then the entries of threads that are gone are reused.
+// A signal handler can run a hooked call while the thread is inside the hook (Go preempts with a signal; its handler runs on another stack).
+// Both must not use the same stack: each entry has NLVL stacks, and [depth] says how many are in use. The stub gives [depth] back
+// when the call is done (stub.S). Was: one stack for each thread; a nested call overwrote the frames of the call it had interrupted.
 #define NSTK 2048
+#define NLVL 4
 #define STKSZ (64UL << 10)
-static struct { unsigned long key, top; } fr_stk[NSTK];
-unsigned long fr_stack_for(unsigned long unused) {
+static struct { unsigned long key, top[NLVL]; int depth; } fr_stk[NSTK];
+typedef struct { unsigned long sp; int *depth; } stkres;
+stkres fr_stack_for(unsigned long unused) {
   (void)unused;
   unsigned long tid = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0), k = tid + 1, h = tid * 2654435761UL;
-  for (int pass = 0; pass < 2; pass++) {
+  int slot = -1;
+  for (int pass = 0; pass < 2 && slot < 0; pass++) {
     for (int n = 0; n < 64; n++) {
       unsigned long i = (h + n) % NSTK, *kp = &fr_stk[i].key, cur = __atomic_load_n(kp, __ATOMIC_ACQUIRE);
-      if (cur == k) return fr_stk[i].top;
+      if (cur == k) { slot = (int)i; break; }
       if (cur) continue;
-      if (!__atomic_compare_exchange_n(kp, &cur, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { if (cur == k) return fr_stk[i].top; continue; }
-      long m = sc(222, 0, STKSZ, 3, 0x22, -1, 0);
-      if (m < 0 && m > -4096) sc(94, 127, 0, 0, 0, 0, 0);
-      fr_stk[i].top = (unsigned long)m + STKSZ - 16;
-      return fr_stk[i].top;
+      if (!__atomic_compare_exchange_n(kp, &cur, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { if (cur == k) { slot = (int)i; break; } continue; }
+      slot = (int)i; break;
     }
+    if (slot >= 0 || pass) break;
     /* no free entry in the probe run: reuse one whose thread is gone (tgkill of an id that does not exist: ESRCH) */
     long pid = sc(172, 0, 0, 0, 0, 0, 0);
     for (int n = 0; n < 64; n++) {
       unsigned long i = (h + n) % NSTK, old = fr_stk[i].key;
-      if (old && sc(131, pid, (long)(old - 1), 0, 0, 0, 0) == -3 /* ESRCH */ && __atomic_compare_exchange_n(&fr_stk[i].key, &old, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fr_stk[i].top; /* the stack stays: its owner is gone */
+      if (old && sc(131, pid, (long)(old - 1), 0, 0, 0, 0) == -3 /* ESRCH */ && __atomic_compare_exchange_n(&fr_stk[i].key, &old, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&fr_stk[i].depth, 0, __ATOMIC_RELEASE); /* the stacks stay: their owner is gone */
+        slot = (int)i; break;
+      }
     }
   }
-  sc(94, 127, 0, 0, 0, 0, 0);
-  return 0;
+  if (slot < 0) { sc(94, 127, 0, 0, 0, 0, 0); }
+  /* The depth first, then the stack: a signal that comes while the stack is made takes the next level. */
+  int d = __atomic_fetch_add(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL);
+  if (d >= NLVL) d = NLVL - 1; /* too deep: share the last one (the depth still counts, so the stub gives it back) */
+  if (!fr_stk[slot].top[d]) {
+    long m = sc(222, 0, STKSZ, 3, 0x22, -1, 0);
+    if (m < 0 && m > -4096) sc(94, 127, 0, 0, 0, 0, 0);
+    fr_stk[slot].top[d] = (unsigned long)m + STKSZ - 16;
+  }
+  stkres res = {fr_stk[slot].top[d], &fr_stk[slot].depth};
+  return res;
+}
+/* A thread that ends inside the hook (exit, exit_group) never gives its depth back: do it here. */
+static void stack_reset(void) {
+  unsigned long tid = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0), k = tid + 1, h = tid * 2654435761UL;
+  for (int n = 0; n < 64; n++) { unsigned long i = (h + n) % NSTK; if (fr_stk[i].key == k) { __atomic_store_n(&fr_stk[i].depth, 0, __ATOMIC_RELEASE); return; } if (!fr_stk[i].key) return; }
 }
 static uint32_t fid[2][3]; /* the fake ids: [uid, gid][real, effective, saved] */
 /* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Was: a new program was root again
@@ -168,6 +188,78 @@ static int bind_by_name(long dfd, const char *p, char *rest, char *lnk) {
   return -1;
 }
 
+/* Fold "." and ".." out of the absolute path [q], in place: its new length. */
+static size_t fold(char *q) {
+  size_t n = slen(q), w = 0;
+  for (size_t i = 0; i < n;) {
+    while (i < n && q[i] == '/') i++;
+    size_t s = i; while (i < n && q[i] != '/') i++;
+    size_t l = i - s;
+    if (!l || (l == 1 && q[s] == '.')) continue;
+    if (l == 2 && q[s] == '.' && q[s + 1] == '.') { if (w) w--; while (w && q[w - 1] != '/') w--; if (w) w--; continue; }
+    q[w++] = '/'; for (size_t x = 0; x < l; x++) q[w++] = q[s + x];
+  }
+  q[w] = 0;
+  return w;
+}
+/* The path has a ".." part. */
+static int has_dotdot(const char *p) {
+  while (*p) {
+    while (*p == '/') p++;
+    const char *c = p; while (*p && *p != '/') p++;
+    if (p - c == 2 && c[0] == '.' && c[1] == '.') return 1;
+  }
+  return 0;
+}
+static int eqs(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static const char *const passroots[] = {"/proc", "/dev", "/sys", 0};
+/* The virtual path [v] (a resolved prefix, no "..") is exactly a pass-through folder or a bind: the real files are outside the root. */
+static int special_at(const char *v) {
+  for (int i = 0; passroots[i]; i++) if (eqs(v, passroots[i])) return 1;
+  for (int i = 0; i < fr_nbind; i++) if (eqs(v, fr_bind_v[i])) return 1;
+  return 0;
+}
+/* 0: [p] (absolute, virtual, no "..") is inside a bind: out holds the host path. 1: no bind. < 0: -errno. */
+static long bind_map(const char *p, char *out, char *lnk, int keep_l2s) {
+  for (int i = 0; i < fr_nbind; i++) {
+    size_t vl = slen(fr_bind_v[i]);
+    if (pre(p, fr_bind_v[i]) && (!p[vl] || p[vl] == '/')) {
+      size_t hl = slen(fr_bind_h[i]), tl = slen(p + vl);
+      if (hl + tl >= PATHMAX) return -ENAMETOOLONG_;
+      mcopy(out, fr_bind_h[i], hl); mcopy(out + hl, p + vl, tl + 1);
+      if (!keep_l2s) { /* a link of --link2symlink as the last name (sem_open links in /dev/shm and opens with O_NOFOLLOW): the file it stands for */
+        long n2 = sc(78, AT_FDCWD, (long)out, (long)lnk, PATHMAX - 1, 0, 0), b2 = n2;
+        while (b2 > 0 && lnk[b2 - 1] != '/') b2--;
+        if (n2 > 0 && n2 - b2 > 5 && pre(lnk + b2, ".l2s.")) {
+          lnk[n2] = 0;
+          if (lnk[0] == '/') mcopy(out, lnk, n2 + 1);
+          else { size_t d = slen(out); while (d && out[d - 1] != '/') d--; if (d + (size_t)n2 + 1 < PATHMAX) mcopy(out + d, lnk, n2 + 1); } /* a relative path: from the folder of the name */
+        }
+      }
+      return 0;
+    }
+  }
+  return 1;
+}
+/* The virtual path of the real folder [r] when it is a pass-through folder or inside a bind, in [dst]: its length, or 0. */
+static size_t vcwd(const char *r, char *dst) {
+  for (int i = 0; i < fr_nbind; i++) {
+    const char *h = fr_bind_h[i], *v = fr_bind_v[i];
+    size_t hl = slen(h), vl = slen(v);
+    while (hl > 1 && h[hl - 1] == '/') hl--;
+    while (vl > 1 && v[vl - 1] == '/') vl--;
+    size_t j = 0; while (j < hl && r[j] == h[j]) j++;
+    if (j != hl || (r[hl] && r[hl] != '/')) continue;
+    size_t tl = slen(r + hl); if (vl == 1) vl = 0;
+    if (vl + tl >= PATHMAX) return 0;
+    mcopy(dst, v, vl); mcopy(dst + vl, r + hl, tl + 1);
+    if (!dst[0]) { dst[0] = '/'; dst[1] = 0; }
+    return slen(dst);
+  }
+  if (passthru(r)) { size_t n = slen(r); mcopy(dst, r, n + 1); return n; }
+  return 0;
+}
+
 // 0: out holds the real path. 1: leave the path as it is. < 0: -errno.
 static long resolve(long dfd, const char *p, int follow, char *out, char *rest, char *lnk) {
   const int force_abs = follow & FORCE_ABS, keep_l2s = follow & KEEP_L2S;
@@ -196,26 +288,14 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
       }
     }
   }
+  int inrest = 0; /* the path to walk is already in [rest] */
   if (p[0] == '/') {
-    for (int i = 0; i < fr_nbind; i++) {
-      size_t vl = slen(fr_bind_v[i]);
-      if (pre(p, fr_bind_v[i]) && (!p[vl] || p[vl] == '/')) {
-        size_t hl = slen(fr_bind_h[i]), tl = slen(p + vl);
-        if (hl + tl >= PATHMAX) return -ENAMETOOLONG_;
-        mcopy(out, fr_bind_h[i], hl); mcopy(out + hl, p + vl, tl + 1);
-        if (!keep_l2s) { /* a link of --link2symlink as the last name (sem_open links in /dev/shm and opens with O_NOFOLLOW): the file it stands for */
-          long n2 = sc(78, AT_FDCWD, (long)out, (long)lnk, PATHMAX - 1, 0, 0), b2 = n2;
-          while (b2 > 0 && lnk[b2 - 1] != '/') b2--;
-          if (n2 > 0 && n2 - b2 > 5 && pre(lnk + b2, ".l2s.")) {
-            lnk[n2] = 0;
-            if (lnk[0] == '/') mcopy(out, lnk, n2 + 1);
-            else { size_t d = slen(out); while (d && out[d - 1] != '/') d--; if (d + (size_t)n2 + 1 < PATHMAX) mcopy(out + d, lnk, n2 + 1); } /* a relative path: from the folder of the name */
-          }
-        }
-        return 0;
-      }
-    }
-    if (passthru(p) || underroot(p)) return 1;
+    /* A path with ".." is not judged by its prefix ("/proc/../etc" is in the root): the walk below finds the pass-through and bind names. */
+    if (!has_dotdot(p)) {
+      long b = bind_map(p, out, lnk, keep_l2s);
+      if (b <= 0) return b;
+      if (passthru(p) || underroot(p)) return 1;
+    } else if (underroot(p)) return 1;
     mcopy(out, fr_root, fr_rootlen); len = fr_rootlen;
   } else {
     long n;
@@ -230,12 +310,22 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
     }
     if (n < 0) return 1;
     out[n] = 0;
-    if (!underroot(out)) return 1;
-    len = n;
+    if (!underroot(out)) {
+      /* The folder is a pass-through folder or a bind: its ".." must lead to the virtual parent, not to the phone folder. A path with no ".." stays as it is. */
+      if (!has_dotdot(p)) return 1;
+      size_t vl = vcwd(out, rest);
+      if (!vl) return 1;
+      size_t pl2 = slen(p);
+      if (vl + 1 + pl2 >= PATHMAX) return -ENAMETOOLONG_;
+      rest[vl] = '/'; mcopy(rest + vl + 1, p, pl2 + 1);
+      fold(rest); if (!rest[0]) { rest[0] = '/'; rest[1] = 0; }
+      long b = bind_map(rest, out, lnk, keep_l2s);
+      if (b <= 0) return b;
+      if (passthru(rest)) { mcopy(out, rest, slen(rest) + 1); return 0; }
+      inrest = 1; mcopy(out, fr_root, fr_rootlen); len = fr_rootlen;
+    } else len = n;
   }
-  size_t pl = slen(p);
-  if (pl >= PATHMAX) return -ENAMETOOLONG_;
-  mcopy(rest, p, pl + 1);
+  if (!inrest) { size_t pl = slen(p); if (pl >= PATHMAX) return -ENAMETOOLONG_; mcopy(rest, p, pl + 1); }
   char *rp = rest;
   int links = 0;
   for (;;) {
@@ -255,6 +345,18 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
     size_t prev = len;
     if (len + 1 + cl >= PATHMAX) return -ENAMETOOLONG_;
     out[len++] = '/'; mcopy(out + len, c, cl); len += cl; out[len] = 0;
+    if (special_at(out + fr_rootlen)) { /* the walk reached /proc, /dev, /sys or a bind (also by a link or "..") */
+      size_t vl = len - fr_rootlen, rl2 = slen(rp);
+      if (vl + rl2 >= PATHMAX) return -ENAMETOOLONG_;
+      mcopy(lnk, out + fr_rootlen, vl); mcopy(lnk + vl, rp, rl2 + 1);
+      if (has_dotdot(rp)) { fold(lnk); if (!lnk[0]) { lnk[0] = '/'; lnk[1] = 0; } }
+      long b = bind_map(lnk, out, lnk, keep_l2s);
+      if (b <= 0) return b;
+      if (passthru(lnk)) { mcopy(out, lnk, slen(lnk) + 1); return 0; }
+      if (++links > 40) return -ELOOP_; /* the "..": the path left that folder */
+      mcopy(rest, lnk, slen(lnk) + 1); rp = rest; len = fr_rootlen; out[len] = 0;
+      continue;
+    }
     {
       /* A link of --link2symlink stands for a hard link: it looks like a file (no readlink, lstat follows it). */
       long n = sc(78, AT_FDCWD, (long)out, (long)lnk, PATHMAX - 1, 0, 0);
@@ -271,8 +373,8 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
         if (nn != n) { lnk[nn] = 0; n = nn; }
         size_t rl = slen(rp);
         if ((size_t)n + 1 + rl >= PATHMAX) return -ENAMETOOLONG_;
-        lnk[n] = '/'; mcopy(lnk + n + 1, rp, rl + 1);
-        mcopy(rest, lnk, n + 1 + rl + 1); rp = rest;
+        if (rl) { lnk[n] = '/'; mcopy(lnk + n + 1, rp, rl + 1); n += 1 + rl; } /* no slash of its own: it would make a file a folder */
+        mcopy(rest, lnk, n + 1); rp = rest;
         len = lnk[0] == '/' ? fr_rootlen : prev;
         out[len] = 0;
       }
@@ -355,6 +457,7 @@ static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog,
 }
 static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *cur = (const char *)r[0];
+  if (!cur) return -14; /* EFAULT */
   char **argv = (char **)r[1], **envp = (char **)r[2];
   size_t argc = 0, envc = 0;
   while (argv && argv[argc]) argc++;
@@ -539,6 +642,19 @@ static void l2s_set(const char *p, long c) {
   char v[16]; int k = 0; char d[12]; int dn = 0; do { d[dn++] = '0' + c % 10; c /= 10; } while (c); while (dn) v[k++] = d[--dn];
   sc(5, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); /* setxattr */
 }
+/* Change the link count of the hidden file [p] by [d] while holding flock of that file: parallel ln and rm (npm, uv, dpkg) lose no update.
+   d > 0: add, only when a count is kept. d < 0: subtract; the last name removes the file. */
+static void l2s_count(const char *p, long d) {
+  long fd = sc(56, AT_FDCWD, (long)p, 0x80000 /* O_RDONLY|O_CLOEXEC */, 0, 0, 0);
+  if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0); /* no lock when the file cannot be opened: as before */
+  char v[2]; long c = l2s_get(p);
+  if (c >= 1 && sc(8, (long)p, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
+    if (d > 0) { if (c >= 2) l2s_set(p, c + d); }
+    else if (c <= 1) sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0);
+    else l2s_set(p, c - 1);
+  }
+  if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
+}
 static void l2s_nlink(const char *p, uint32_t *nl) { if (p && *nl == 1 && is_l2s(p)) { long c = l2s_get(p); if (c > 1) *nl = (uint32_t)c; } }
 /* The path that a symbolic link at [linkp] needs to reach [target] (both absolute): "../x/.l2s.f.0001". A link of --link2symlink with a
    relative path survives the rename of a folder above both names (uv unpacks a wheel in a temp folder and renames it; with an
@@ -562,7 +678,7 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
       else { if (d + (size_t)n + 1 >= PATHMAX) return -ENAMETOOLONG_; mcopy(rest, oldp, d); mcopy(rest + d, lnk, (size_t)n + 1); }
       relpath(newp, rest, lnk);
       long r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
-      if (r == 0) { long c = l2s_get(rest); if (c >= 2) l2s_set(rest, c + 1); }
+      if (r == 0) l2s_count(rest, 1);
       return r;
     }
     return sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0); /* an ordinary symlink: the new name gets the same text */
@@ -570,6 +686,7 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   size_t ol = slen(oldp), b = ol;
   while (b > 0 && oldp[b - 1] != '/') b--;
   if (ol + 16 >= PATHMAX) return -ENAMETOOLONG_;
+  { uint64_t sd[16]; if (sc(79, AT_FDCWD, (long)oldp, (long)sd, 0x100, 0, 0) == 0 && (((uint32_t *)sd)[4] & 0170000) == 0040000) return -1; } /* link of a folder: EPERM, as Linux */
   long r = -18;
   /* The hidden file goes to the store /.l2s of the Linux system, named by its inode. Was: next to the old name; an rm -rf of
      that folder deleted the hidden file, and every other name pointed nowhere (Hermes prunes its uv cache: the venv lost its
@@ -600,26 +717,12 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   relpath(newp, rest, lnk);
   r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
   tnum("symlink new", r);
-  if (r < 0) { sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); return r; }
+  if (r < 0) { sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 1, 0); return r; }
   relpath(oldp, rest, lnk);
   r = sc(36, (long)lnk, AT_FDCWD, (long)oldp, 0, 0, 0); /* the old name: a relative path too (only the name, next to it) */
-  if (r < 0) { sc(35, AT_FDCWD, (long)newp, 0, 0, 0, 0); sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 0, 0); }
+  if (r < 0) { sc(35, AT_FDCWD, (long)newp, 0, 0, 0, 0); sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 1, 0); }
   else l2s_set(rest, 2);
   return r;
-}
-/* Fold "." and ".." out of the absolute path [q], in place: its new length. */
-static size_t fold(char *q) {
-  size_t n = slen(q), w = 0;
-  for (size_t i = 0; i < n;) {
-    while (i < n && q[i] == '/') i++;
-    size_t s = i; while (i < n && q[i] != '/') i++;
-    size_t l = i - s;
-    if (!l || (l == 1 && q[s] == '.')) continue;
-    if (l == 2 && q[s] == '.' && q[s + 1] == '.') { if (w) w--; while (w && q[w - 1] != '/') w--; if (w) w--; continue; }
-    q[w++] = '/'; for (size_t x = 0; x < l; x++) q[w++] = q[s + x];
-  }
-  q[w] = 0;
-  return w;
 }
 /* The folder of [p] (from [dfd]), absolute and with its last slash, in [b]: its length, or 0. "." and ".." go away. */
 static size_t absdir(long dfd, const char *p, char *b) {
@@ -821,11 +924,10 @@ static unsigned char *add_addr(unsigned char *w, unsigned seq, unsigned pid, int
   put32(st, p - st); return p;
 }
 
-static long fake_request(int i, const unsigned char *req, long n) {
+static long fake_request(int i, const unsigned char *req, long n, unsigned char *out) { /* out: 2048 bytes of the scratch of the call (threads must not share it) */
   if (n < 16) return -22;
   unsigned type = req[4] | req[5] << 8, seq = req[8] | req[9] << 8 | req[10] << 16 | (unsigned)req[11] << 24;
   unsigned pid = (unsigned)sc(172, 0, 0, 0, 0, 0, 0);
-  static unsigned char out[2048];
   unsigned char *w = out;
   static const unsigned char zero[6] = {0}, wmac[6] = {2, 0, 0, 0, 0, 1};
   if (!wl_ip) { /* the address that a UDP socket to 8.8.8.8 would use */
@@ -1255,6 +1357,54 @@ void fr_errlog(long nr, long res, long a0, const char *path) {
   sc(64, fd, (long)m, k, 0, 0, 0);
   if (fr_errs_file[0]) sc(57, fd, 0, 0, 0, 0, 0);
 }
+/* The address of a unix socket with a path: the real path, as a new sockaddr in [a], and its length. 0: the address stays as it is.
+   < 0: -errno. A real path of 108 bytes or more is named by an O_PATH fd of its folder ("/proc/self/fd/N/name", as proot does):
+   [*fdc] is that fd, to close after the call; -1 otherwise. proot does the same. */
+static long unix_addr(const char *sa, long len, int follow, char *a, int *fdc, char *out, char *rest, char *lnk) {
+  *fdc = -1;
+  if (!(sa && len > 3 && *(uint16_t *)sa == 1 && sa[2] == '/')) return 0;
+  size_t n = len - 2; if (n > 108) n = 108;
+  mcopy(a, sa + 2, n); a[n] = 0;
+  long e = resolve(AT_FDCWD, a, follow, out, rest, lnk);
+  if (e < 0) return e;
+  if (e != 0) return 0;
+  size_t ol = slen(out);
+  if (ol >= 108) {
+    size_t sl = ol; while (sl && out[sl - 1] != '/') sl--;
+    if (!sl || ol - sl > 88) return -ENAMETOOLONG_; /* "/proc/self/fd/NNNN/" takes up to 19 of the 108 bytes */
+    out[sl - 1] = 0;
+    long dfd = sc(56, AT_FDCWD, (long)(sl > 1 ? out : "/"), 0x290000 /* O_PATH|O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
+    if (dfd < 0) return dfd;
+    a[0] = 1; a[1] = 0; fdlink(a + 2, dfd);
+    size_t al = slen(a + 2); a[2 + al++] = '/'; mcopy(a + 2 + al, out + sl, ol - sl + 1); al += ol - sl;
+    *fdc = (int)dfd; return 2 + al + 1;
+  }
+  a[0] = 1; a[1] = 0; mcopy(a + 2, out, ol + 1);
+  return 2 + ol + 1;
+}
+/* sendto and sendmsg to a unix socket with a path (systemd notify, a datagram server): the same translation as connect.
+   0: run the call (r holds the new arguments). 1: done. */
+static int send_xlate(long nr, long *r, char *out, char *out2, char *rest, char *lnk) {
+  int fdc; long nl;
+  if (nr == 206) {
+    if (!r[4] || r[5] <= 3) return 0;
+    nl = unix_addr((const char *)r[4], r[5], 1, out2, &fdc, out, rest, lnk);
+    if (nl < 0) { r[0] = nl; return 1; }
+    if (nl == 0) return 0;
+    if (fdc >= 0) { r[0] = sc(206, r[0], r[1], r[2], r[3], (long)out2, nl); sc(57, fdc, 0, 0, 0, 0, 0); return 1; }
+    r[4] = (long)out2; r[5] = nl; return 0;
+  }
+  long *mh = (long *)r[1];
+  if (!mh || !mh[0] || *(int *)(mh + 1) <= 3) return 0;
+  nl = unix_addr((const char *)mh[0], *(int *)(mh + 1), 1, out2, &fdc, out, rest, lnk);
+  if (nl < 0) { r[0] = nl; return 1; }
+  if (nl == 0) return 0;
+  long *m2 = (long *)lnk; /* the copy of the msghdr must live until the call: the scratch of the hook */
+  for (int i = 0; i < 7; i++) m2[i] = mh[i];
+  m2[0] = (long)out2; *(int *)(m2 + 1) = (int)nl;
+  if (fdc >= 0) { r[0] = sc(211, r[0], (long)m2, r[2], 0, 0, 0); sc(57, fdc, 0, 0, 0, 0, 0); return 1; }
+  r[1] = (long)m2; return 0;
+}
 static int hook(long *r, char *scr);
 long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int kind, long flags); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
@@ -1291,6 +1441,7 @@ static int hook(long *r, char *scr) {
   switch (nr) {
   case 93: case 94:                                              /* exit exit_group: SEM_UNDO, and the trace */
     if (nr == 94) fr_sysv_exit();
+    if (fr_switch) stack_reset(); /* this call goes on without a return to the stub: its stack is free again for a thread with the same id */
     if (fr_trace) {
       char m[96] = "exit "; size_t k = 5; long code = r[0] & 0xff; char d[8]; int dn = 0;
       do { d[dn++] = '0' + code % 10; code /= 10; } while (code);
@@ -1468,8 +1619,7 @@ static int hook(long *r, char *scr) {
       if (nm[0] == '/' && d + t + 1 < PATHMAX) { mcopy(out2, nm, d); mcopy(out2 + d, lnk, t + 1); mcopy(lnk, out2, d + t + 1); }
     }
     long n = run_root(35, r, rest, out2);
-    if (n == 0) { long c = l2s_get(lnk); char v[2]; /* only a count that fastroot keeps (the xattr): the last name deletes the file */
-      if (c >= 1 && sc(8, (long)lnk, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { if (c <= 1) sc(35, AT_FDCWD, (long)lnk, 0, 0, 0, 0); else l2s_set(lnk, c - 1); } }
+    if (n == 0) l2s_count(lnk, -1); /* only a count that fastroot keeps (the xattr): the last name deletes the file */
     r[0] = n; return 1;
   }
   case 34: {                                                    /* mkdirat */
@@ -1556,37 +1706,28 @@ static int hook(long *r, char *scr) {
       mcopy((char *)r[2], fr_exe, n); r[0] = n; return 1;
     }
     TR(1, r[0], 0, out);
+    if (r[3] > 0 && r[3] < PATHMAX) { /* a small buffer: strip the root from all of the link, then cut it */
+      long n = sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0);
+      if (n > 0) { strip_root(lnk, &n); if (n > r[3]) n = r[3]; mcopy((char *)r[2], lnk, n); }
+      r[0] = n; return 1;
+    }
     long n = sc(78, r[0], r[1], r[2], r[3], 0, 0);
     if (n > 0) strip_root((char *)r[2], &n);
     r[0] = n; return 1;
   }
   case 200: case 203: {                                         /* bind connect: the path of a unix socket */
     if (nfake && is_fake(r[0] & 0xffffffff)) { r[0] = 0; return 1; } /* the fake netlink socket: nothing to bind */
-    char *sa = (char *)r[1]; long len = r[2];
-    if (sa && len > 3 && *(uint16_t *)sa == 1 && sa[2] == '/') {
-      size_t n = len - 2; if (n > 108) n = 108;
-      mcopy(out2, sa + 2, n); out2[n] = 0;
-      e = resolve(AT_FDCWD, out2, nr == 203, out, rest, lnk);
-      if (e < 0) { r[0] = e; return 1; }
-      if (e == 0) {
-        size_t ol = slen(out);
-        if (ol >= 108) { /* the real path is too long for sun_path: name the folder by an O_PATH fd, "/proc/self/fd/N/name". proot does the same. */
-          size_t sl = ol; while (sl && out[sl - 1] != '/') sl--;
-          if (!sl || ol - sl > 88) { r[0] = -ENAMETOOLONG_; return 1; } /* "/proc/self/fd/NNNN/" takes up to 19 of the 108 bytes */
-          out[sl - 1] = 0;
-          long dfd = sc(56, AT_FDCWD, (long)(sl > 1 ? out : "/"), 0x290000 /* O_PATH|O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
-          if (dfd < 0) { r[0] = dfd; return 1; }
-          char *a = out2; a[0] = 1; a[1] = 0; fdlink(a + 2, dfd);
-          size_t al = slen(a + 2); a[2 + al++] = '/'; mcopy(a + 2 + al, out + sl, ol - sl + 1); al += ol - sl;
-          long sfd = r[0];
-          r[0] = sc(nr, sfd, (long)a, 2 + al + 1, 0, 0, 0);
-          sc(57, dfd, 0, 0, 0, 0, 0);
-          if (r[0] == 0 || r[0] == -115 /* EINPROGRESS */) lsock_put(sfd, nr == 203, sa + 2, len - 2);
-          return 1;
-        }
-        out2[0] = 1; out2[1] = 0; mcopy(out2 + 2, out, ol + 1);
-        r[1] = (long)out2; r[2] = 2 + ol + 1;
+    int fdc; long nl = unix_addr((const char *)r[1], r[2], nr == 203, out2, &fdc, out, rest, lnk);
+    if (nl < 0) { r[0] = nl; return 1; }
+    if (nl > 0) {
+      if (fdc >= 0) { /* a long path: the call runs here, while the O_PATH fd of the folder is open */
+        long sfd = r[0];
+        r[0] = sc(nr, sfd, (long)out2, nl, 0, 0, 0);
+        sc(57, fdc, 0, 0, 0, 0, 0);
+        if (r[0] == 0 || r[0] == -115 /* EINPROGRESS */) lsock_put(sfd, nr == 203, (const char *)r[1] + 2, r[2] - 2);
+        return 1;
       }
+      r[1] = (long)out2; r[2] = nl;
     }
     break;
   }
@@ -1616,8 +1757,8 @@ static int hook(long *r, char *scr) {
       if (n == 0) { for (int i = 0; i < 36; i++) ((unsigned char *)r[2])[i] = t[i];
         uint32_t cf = *(uint32_t *)(t + 8), sp = cf & 0x100f; /* CBAUD and CBAUDEX */
         static const uint32_t baud[] = {0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400};
-        uint32_t b = sp & 0xf ? baud[sp & 0xf] : 0;
-        if (sp & 0x1000) b = 57600; /* the high speeds are rare: a rough value */
+        static const uint32_t baudx[] = {0, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000};
+        uint32_t b = (sp & 0x1000) ? baudx[sp & 0xf] : (sp & 0xf) ? baud[sp & 0xf] : 0;
         *(uint32_t *)((unsigned char *)r[2] + 36) = b; *(uint32_t *)((unsigned char *)r[2] + 40) = b; }
       r[0] = n; return 1;
     }
@@ -1646,10 +1787,10 @@ static int hook(long *r, char *scr) {
     return 0;
   case 64: { /* write: only to a fake netlink socket */
     if (!nfake || !is_fake(r[0] & 0xffffffff)) return 0;
-    r[0] = fake_request(is_fake(r[0] & 0xffffffff) - 1, (const unsigned char *)r[1], r[2]); return 1;
+    r[0] = fake_request(is_fake(r[0] & 0xffffffff) - 1, (const unsigned char *)r[1], r[2], (unsigned char *)out2); return 1;
   }
   case 204: case 208: case 207: case 212: case 206: case 211: case 209: {
-    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; return 0; }
+    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; if (nr == 206 || nr == 211) return send_xlate(nr, r, out, out2, rest, lnk); return 0; }
     int i = is_fake(r[0] & 0xffffffff) - 1;
     if (nr == 204) { /* getsockname: nl_family, pad, nl_pid, nl_groups */
       unsigned char *sa = (unsigned char *)r[1]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, (unsigned)sc(172, 0, 0, 0, 0, 0, 0)); put32(sa + 8, 0);
@@ -1657,10 +1798,10 @@ static int hook(long *r, char *scr) {
       r[0] = 0; return 1;
     }
     if (nr == 208 || nr == 209) { r[0] = 0; return 1; }
-    if (nr == 206) { r[0] = fake_request(i, (const unsigned char *)r[1], r[2]); return 1; } /* sendto */
+    if (nr == 206) { r[0] = fake_request(i, (const unsigned char *)r[1], r[2], (unsigned char *)out2); return 1; } /* sendto */
     if (nr == 211) { /* sendmsg: the first iovec */
       long *mh = (long *)r[1]; long *iov = (long *)mh[2];
-      r[0] = fake_request(i, (const unsigned char *)iov[0], iov[1]); return 1;
+      r[0] = fake_request(i, (const unsigned char *)iov[0], iov[1], (unsigned char *)out2); return 1;
     }
     if (nr == 207) { /* recvfrom: the reply comes from the kernel (pid 0) */
       long n = sc(207, fake[i].fd, r[1], r[2], r[3], 0, 0);
@@ -1682,6 +1823,11 @@ static int hook(long *r, char *scr) {
     }
     return 0;
   case 17: {                                                    /* getcwd */
+    if (r[1] < PATHMAX && r[0]) { /* a small buffer: the real path (with the root) can be longer than the virtual one, so ask for all of it */
+      long n = sc(17, (long)out, PATHMAX, 0, 0, 0, 0);
+      if (n > 0) { long l = n - 1; strip_root(out, &l); if (l + 1 > r[1]) n = -34; /* ERANGE */ else { mcopy((char *)r[0], out, l); ((char *)r[0])[l] = 0; n = l + 1; } }
+      r[0] = n; return 1;
+    }
     long n = sc(17, r[0], r[1], 0, 0, 0, 0);
     if (n > 0) { long l = n - 1; strip_root((char *)r[0], &l); ((char *)r[0])[l] = 0; n = l + 1; }
     r[0] = n; return 1;
