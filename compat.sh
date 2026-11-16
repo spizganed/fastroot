@@ -30,6 +30,7 @@ check hardlink-rename - 'mkdir -p hd/bin; echo a > hf; ln hf hd/t; echo s > hd/b
 check hardlink-rename-count - 'echo a > rf; ln rf rg; echo b > rh; mv rh rg; stat -c %h rf; n=$(ls -A /.l2s | wc -l); echo old > rx; ln rx ry; echo new > rz; mv rz rx; rm ry rx rf rg; test $(ls -A /.l2s | wc -l) -le $n && echo no-leak' '^1 no-leak'
 check hardlink-dtype - 'echo a > da; ln da db; find . -maxdepth 1 -name "d?" -type f | wc -l; python3 -c "import os; print(sum(e.is_symlink() for e in os.scandir(chr(46)) if e.name in [chr(100)+chr(97), chr(100)+chr(98)]))"' '^2 0'
 check hardlink-fstat - 'echo a > fa; ln fa fb; python3 -c "import os; fd=os.open(chr(102)+chr(97),os.O_RDONLY); print(os.fstat(fd).st_nlink)"' '^2'
+check hardlink-parallel - 'echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i & done; wait; ls pb* | wc -l; cat pb8' '^8 a'
 # uv: the cache folder goes (rm -rf), the venv keeps its links
 check hardlink-rmdir - 'mkdir -p hc hv; echo a > hc/f; ln hc/f hv/f; rm -rf hc; cat hv/f' '^a'
 check cp-a-folder - 'mkdir -p cps/d cpd; echo a > cps/d/f; cp -a cps/. cpd/ && cat cpd/d/f' '^a *$'

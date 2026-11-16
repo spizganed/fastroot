@@ -1673,6 +1673,9 @@ static int hook(long *r, char *scr) {
     TR(3, r[2], FORCE_ABS, out2);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
+    /* Another process that links the same file moves it to the store: for a moment the old name does not exist (ENOENT).
+       Wait a little and ask again; uv and pnpm link one cache file from many workers. A real ENOENT costs 0.5 ms. */
+    for (int i = 0; i < 5 && n == -2; i++) { long ts[2] = { 0, 100000 }; sc(101, (long)ts, 0, 0, 0, 0, 0); n = sc(37, r[0], r[1], r[2], r[3], r[4], 0); }
     tnum("linkat", n);
     if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
       n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
