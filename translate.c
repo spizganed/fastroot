@@ -1681,6 +1681,21 @@ static int hook(long *r, char *scr) {
   }
 #define TR(pi, dfd, follow, buf) do { if (r[pi]) { e = resolve(dfd, (const char *)r[pi], follow, buf, rest, lnk); \
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
+  /* AT_FDCWD (-100) can come as a 32-bit value (0xffffff9c): cp -a and others pass the dirfd as an unsigned int. The code compares with the long
+     -100 in many places (resolve did, the owner code did not: "cp -a" of a folder said "failed to preserve ownership: No such file"). One place
+     makes the dirfd of the path calls a long again. Was: only resolve did it. */
+  switch (nr) {
+  case 33: case 34: case 35: case 48: case 53: case 54: case 56: case 78: case 79: case 88: case 281: case 291: case 437: case 439: case 452:
+    if ((r[0] & 0xffffffff) == 0xffffff9c) r[0] = -100;
+    break;
+  case 37: case 38: case 276:
+    if ((r[0] & 0xffffffff) == 0xffffff9c) r[0] = -100;
+    if ((r[2] & 0xffffffff) == 0xffffff9c) r[2] = -100;
+    break;
+  case 36:
+    if ((r[1] & 0xffffffff) == 0xffffff9c) r[1] = -100;
+    break;
+  }
   /* /proc/self/exe as a file (open, stat, access): the file of the program, not the launcher. readlink and execve did this already. */
   if (fr_exe[0] && (nr == 56 || nr == 79 || nr == 291 || nr == 48) && r[1]) {
     long nofollow = nr == 56 ? r[2] & 0x8000 : nr == 79 ? r[3] & 0x100 : nr == 291 ? r[2] & 0x100 : 0;
