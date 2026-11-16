@@ -16,7 +16,7 @@ Noise in a log: `set_robust_list` ENOSYS, `ioctl` 0x5413 and 0x802c542a EACCES o
 
 0. **16 KB pages** (not tested): fastroot assumes 4 KB pages (`PAGE 4096UL` in `launch.c`, the `0xfff` masks and `+ 0x1000` steps in `patch.c` and `translate.c`). A kernel with 16 KB pages refuses a `mmap` or `mprotect` that is not 16 KB aligned, so launcher and patch fail.
    Fix: read the page size from AT_PAGESZ, align every map and patch to it, link the shim and launcher with `-Wl,-z,max-page-size=16384` (Google Play needs it too). Test on a 16 KB phone.
-0b. **Orphans in `/.l2s`**: older versions leaked hidden files (fixed 2026-11-16). A sweep must find files that no link names. Under fastroot `lstat` hides the links, so `find -type l` finds none: the scan needs a raw view of the file system.
+0b. **Orphans in `/.l2s`**: older versions leaked hidden files (fixed 2026-11-16). A sweep must find files that no link names. `ls /` no longer lists the store (fixed 2026-11-16). Under fastroot `lstat` hides the links, so `find -type l` finds none: the scan needs a raw view of the file system.
 1. **Old systems** (files 0600 from the old unpack): Settings, Linux systems, "Fix file modes" downloads the tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). A file that the tarball lacks gets a mode from its content (ELF library 0644, program 0755).
 2. **Borrowed test suites**: LTP (syscalls), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot with `FR_ERRS` and on Linux on the PC, then compare.
 3. **Other systems**: Arch next (glibc), then musl (Alpine): its loader must be patched at each `mmap` of a text.

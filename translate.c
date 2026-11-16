@@ -1608,17 +1608,35 @@ static int hook(long *r, char *scr) {
        does fastroot: at the end of a listing, one entry for each such bind. dents_done keeps "added" for each fd until the
        next listing starts (a listing starts with data: "." and ".."). */
     static unsigned char dents_done[1024];
-    long fd = r[0], n = sc(61, fd, r[1], r[2], 0, 0, 0);
-    /* A hard link of --link2symlink is a symbolic link on disk: the entry says DT_LNK. Linux says DT_REG, and find, fd, Python
-       scandir and Node readdir trust it (find -type f found 0 of 2 files). One readlinkat for each DT_LNK entry; other entries cost nothing. */
-    for (long off = 0; n > 0 && off < n;) {
-      unsigned char *d = (unsigned char *)r[1] + off; unsigned short rl = *(unsigned short *)(d + 16);
-      if (rl < 19 || off + rl > n) break;
-      if (d[18] == 10 /* DT_LNK */) {
-        long m = sc(78, fd, (long)(d + 19), (long)lnk, PATHMAX - 1, 0, 0);
-        if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) d[18] = 8; /* DT_REG */ }
+    long fd = r[0], n;
+    for (int again = 1; again;) {
+      again = 0;
+      n = sc(61, fd, r[1], r[2], 0, 0, 0);
+      /* A hard link of --link2symlink is a symbolic link on disk: the entry says DT_LNK. Linux says DT_REG, and find, fd, Python
+         scandir and Node readdir trust it (find -type f found 0 of 2 files). One readlinkat for each DT_LNK entry; other entries cost nothing.
+         The store /.l2s is an engine file: the listing of the root of the Linux system leaves it out (ls -a /, du, tar and find of / counted it). */
+      int in_root = 0;
+      if (n > 0 && fr_rootlen) {
+        static uint64_t rdev, rino; static int rknown;
+        if (!rknown) { uint64_t rs[16]; if (sc(79, AT_FDCWD, (long)fr_root, (long)rs, 0, 0, 0) == 0) { rdev = rs[0]; rino = rs[1]; rknown = 1; } else rknown = -1; }
+        uint64_t fs[16];
+        in_root = rknown == 1 && sc(80, fd, (long)fs, 0, 0, 0, 0) == 0 && fs[0] == rdev && fs[1] == rino;
       }
-      off += rl;
+      long total = n;
+      for (long off = 0; off < n;) {
+        unsigned char *d = (unsigned char *)r[1] + off; unsigned short rl = *(unsigned short *)(d + 16);
+        if (rl < 19 || off + rl > n) break;
+        if (in_root && d[19] == '.' && d[20] == 'l' && d[21] == '2' && d[22] == 's' && !d[23]) { /* ".l2s": close the gap */
+          for (long k = off + rl; k < n; k++) ((unsigned char *)r[1])[k - rl] = ((unsigned char *)r[1])[k];
+          n -= rl; continue;
+        }
+        if (d[18] == 10 /* DT_LNK */) {
+          long m = sc(78, fd, (long)(d + 19), (long)lnk, PATHMAX - 1, 0, 0);
+          if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) d[18] = 8; /* DT_REG */ }
+        }
+        off += rl;
+      }
+      if (n == 0 && total > 0) again = 1; /* the buffer held only ".l2s": 0 would mean the end of the listing */
     }
     if (!fr_nbind || fd < 0 || fd >= 1024) { r[0] = n; return 1; }
     if (n != 0) { if (n > 0) dents_done[fd] = 0; r[0] = n; return 1; }
