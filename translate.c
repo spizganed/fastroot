@@ -455,6 +455,48 @@ static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog,
   }
   o[k] = 0; return k;
 }
+/* The work area of execve. A vfork child shares the memory of its parent: an mmap that only a failed exec frees stayed in the parent for each
+   spawn (36 kB of address space and 19 kB of RSS; Python subprocess, make, Go, Java and Bun spawn this way). A table of areas, each owned by
+   the tid that took it, gives the area back when the exec fails or the owner is gone, and then reuses it. The table lives in the shared memory,
+   so a parent sees the claims of its vfork children. A tid is alive when /proc/<tid> exists (a tgkill needs the group of the tid, and
+   a vfork child has a group of its own). No free entry: a plain mmap, as before. */
+#define NEA 256
+static struct { unsigned long tid; char *area; unsigned long len; } fr_ea[NEA];
+static int tid_alive(unsigned long tid) {
+  char p[32] = "/proc/"; size_t k = 6; char d[24]; int dn = 0; unsigned long v = tid;
+  do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+  while (dn) p[k++] = d[--dn];
+  p[k] = 0;
+  return sc(48, AT_FDCWD, (long)p, 0, 0, 0, 0) == 0; /* faccessat F_OK */
+}
+static long exec_area_get(unsigned long len, int *slot) {
+  unsigned long me = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0);
+  *slot = -1;
+  /* In order: a free entry that has an area, an entry whose owner is gone, an entry with no area yet. */
+  for (int pass = 0; pass < 3 && *slot < 0; pass++) {
+    for (int i = 0; i < NEA; i++) {
+      unsigned long cur = __atomic_load_n(&fr_ea[i].tid, __ATOMIC_ACQUIRE);
+      if (pass == 0 ? (cur != 0 || !fr_ea[i].area) : pass == 1 ? (cur == 0 || (cur != me && tid_alive(cur))) : (cur != 0 || fr_ea[i].area)) continue;
+      if (__atomic_compare_exchange_n(&fr_ea[i].tid, &cur, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { *slot = i; break; }
+    }
+  }
+  if (*slot >= 0) {
+    char *a = fr_ea[*slot].area; unsigned long have = fr_ea[*slot].len;
+    if (a && have < len) { sc(215, (long)a, have, 0, 0, 0, 0); a = 0; }
+    if (!a) {
+      long m = sc(222, 0, len, 3, 0x22, -1, 0);
+      if (m < 0 && m > -4096) { __atomic_store_n(&fr_ea[*slot].tid, 0, __ATOMIC_RELEASE); fr_ea[*slot].area = 0; *slot = -1; return m; }
+      a = (char *)m; have = len;
+    } else for (unsigned long o = 0; o + 8 <= len; o += 8) *(uint64_t *)(a + o) = 0; /* a new mapping is zero: the old area is too */
+    fr_ea[*slot].area = a; fr_ea[*slot].len = have;
+    return (long)a;
+  }
+  return sc(222, 0, len, 3, 0x22, -1, 0); /* mmap: PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
+}
+static void exec_area_put(int slot, char *area, unsigned long len) {
+  if (slot < 0) { sc(215, (long)area, len, 0, 0, 0, 0); return; } /* munmap */
+  __atomic_store_n(&fr_ea[slot].tid, 0, __ATOMIC_RELEASE);
+}
 static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *cur = (const char *)r[0];
   if (!cur) return -14; /* EFAULT */
@@ -464,7 +506,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   while (envp && envp[envc]) envc++;
   size_t len = ((argc + envc + 80) * 8 + 24576 + 4095) & ~4095UL, wlen = 8192; /* wlen: buffers that would not fit on the stack */
   len += wlen;
-  long m = sc(222, 0, len, 3, 0x22, -1, 0); /* mmap: PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
+  int ea = -1;
+  long m = exec_area_get(len, &ea);
   if (m < 0 && m > -4096) return m;
   char *area = (char *)m, *end = area + len - wlen, *work = end; /* work: PATHMAX + 1024 + 2560 bytes */
   char **a = (char **)area;               /* the new argv is the window a[s .. s+na): room in front for 40 words */
@@ -620,7 +663,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     a[s + na] = 0;
     ret = sc(221, (long)path, (long)(a + s), (long)e, 0, 0, 0);
   }
-  sc(215, (long)area, len, 0, 0, 0, 0); /* munmap: only reached when the exec failed */
+  exec_area_put(ea, area, len); /* only reached when the exec failed */
   return ret;
 }
 
