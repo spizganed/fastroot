@@ -1773,7 +1773,7 @@ static int hook(long *r, char *scr) {
     /* A resolve flag (RESOLVE_BENEATH, RESOLVE_IN_ROOT, ...) keeps the path inside the folder of the dirfd, a host folder already.
        A translated path is absolute and fails (GNU tar 1.35: "Cannot open: Invalid cross-device link"). So the path stays as it is.
        Was: ENOSYS; tar has no fallback for it. */
-    if (((uint64_t *)r[2])[2]) break;
+    if (((uint64_t *)r[2])[2] & 0x18) break; /* BENEATH, IN_ROOT: the path is relative to a folder of the host. The others (NO_SYMLINKS, NO_MAGICLINKS, NO_XDEV, CACHED): translate. Was: no resolve flag got a translation. */
     TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
   case 79: {                                                    /* newfstatat */
     int ts = r[1] && tslash((const char *)r[1]);
