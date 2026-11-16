@@ -566,6 +566,14 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     }
     long n = sc(63, fd, (long)lnk, PATHMAX, 0, 0, 0);
     sc(57, fd, 0, 0, 0, 0, 0);
+    /* The tests of the kernel before the point of no return (fs/exec.c): a file that is no script and no ELF of this machine gives ENOEXEC,
+       and the caller (execvp, a shell, xargs, find -exec) runs it with /bin/sh. Was: the exec went on, the SELinux of Android refused the
+       file (EACCES), or the launcher printed "not an aarch64 ELF" after the old program was gone. */
+    if (n >= 0) {
+      int script = n >= 2 && lnk[0] == '#' && lnk[1] == '!';
+      int elf = n >= 4 && lnk[0] == 0x7f && lnk[1] == 'E' && lnk[2] == 'L' && lnk[3] == 'F';
+      if (!script && (!elf || (n >= 20 && (lnk[4] != 2 || *(uint16_t *)(lnk + 18) != 183 /* EM_AARCH64 */)))) { ret = -8; break; } /* ENOEXEC */
+    }
     if (n >= 2 && lnk[0] == '#' && lnk[1] == '!') { /* a script: argv = interpreter, [its argument], script, argv[1..] */
       char *p = lnk + 2, *q = lnk + n;
       while (p < q && (*p == ' ' || *p == '\t')) p++;
