@@ -1530,6 +1530,17 @@ static int hook(long *r, char *scr) {
        next listing starts (a listing starts with data: "." and ".."). */
     static unsigned char dents_done[1024];
     long fd = r[0], n = sc(61, fd, r[1], r[2], 0, 0, 0);
+    /* A hard link of --link2symlink is a symbolic link on disk: the entry says DT_LNK. Linux says DT_REG, and find, fd, Python
+       scandir and Node readdir trust it (find -type f found 0 of 2 files). One readlinkat for each DT_LNK entry; other entries cost nothing. */
+    for (long off = 0; n > 0 && off < n;) {
+      unsigned char *d = (unsigned char *)r[1] + off; unsigned short rl = *(unsigned short *)(d + 16);
+      if (rl < 19 || off + rl > n) break;
+      if (d[18] == 10 /* DT_LNK */) {
+        long m = sc(78, fd, (long)(d + 19), (long)lnk, PATHMAX - 1, 0, 0);
+        if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) d[18] = 8; /* DT_REG */ }
+      }
+      off += rl;
+    }
     if (!fr_nbind || fd < 0 || fd >= 1024) { r[0] = n; return 1; }
     if (n != 0) { if (n > 0) dents_done[fd] = 0; r[0] = n; return 1; }
     if (dents_done[fd]) { r[0] = 0; return 1; }
