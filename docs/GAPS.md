@@ -7,19 +7,20 @@ Differences between fastroot and real Linux. The goal is that fastroot covers ev
 - `FR_ERRS=<file>` (or `FR_ERRS=1` for stderr): one line for each call that gets ENOSYS, EPERM or EACCES: `E <program> <pid> <nr> <errno> <a0> <path>`. For `ioctl`, `a0` is the request. The hook then runs every call itself (not `clone`, `clone3`, `rt_sigreturn`, `exit`); a program with small stacks (Go, Bun) logs only the calls that fastroot hooks anyway. A call that the app filter kills (SIGSYS) is logged too.
 - `python3 bench/errs.py <file>...`: counts the lines by call and error.
 - `bench/suspects.py`: 72 probes of known suspects (`name: answer`). Run it under fastroot and under proot (`bench/run-in.sh`) and compare. Real Linux is the reference.
-- `compat.sh`: 79 checks (`user-rights` only with `FR_DAC=1`). Add a check for each fixed gap.
+- `compat.sh`: 98 checks (`user-rights` only with `FR_DAC=1`). Add a check for each fixed gap.
 - `bench/run-in.sh` takes `SHIM=` and `LAUNCH=`: test a new build with `adb run-as` and no app build.
 
 Noise in a log: `set_robust_list` ENOSYS, `ioctl` 0x5413 and 0x802c542a EACCES on the stdin of `adb` (SELinux; ENOTTY in the app), `/proc/sys/vm/overcommit_memory` and the cgroup files (programs fall back).
 
 ## Open, in order
 
-0. **16 KB pages** (not tested): fastroot assumes 4 KB pages (`PAGE 4096UL` in `launch.c`, the `0xfff` masks and `+ 0x1000` steps in `patch.c` and `translate.c`). A kernel with 16 KB pages refuses a `mmap` or `mprotect` that is not 16 KB aligned, so launcher and patch fail.
-   Fix: read the page size from AT_PAGESZ, align every map and patch to it, link the shim and launcher with `-Wl,-z,max-page-size=16384` (Google Play needs it too). Test on a 16 KB phone.
+0. **16 KB pages** (not tested on such a phone): the page size comes from the kernel (`fr_pg`: AT_PAGESZ in the launcher, `sysconf` in the shim) and the libraries are linked with `max-page-size=16384`. A kernel with 16 KB pages also needs 16 KB aligned programs. Test on a 16 KB phone.
 0b. **Orphans in `/.l2s`**: older versions leaked hidden files (fixed 2026-11-16). A sweep must find files that no link names. `ls /` no longer lists the store (fixed 2026-11-16). Under fastroot `lstat` hides the links, so `find -type l` finds none: the scan needs a raw view of the file system.
 1. **Old systems** (files 0600 from the old unpack): Settings, Linux systems, "Fix file modes" downloads the tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). A file that the tarball lacks gets a mode from its content (ELF library 0644, program 0755).
 2. **Borrowed test suites**: LTP (syscalls), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot with `FR_ERRS` and on Linux on the PC, then compare.
 3. **Other systems**: Arch next (glibc), then musl (Alpine): its loader must be patched at each `mmap` of a text.
+3b. **The loader in the launcher** (audit step 4): the launcher maps the program and its loader and patches at `mmap`, with no `--library-path` and no shim. It would fix gdb, the libraries that the loader maps at start and the `dlopen` caller. Large: needs its own session.
+3c. **Not done from the audit**: the program's own SIGSYS handler (Chromium sandbox), a hook stack for every thread (`FR_SWITCH=1` passes `compat.sh`), the SysV owner check, `fchownat` with AT_EMPTY_PATH on an O_PATH fd (EBADF).
 4. **Small**: `status` of another process shows the real ids; `stat` in a folder of another process sees a change of rights only at the next folder (the walk cache).
 5. **`agy` sites out of range** (a check, not a fix): the shim prints "89 sites out of branch range, not patched" for `agy` (text 170 MB), so those raw `svc` sites keep native path calls. Check that no needed call is among them.
 6. **`ls -la NAME`** gives EINVAL when the first name of a hard link is removed and other names stay. `ls` of the folder and `cat` work.
@@ -41,7 +42,13 @@ Each line is how fastroot works now. Do not undo it.
 - `execveat`, `fexecve` and `fchmodat2` (kernel 6.6+; this phone has 6.1) are translated like `execve` and `fchmodat`. The path calls of newer kernels (`fanotify_mark`, `name_to_handle_at`, `open_tree`, `getxattrat`, `file_getattr`) are translated.
 - `mknod` of a device node gives an empty file (as proot `-0`). `FICLONE` gives EOPNOTSUPP. Netlink audit gives EPROTONOSUPPORT (else libaudit stops `useradd` and `su`).
 - **SysV IPC** (`sysv.c`): shared memory, semaphores and queues in files of `/dev/shm/.fr-sysv`; `SEM_UNDO` is undone at `exit_group` (not after a kill or exec); `/proc/sysvipc/*` lists the objects. Test: `bench/sysv-test.py` (25 tests). Not done: `MSG_COPY`, `nattch` after `fork`.
-- **Hard link count**: `st_nlink` comes from the xattr `user.fr.nlink` (shadow-utils needs 2).
+- **Hard link count**: `st_nlink` comes from the xattr `user.fr.nlink` (shadow-utils needs 2). `getdents64` shows a link as `DT_REG`, `fstat` and `statx` on an fd show the count, a rename lowers the count of the name it replaces, `linkat` waits for a file that another process moves to the store, and `ls /` hides `/.l2s`.
+- **Ids belong to a process** (`idrec`): a vfork child that calls `setuid` gets a record of its own, so the parent keeps its ids. The id calls follow the kernel rules (EPERM without the fake capability, saved id). `mount`, `umount2`, `sethostname` answer 0 for root; `setfsuid` returns the old id.
+- **Bind folders and the way back**: `strip_root` also maps a bind folder to its virtual name (`getcwd`, `readlink`, socket names of `accept` and `recvfrom`). The app gives canonical host paths (`/data/data/...`) in `FR_BINDS`: fastroot compares strings.
+- **`/proc` and `/dev`**: `/proc/self/exe` opens the program file, `readlink /proc/<pid>/exe` of another process reads its `FR_EXE`, `mounts` and `mountinfo` are a small virtual table, `ls /dev` lists the device nodes that work.
+- **`execve` tests**: ENOEXEC for a file that is no script and no aarch64 ELF. `LD_LIBRARY_PATH` and `LD_PRELOAD` are translated into `--library-path` and `--preload`; the program keeps its variables (they travel as `FR_LD_*`, the shim moves the pointers back in the environment array).
+- **Path rules**: a trailing slash needs a folder, a `..` needs an existing folder, `openat2` is translated unless BENEATH or IN_ROOT, AT_FDCWD as a 32-bit value is made a long in one place.
+- **Resources**: the `execve` work area and the hook stacks of a finished spawn are reused (no growth per spawn).
 - **Fake ids** pass through `execve` in `FR_IDS`, with the supplementary groups (`setgroups` is kept; PostgreSQL needs `ssl-cert`).
 - **Stored owners**: the xattr `user.fr.owner`, set by `chown` and by a new file of a fake user other than root. A file with a stored owner has the shared app group as real group, so `stat` reads the xattr only for those files (a `getxattr` on every `stat` costs +20 to +50 % on `find` and `du`). A file with mode 0 gets the owner bits for a moment: a user xattr needs read and write rights.
 - **Root override**: `openat`, `mkdirat`, `mknodat`, `unlinkat`, `symlinkat` and `renameat` run again with the owner bits they need (fake root writes where mode 0444 or 0555 says no). `access` of root says yes for W_OK on mode 0444.
