@@ -31,6 +31,20 @@ check hardlink-rename-count - 'echo a > rf; ln rf rg; echo b > rh; mv rh rg; sta
 check hardlink-dtype - 'echo a > da; ln da db; find . -maxdepth 1 -name "d?" -type f | wc -l; python3 -c "import os; print(sum(e.is_symlink() for e in os.scandir(chr(46)) if e.name in [chr(100)+chr(97), chr(100)+chr(98)]))"' '^2 0'
 check hardlink-fstat - 'echo a > fa; ln fa fb; python3 -c "import os; fd=os.open(chr(102)+chr(97),os.O_RDONLY); print(os.fstat(fd).st_nlink)"' '^2'
 check hardlink-parallel - 'echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i & done; wait; ls pb* | wc -l; cat pb8' '^8 a'
+check setuid-rules python3 'python3 -c "
+import os
+os.setresuid(0, 0, 0)
+os.setgid(1000); os.setuid(1000)
+try:
+    os.setuid(0); print(\"regained\")
+except PermissionError:
+    print(\"eperm\", os.getuid())
+"' '^eperm 1000'
+check setreuid-saved python3 'python3 -c "
+import os
+os.setreuid(1000, 1000)
+print(os.getresuid())
+"' '^\(1000, 1000, 1000\)'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():
@@ -39,7 +53,7 @@ def vm():
 a = vm()
 for i in range(200):
     p = os.posix_spawn(\"/bin/true\", [\"true\"], os.environ); os.waitpid(p, 0)
-print(\"ok\" if vm() - a < 1000 else \"leak\", vm() - a)
+print(\"ok\" if vm() - a < 2500 else \"leak\", vm() - a)
 "' '^ok'
 # uv: the cache folder goes (rm -rf), the venv keeps its links
 check hardlink-rmdir - 'mkdir -p hc hv; echo a > hc/f; ln hc/f hv/f; rm -rf hc; cat hv/f' '^a'

@@ -1560,13 +1560,30 @@ static int hook(long *r, char *scr) {
     for (long i = 0; i < n; i++) fgrp[i] = ((uint32_t *)r[1])[i];
     nfgrp = (int)n; r[0] = 0; return 1;
   }
-  case 146: case 144: { int k = nr == 144; fid[k][0] = fid[k][1] = fid[k][2] = r[0] & 0xffffffff; r[0] = 0; return 1; }  /* setuid setgid */
-  case 145: case 143: {                                         /* setreuid setregid */
-    int k = nr == 143;
-    if ((r[0] & 0xffffffff) != 0xffffffff) fid[k][0] = r[0] & 0xffffffff;
-    if ((r[1] & 0xffffffff) != 0xffffffff) fid[k][1] = r[1] & 0xffffffff;
+  /* The id rules of the kernel (kernel/sys.c): the fake CAP_SETUID and CAP_SETGID belong to a process with the effective uid 0 (that is the
+     only fake capability fastroot has). A process without it may only set an id to one of its three. Was: any id, always; a program that
+     dropped root (sshd, tor, apt) could get it back. */
+  case 146: case 144: {                                         /* setuid setgid */
+    int k = nr == 144; uint32_t id = r[0] & 0xffffffff;
+    if (fid[0][1] == 0) fid[k][0] = fid[k][1] = fid[k][2] = id;
+    else if (id == fid[k][0] || id == fid[k][2]) fid[k][1] = id;
+    else { r[0] = -1; return 1; }                               /* EPERM */
     r[0] = 0; return 1; }
-  case 147: case 149: { int k = nr == 149; for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) fid[k][i] = r[i] & 0xffffffff; r[0] = 0; return 1; } /* setresuid setresgid */
+  case 145: case 143: {                                         /* setreuid setregid */
+    int k = nr == 143; uint32_t re = r[0] & 0xffffffff, ee = r[1] & 0xffffffff, *f = fid[k];
+    if (fid[0][1] != 0) {
+      if (re != 0xffffffff && re != f[0] && re != f[1]) { r[0] = -1; return 1; }
+      if (ee != 0xffffffff && ee != f[0] && ee != f[1] && ee != f[2]) { r[0] = -1; return 1; }
+    }
+    if (re != 0xffffffff || (ee != 0xffffffff && ee != f[0])) f[2] = ee != 0xffffffff ? ee : f[1]; /* the saved id follows the effective id */
+    if (re != 0xffffffff) f[0] = re;
+    if (ee != 0xffffffff) f[1] = ee;
+    r[0] = 0; return 1; }
+  case 147: case 149: {                                         /* setresuid setresgid */
+    int k = nr == 149; uint32_t *f = fid[k];
+    if (fid[0][1] != 0) for (int i = 0; i < 3; i++) { uint32_t v = r[i] & 0xffffffff; if (v != 0xffffffff && v != f[0] && v != f[1] && v != f[2]) { r[0] = -1; return 1; } }
+    for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) f[i] = r[i] & 0xffffffff;
+    r[0] = 0; return 1; }
   case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
   case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
     if (r[1] && !((const char *)r[1])[0] && (r[4] & 0x1000)) { /* AT_EMPTY_PATH */
