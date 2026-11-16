@@ -1,7 +1,7 @@
 # Gaps
 
-Goal: fastroot covers every case, so proot can go. This file lists what differs from Linux, what is fixed,
-and what Android does not allow at all. Write a new finding here, with the program that showed it.
+This is a registry of the differences between fastroot and real Linux. It is for developers who fix or hunt gaps. The goal is that fastroot covers every case, so proot can go.
+It lists what differs from Linux, what is fixed, and what Android does not allow at all. Write a new finding here, with the program that showed it.
 
 ## How to find gaps
 
@@ -12,13 +12,43 @@ and what Android does not allow at all. Write a new finding here, with the progr
 - `python3 bench/errs.py <file>...`: counts the lines by call and error, with the programs and sample paths.
 - `bench/suspects.py`: 72 probes of known suspects, one line each (`name: answer`). Run it under fastroot and under
   proot (`bench/run-in.sh`) and compare. Real Linux is the reference: a line that differs from Linux is a gap.
-- `compat.sh`: 66 checks (`user-rights` only with `FR_DAC=1`); the score is the PASS count. Add a check for each fixed gap.
+- `compat.sh`: 79 checks (`user-rights` only with `FR_DAC=1`); the score is the PASS count. Add a check for each fixed gap.
 - `bench/run-in.sh` takes `SHIM=` and `LAUNCH=`: test a new build with `adb run-as` and no app build.
 
 Noise in a log: `set_robust_list` ENOSYS (fastroot answers it, see the limits), `ioctl` 0x5413 and 0x802c542a EACCES on
 the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_memory` and the cgroup files (programs fall back).
 
-## Fixed (2026-11-07)
+## Open, in order
+
+Open items, most important first. Item 5 is a check, not a fix.
+
+0. **16 KB pages** (not tested): fastroot assumes 4 KB pages: `PAGE 4096UL` in `launch.c`, the `0xfff` masks and
+   `+ 0x1000` steps in `patch.c` and `translate.c`. A kernel with 16 KB pages (some Android 15 and newer phones, and the developer
+   option of Pixel 8 and newer) refuses a `mmap` or `mprotect` that is not 16 KB aligned, so the launcher and the patch fail.
+   Fix: read the page size from AT_PAGESZ, align every map and patch to it, and link the shim and the launcher with
+   `-Wl,-z,max-page-size=16384` (Google Play also needs that alignment for the native libraries of the app). Test on a 16 KB phone.
+1. **Old systems** (their files are 0600 from the old unpack of the app): Settings, Linux systems, "Fix file modes" downloads the
+   tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). A file that the tarball lacks gets a mode from its content (ELF library 0644, program 0755).
+2. **Borrowed test suites**: LTP (the syscalls part), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot
+   with `FR_ERRS`, and the same suites on Linux on the PC, then compare.
+3. **Other systems**: Arch next (glibc, so the same path), then musl (Alpine): its loader must be patched at each `mmap` of a text.
+4. **Small**: a symbolic link always belongs to root (no user xattr on a link); `status` of another process shows the real ids;
+   `stat` in a folder of another process sees a change of rights only at the next folder (the walk cache).
+5. **`agy` sites out of range:** the shim prints "89 sites out of branch range, not patched" for `agy` (its text is 170 MB), so those raw `svc` sites keep their native path calls. Check that no needed call is among them.
+6. **`ls -la NAME`** (an explicit name) gives EINVAL when the first name of a hard link is removed and the other names stay. `ls` of the folder and `cat` work.
+7. **A folder that moves to another depth** keeps the old text in the links inside it. Hermes and uv rename at the same depth.
+
+## Limits of Android (no fix possible, or a fake only)
+
+- The app seccomp filter kills `chroot` (fastroot emulates it), `set_robust_list`, `rseq`, `vhangup`, `lookup_dcookie` and `nfsservctl` (`debug/seccomp.c`
+  finds them). fastroot answers ENOSYS. Robust mutexes are not cleaned up when a thread dies. `accept` gets ENOSYS: fastroot uses `accept4`.
+- SELinux: no `io_uring` (Node falls back), no `perf_event_open`, no `bpf`, no `userfaultfd`, no raw and packet sockets,
+  no NETLINK other than the fake route socket, no other uid in `/proc/<pid>`, no `security.*` xattr writes.
+- A memfd cannot be opened again through `/proc/self/fd`, so the exec of a memfd fails (EACCES). Firefox needs `MOZ_SHM_NO_SEALS=1`.
+- No user namespaces (`unshare` EINVAL), no mounts. `ptrace` works.
+- The fake root: `/proc/self/status` shows the real uid. A symbolic link always belongs to root (no user xattr on a link).
+
+## Fixed: the first set
 
 - Process name. Was: every process was `libfastroot-lau` in `ps`, `pgrep`, `killall` and tmux window names. Is: `execve`
   passes `FR_COMM` (the file name, as the kernel takes it) and the launcher sets it with `PR_SET_NAME`.
@@ -68,7 +98,7 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
 - With `FR_DAC=1`, `stat` checks x on the folders of its path. A one-entry cache (the last folder that passed) keeps
   `du` as `nobody` at +26 % (root: no change).
 
-## Fixed (2026-11-15, bug hunt)
+## Fixed: the bug hunt
 
 - `..` and links at pass-through folders and binds. Was: `cd /dev; ls ..` showed the real Android `/`; `/etc/mtab` (a link to `../proc/self/mounts`)
   gave ENOENT; `/proc/../etc` and `//proc/self/fd` left the root or missed `/proc`. Is: `resolve` walks the path part by part and, when the walk
@@ -82,63 +112,11 @@ the stdin of `adb` (SELinux; in the app it is ENOTTY), `/proc/sys/vm/overcommit_
   `getcwd` and `readlink` with a small buffer see the whole real path; `execve(NULL)` gives EFAULT; `MAXSITES` of the shim is 16384;
   a library that is unloaded and loaded again is patched again; TCGETS2 shows the right speed for 115200 and higher.
 
-## Limits of Android (no fix possible, or a fake only)
+## Fixed: causes of hard problems
 
-- The app seccomp filter kills `chroot` (fastroot emulates it), `set_robust_list`, `rseq`, `vhangup`, `lookup_dcookie` and `nfsservctl` (`debug/seccomp.c`
-  finds them). fastroot answers ENOSYS. Robust mutexes are not cleaned up when a thread dies. `accept` gets ENOSYS: fastroot uses `accept4`.
-- SELinux: no `io_uring` (Node falls back), no `perf_event_open`, no `bpf`, no `userfaultfd`, no raw and packet sockets,
-  no NETLINK other than the fake route socket, no other uid in `/proc/<pid>`, no `security.*` xattr writes.
-- A memfd cannot be opened again through `/proc/self/fd`, so the exec of a memfd fails (EACCES). Firefox needs `MOZ_SHM_NO_SEALS=1`.
-- No user namespaces (`unshare` EINVAL), no mounts. `ptrace` works.
-- The fake root: `/proc/self/status` shows the real uid. A symbolic link always belongs to root (no user xattr on a link).
-
-## Fixed 2026-11-07: a race in the fake netlink table
-
-Go (syncthing 2.1.7, go 1.27.3) crashed in the first path call. The table of fake netlink sockets (`fake[]`, `nfake`) had no lock: two threads
-dropped the same entry, `nfake` went to -1, and the next `fake[nfake]` write landed on `fr_rootlen` (the inode of the socket pair). Then `mcopy(out, fr_root, fr_rootlen)`
-read far past the data. Was: no lock. Is: `fake_lock` (a bounded spin) and clamps on `nfake`. Found with a debug launcher that checked `fr_rootlen`, and `addr2line` on the fault.
-`compat.sh` had a bug too: `W` was not exported, so the `syncthing-gui` check used the home `/st` of the Syncthing of the app. Is: `export W`.
-
-## Open, in order
-
-0. **16 KB pages** (found 2026-11-12, not tested): fastroot assumes 4 KB pages: `PAGE 4096UL` in `launch.c`, the `0xfff` masks and
-   `+ 0x1000` steps in `patch.c` and `translate.c`. A kernel with 16 KB pages (some Android 15 and newer phones, and the developer
-   option of Pixel 8 and newer) refuses a `mmap` or `mprotect` that is not 16 KB aligned, so the launcher and the patch fail.
-   Fix: read the page size from AT_PAGESZ, align every map and patch to it, and link the shim and the launcher with
-   `-Wl,-z,max-page-size=16384` (Google Play also needs that alignment for the native libraries of the app). Test on a 16 KB phone.
-1. **Old systems** (their files are 0600 from the old unpack of the app): Settings, Linux systems, "Fix file modes" downloads the
-   tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). Tested 2026-11-07 in the Dev app on Debian: a file that the tarball lacks gets a mode from its content (ELF library 0644, program 0755), and Debian has a wider mismatch limit.
-2. **Borrowed test suites**: LTP (the syscalls part), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot
-   with `FR_ERRS`, and the same suites on Linux on the PC, then compare.
-3. **Other systems**: Arch next (glibc, so the same path), then musl (Alpine): its loader must be patched at each `mmap` of a text.
-4. **Small**: a symbolic link always belongs to root (no user xattr on a link); `status` of another process shows the real ids;
-   `stat` in a folder of another process sees a change of rights only at the next folder (the walk cache).
-
-## Fixed 2026-11-09: a program with its loader path far from the start (`agy`)
-
-`agy` (Google Antigravity CLI, 235 MB, Go with cgo, dynamic glibc) crashed at start with SIGSEGV. Cause: `translate.c` (execve) read only the first
-4096 bytes of the file and looked for the `PT_INTERP` string there. In `agy` the string is at file offset 0xe0b5118, near the end. No string found, so
-the program counted as a static one (Go): the launcher mapped it with no `ld.so` and no libc, and the first call (`__libc_start_main@plt`) jumped to a GOT slot
-that nobody had relocated (`pc` = the address of `.plt`). Fix: when the header of `PT_INTERP` points past the first block, read the string with `pread` (`ibuf`, up to 255 bytes).
-How it showed: gdb `pc` at the link-time address of `.plt`, and no `ld.so` or libc in `info proc mappings`. Seen in the Dev app (fastroot, Ubuntu): `agy --version` prints 1.5.3, `agy acp --help` works, `agy -p` asks for a sign-in. The shim prints "89 sites out of branch range, not patched" for `agy`: its text is 170 MB, and those 89 raw `svc` sites keep their native path calls (not translated). Open: check that no needed call is among them.
-
-## Fixed 2026-11-09: a hard link did not survive the rename of a folder (uv, Hermes)
-
-`link()` is emulated (`--link2symlink`): the file moves to `.l2s.NAME.0001` and both names become symlinks with an **absolute** path. A program that links
-files in a temp folder and then renames the folder (uv: a wheel is unpacked in a temp folder, then renamed into its cache) left every link pointing into the old folder.
-Hermes: `packaging` was "broken or incomplete (unable to read METADATA)". Now the old name links to the hidden file by its bare name, and a new name by a
-relative path (`relpath` in `translate.c`). A link made by an older build keeps its absolute path and still works. Seen with a test on the Dev app:
-link in a folder, rename the folder, link again: all three names read the data and `stat` shows 3 links.
-Open: `ls -la NAME` (an explicit name) gives EINVAL when the first name of a link is removed and the other names stay. Old and new build do it; `ls` of the folder and `cat` work.
-
-## Fixed 2026-11-11: hard links broke on a move into another folder and on rm -rf of the first folder (esbuild, uv, Hermes)
-
-Was: the hidden file of a link sat next to the first name, and each name held a relative path. esbuild links its binary to `bin-esbuild` and renames it to `bin/esbuild`: the text stayed, so the link pointed nowhere ("spawnSync bin/esbuild ENOENT"). Hermes prunes its uv cache: the hidden files went with the cache folder, and the venv lost its `METADATA` files.
-Is: the hidden file goes to the store `/.l2s` of the Linux system (a file on a bind keeps the old place). A rename of a link into another folder writes the new relative path (`l2s_moved`). Checks: `compat.sh` `hardlink-rename` and `hardlink-rmdir` (FAIL on the old build, PASS on the new one).
-Open: a folder that moves to another depth keeps the old text in the links inside it. Hermes and uv rename at the same depth.
-
-## Fixed 2026-11-11: a library loaded with dlopen kept its raw calls (rolldown)
-
-Was: the shim patched the svc sites of libc, ld.so and the main program at start only. A Node addon (`.node`) loads later with `dlopen`; rolldown (Rust, raw calls) saw phone paths, and vite said "Cannot resolve entry module web/index.html" (Hermes web UI). Is: the shim exports `dlopen`; after the real one, it patches each new object (`cb_new` in `patch.c`). proot builds the Hermes web UI; fastroot did not before (0 of 6 runs).
-Was also: about half of the fresh runs failed. The stubs must lie within 128 MB of the text, and `alloc_near` tried only 1 MB steps beside it; in a busy Node process each step hit a mapping ("fastroot: no memory near libc"), so rolldown stayed unpatched. Is: `alloc_gap` takes the closest free gap from `/proc/self/maps`. 10 of 10 fresh runs build. Bisect a missing call with `FR_ADD=a-b` (also hook the numbers a to b); `FR_TRACE` prints the thread id.
-Cost: a big library scans its text at each `dlopen` (no site cache, as for the main program).
+These fixes were hard to find. The cause is the lesson.
+- **A race in the fake netlink table.** Go (syncthing) crashed in the first path call. The table of fake netlink sockets (`fake[]`, `nfake`) had no lock, so two threads dropped the same entry and a write landed on `fr_rootlen`. Was: no lock. Is: `fake_lock` (a bounded spin) and clamps on `nfake`. `compat.sh` also exports `W` now, so the `syncthing-gui` check does not use the Syncthing of the app.
+- **A loader path far from the start (`agy`).** `translate.c` (execve) read only the first 4096 bytes of the file to find `PT_INTERP`. In `agy` (Go with cgo, 235 MB) the string is near the end, so the program counted as static and crashed with SIGSEGV. Is: when the header points past the first block, the string is read with `pread` (`ibuf`, up to 255 bytes). `agy --version` and `agy acp --help` work.
+- **A hard link and the rename of a folder (uv, Hermes).** `link()` is emulated (`--link2symlink`): the file moves to `.l2s.NAME.0001` and the names become symlinks. Was: absolute paths, so a renamed folder left every link in the old folder. Is: the old name links to the hidden file by its bare name and a new name by a relative path (`relpath`).
+- **Hard links across folders (esbuild, uv, Hermes).** Was: the hidden file sat next to the first name, so a move into another folder or an `rm -rf` of the first folder broke the links. Is: the hidden file goes to the store `/.l2s` of the Linux system (a file on a bind keeps the old place), and a rename of a link writes the new relative path (`l2s_moved`). Checks: `hardlink-rename` and `hardlink-rmdir`.
+- **A library loaded with `dlopen` (rolldown, Hermes web UI).** Was: the shim patched libc, ld.so and the main program at start only, so a Node addon kept raw calls and saw phone paths. Is: the shim exports `dlopen` and patches each new object (`cb_new` in `patch.c`). A big library scans its text at each `dlopen` (no site cache). Also, `alloc_near` tried only 1 MB steps, so about half of the runs failed: stubs must lie within 128 MB of the text. Is: `alloc_gap` takes the closest free gap from `/proc/self/maps`. Bisect a missing call with `FR_ADD=a-b` (also hook the numbers a to b); `FR_TRACE` prints the thread id.

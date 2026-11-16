@@ -1,5 +1,7 @@
 # Architecture
 
+This is an explanation of how fastroot works: its parts, the main flow and the reasons for each choice. It is for developers who change `translate.c`, `patch.c` or the launcher. For the user view, read `README.md`.
+
 fastroot runs the programs of a root file system (a Linux system in an app folder) so that they see that folder as
 `/`. It does the job of proot with no ptrace.
 
@@ -29,7 +31,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps
   with `MAP_SHARED`; a futex in its header is the lock, a second one the wait for a change. A key is a symbolic link to the id.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro, and `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh`: 66 checks to run under fastroot. `bench/`: fastroot against proot, 29 tasks (`merge.py` makes the table, `data/` keeps the raw runs);
+- `compat.sh`: 79 checks to run under fastroot. `bench/`: fastroot against proot, 28 tasks (`merge.py` makes the table, `data/` keeps the raw runs);
   `suspects.py` and `errs.py` for the gap hunt (`docs/GAPS.md`).
 - `debug/`: probes that print what fastroot shows a program (`debug/README.md`); `debug/seccomp.c` lists the calls that the app filter kills.
 
@@ -46,7 +48,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 ## Why it is built this way
 
 - **No ptrace.** proot stops each system call in a tracer process. That is slow on file work: `du` is about 67 times
-  faster with fastroot (benchmark of 2026-11-07, `bench/README.md`). The cost moves to the start of each program (the patch), so 200 starts of `/bin/true` are
+  faster with fastroot (`bench/README.md`). The cost moves to the start of each program (the patch), so 200 starts of `/bin/true` are
   about as fast as proot.
 - **A scan, not a table.** The `mov x8, #nr` before a site gives the call number. One build works for each glibc
   version.
@@ -72,7 +74,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 
 ## Details
 
-Facts that moved here from the old README (2026-11-12).
+Smaller facts that a developer needs.
 - **Launcher address.** python and gcc are not PIE and want 0x400000, so the launcher is linked at 0x1000000000.
 - **`accept`.** The app filter answers ENOSYS for `accept` (202); the hook turns it into `accept4`.
 - **O_TMPFILE.** `openat` answers EOPNOTSUPP. Qt (KConfig, QSaveFile) then uses a named temp file. Was: a dangling link from `linkat("/proc/self/fd/N")`, and Plasma lost its config.
@@ -83,10 +85,10 @@ Facts that moved here from the old README (2026-11-12).
 - **`chroot`** gives the process and its children a new root (`FR_ROOT`, `FR_LIBPATH`).
 - **Known break.** `clone`, `clone3` and `rt_sigreturn` through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
 - **SIGSYS.** `rt_sigaction` and `rt_sigprocmask` keep the ENOSYS handler: a program must not replace or block it.
-- **Tested.** Syncthing, tailscaled with headscale and Tailscale SSH (2026-11-05); PostgreSQL 18 on the SysV IPC; Termux 0.118.3 with proot-distro 5.10.3 and Ubuntu 26.04: `du -sh /usr` 64 times faster than proot.
+- **Tested.** Syncthing, tailscaled with headscale and Tailscale SSH; PostgreSQL 18 on the SysV IPC; Termux 0.118.3 with proot-distro 5.10.3 and Ubuntu 26.04: `du -sh /usr` 64 times faster than proot.
 - **Not tested.** The desktop under load, Fedora in Termux.
 
-## Path walk and pass-through folders (2026-11-15)
+## Path walk and pass-through folders
 
 `resolve` (translate.c) walks a path part by part. After each part it asks `special_at`: is the virtual path now exactly `/proc`, `/dev`, `/sys` or a bind?
 If so (also after a link or a `..`), it folds the rest of the path (`fold`) and maps it with `bind_map` or the pass-through rule, or goes back to the root
