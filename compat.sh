@@ -48,6 +48,7 @@ print(os.getresuid())
 check exec-enoexec - 'printf "echo ok\n" > ns; chmod +x ns; sh -c ./ns; env ./ns; python3 -c "import subprocess; print(subprocess.run([\"./ns\"], capture_output=True).returncode)" 2>&1 | head -1' 'ok'
 check exec-not-aarch64 - 'printf "\177ELF\002\001\001\000" > x86; head -c 64 /dev/zero >> x86; chmod +x x86; ./x86 2>&1 | head -1; sh -c "./x86; echo rc=\$?" 2>&1 | tail -1' 'rc=(126|2|127|8)'
 check store-hidden - 'echo a > sa; ln sa sb; ls -A / | grep -c "^[.]l2s$"; python3 -c "import os; print(len([e for e in os.listdir(chr(47)) if e.startswith(chr(46) + chr(108))]))"; ls -A / | wc -l' '^0 0 [0-9]'
+check getcwd-bind - 'cd /dev/shm && python3 -c "import os; print(os.getcwd())"; cd /dev/shm && pwd -P' '^/dev/shm /dev/shm'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():

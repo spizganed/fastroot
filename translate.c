@@ -134,12 +134,21 @@ static int self_exe(const char *p) {
 }
 static int underroot(const char *p) { return pre(p, fr_root) && (!p[fr_rootlen] || p[fr_rootlen] == '/'); }
 
+static size_t vcwd(const char *r, char *dst);
+/* The way back of a path that the kernel returns: the root goes, and a folder of a bind becomes its virtual name. A path that is none of
+   them stays. The bind result is used only when it is not longer than the text (the buffer of the caller has no more room). */
 static void strip_root(char *b, long *n) { /* b holds *n bytes, not always with a NUL */
   if ((size_t)*n >= fr_rootlen && pre(b, fr_root) && ((size_t)*n == fr_rootlen || b[fr_rootlen] == '/')) {
     long rest = *n - fr_rootlen;
     if (!rest) { b[0] = '/'; *n = 1; return; }
     for (long i = 0; i < rest; i++) b[i] = b[fr_rootlen + i];
     *n = rest;
+    return;
+  }
+  if (fr_nbind && *n > 0 && *n < 480 && b[0] == '/') {
+    char t[480], v[480]; mcopy(t, b, (size_t)*n); t[*n] = 0;
+    size_t k = vcwd(t, v);
+    if (k && (long)k <= *n) { mcopy(b, v, k); *n = (long)k; }
   }
 }
 
