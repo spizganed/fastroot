@@ -82,7 +82,7 @@ void fr_static_setup(char **envp, int kexec) {
   { extern void fr_ids_init(const char *); fr_ids_init(genv(envp, "FR_IDS")); }
   { extern char fr_dac; const char *dv = genv(envp, "FR_DAC"); fr_dac = dv && dv[0] == '1'; }
   for (size_t i = 0; i < FR_NPATH; i++) fr_tab[FR_PATHNR[i]] = want[FR_PATHNR[i]] = 1;
-  { const char *kv = genv(envp, "FR_KEXEC"); fr_kexec = kv && kv[0] == '1'; }
+  { const char *kv = genv(envp, "FR_KEXEC"); fr_kexec = !(kv && kv[0] == '0'); }
   const char *vi = genv(envp, "FR_VIA");
   if (vi && sl(vi) < sizeof fr_via) { put(fr_via, sizeof fr_via, vi); cat(fr_env_via, sizeof fr_env_via, "FR_VIA=", vi); }
   if (kexec) { /* the hook patches each text that a mmap or mprotect makes executable; write for the fake netlink socket, as the shim */

@@ -427,7 +427,7 @@ __attribute__((constructor)) static void fr_init(void) {
     }
     bi = *end ? end + 1 : end;
   }
-  { extern char fr_kexec, fr_via[300], fr_env_via[320]; const char *kv = getenv("FR_KEXEC"), *vi = getenv("FR_VIA"); fr_kexec = kv && kv[0] == '1';
+  { extern char fr_kexec, fr_via[300], fr_env_via[320]; const char *kv = getenv("FR_KEXEC"), *vi = getenv("FR_VIA"); fr_kexec = !(kv && kv[0] == '0');
     if (vi && strlen(vi) < sizeof fr_via) { strcpy(fr_via, vi); snprintf(fr_env_via, sizeof fr_env_via, "FR_VIA=%s", vi); } } /* do_execve: the kexec path */
   const char *la = getenv("FR_LAUNCH");
   if (la && strlen(la) < sizeof fr_launch) { strcpy(fr_launch, la); snprintf(fr_env_launch, sizeof fr_env_launch, "FR_LAUNCH=%s", la); }

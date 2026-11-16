@@ -155,13 +155,13 @@ void start_c(u64 *sp) {
   /* The forms of the command line:
        launch <ld.so> <args>                          the loader as a program (the old path: --library-path, --preload)
        launch --static <program> <argv0> <args>       a program with no loader (Go, busybox)
-       launch --exec <ld.so> <program> <argv0> <args> kexec: the program and its loader, as the kernel maps them (FR_KEXEC=1)
-     With FR_KEXEC=1 the first form "ld.so [--library-path L] [--preload S] [--argv0 A] <program> <args>" runs as --exec (the first
+       launch --exec <ld.so> <program> <argv0> <args> kexec: the program and its loader, as the kernel maps them (the default)
+     Unless FR_KEXEC=0, the first form "ld.so [--library-path L] [--preload S] [--argv0 A] <program> <args>" runs as --exec (the first
      process of the app starts this way). */
   const char *st = argv[1], *loader = 0, *prog;
   long pargc; char **pargv;
   int kexec = 0;
-  { const char *kv = genv(envp, "FR_KEXEC="); kexec = kv && kv[0] == '1'; }
+  { const char *kv = genv(envp, "FR_KEXEC="); kexec = !(kv && kv[0] == '0'); } /* on by default; FR_KEXEC=0: the old path */
   if (argc >= 4 && streq(st, "--static")) { prog = argv[2]; pargc = argc - 3; pargv = argv + 3; }
   else if (argc >= 5 && streq(st, "--exec")) { loader = argv[2]; prog = argv[3]; pargc = argc - 4; pargv = argv + 4; kexec = 1; }
   else if (kexec) {

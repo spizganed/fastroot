@@ -22,7 +22,7 @@ char fr_env_trace[320];
 char fr_errs, fr_errs_file[300], fr_env_errs[320];
 char fr_dac; /* FR_DAC=1: the rights of fake users are checked (the system keeps the modes of its files; dac) */ /* FR_ERRS=<file>: log each call that gets ENOSYS, EPERM or EACCES */
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
-char fr_kexec; /* FR_KEXEC=1: execve runs "launch --exec <ld.so> <program>": the launcher maps both, and the hook patches each new text */
+char fr_kexec; /* on unless FR_KEXEC=0: execve runs "launch --exec <ld.so> <program>": the launcher maps both, and the hook patches each new text */
 char fr_via[300], fr_env_via[320]; /* FR_VIA: tests only. A launcher built as static-PIE that FR_LAUNCH maps (a new launcher with no APK) */
 int (*fr_exec_map)(unsigned long addr, unsigned long len, long fd, unsigned long off); /* static.c (the launcher with FR_KEXEC); 0 in the shim */
 char fr_env_binds[8192];
@@ -642,7 +642,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     char *ev = pool; mcopy(ev, "FR_COMM=", 8); size_t k = 8; while (b[k - 8] && b[k - 8] != '/' && k < 8 + 15) { ev[k] = b[k - 8]; k++; }
     ev[k] = 0; pool += k + 1; e[ne++] = ev;
   }
-  const char *want[10] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "FR_KEXEC=1" : "", fr_env_via};
+  const char *want[10] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "" : "FR_KEXEC=0", fr_env_via};
   for (int k = 0; k < 10; k++) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;

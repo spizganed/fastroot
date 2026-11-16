@@ -46,10 +46,11 @@ The switch is Settings, Linux systems, "Fast files (fastroot)". The app keeps th
 
 ## How it works
 
-1. **The launcher** (`fastroot-launch`) starts the loader of the Linux system (`ld.so`). Android does not let an app run a file
-   from its data folder, so the launcher maps the loader into memory and jumps to it.
-2. **The shim** (`libfastroot.so`) loads into each program. It finds each system call in libc, the loader and the program,
-   and puts a jump to its own code there.
+1. **The launcher** (`fastroot-launch`) maps the program and the loader of the Linux system (`ld.so`) into memory, as the kernel
+   does, and jumps to the loader. Android does not let an app run a file from its data folder.
+2. **The patch**: the launcher finds each system call in the loader and the program, and puts a jump to its own code there.
+   Each library that the loader maps later gets the same patch. With `FR_KEXEC=0` (the old path) the launcher starts only the
+   loader, and the shim (`libfastroot.so`) loads into each program and patches it.
 3. **The hook** (`fr_hook`) changes the paths: `/usr/bin/git` becomes `<folder>/usr/bin/git`. It resolves links inside the folder
    and keeps `..` from leaving it.
 4. **`execve`** of a new program goes through the launcher again, so the child is patched too.
