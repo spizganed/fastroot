@@ -874,8 +874,8 @@ static void relpath(const char *linkp, const char *target, char *out) {
 static long l2s_lock(void) {
   if (!fr_rootlen) return -1;
   char p[sizeof fr_root + 8]; mcopy(p, fr_root, fr_rootlen); mcopy(p + fr_rootlen, "/.l2s", 6);
-  long fd = sc(56, AT_FDCWD, (long)p, 0x10000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
-  if (fd == -2) { sc(34, AT_FDCWD, (long)p, 0700, 0, 0, 0); fd = sc(56, AT_FDCWD, (long)p, 0x10000 | 0x80000, 0, 0, 0); }
+  long fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
+  if (fd == -2) { sc(34, AT_FDCWD, (long)p, 0700, 0, 0, 0); fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000, 0, 0, 0); }
   if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0);
   return fd;
 }
@@ -1336,12 +1336,13 @@ static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *ol
   if (sc(53, dfd, (long)p, (st.mode & 07777) | bits, 0, 0, 0) < 0) return 0;
   *old = st.mode & 07777; return 1;
 }
-/* The folder that holds p, in b: a write in it needs w and x. */
-static int lend_parent(long dfd, const char *p, char *b, uint32_t *old) {
+/* The folder that holds p, in b: a write in it needs w and x (0300), a stat of a name in it needs x (0100). */
+static int lend_dir(long dfd, const char *p, char *b, uint32_t bits, uint32_t *old) {
   size_t n = slen(p), k = n; while (k && p[k - 1] == '/') k--; while (k && p[k - 1] != '/') k--;
   if (!k) { b[0] = '.'; b[1] = 0; } else { if (k > PATHMAX - 1) return 0; mcopy(b, p, k); b[k] = 0; }
-  return lend(dfd, b, 1, 0300, old);
+  return lend(dfd, b, 1, bits, old);
 }
+#define lend_parent(d, p, b, o) lend_dir(d, p, b, 0300, o)
 static long run_root(long nr, long *r, char *b1, char *b2) {
   long n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
   if (n != -13 || fid[0][1] != 0) return n;
@@ -1355,6 +1356,7 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
   }
   case 33: case 34: case 35: d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1); break;
   case 36: d1 = r[1]; p1 = (const char *)r[2]; l1 = lend_parent(d1, p1, b1, &o1); break;
+  case 79: case 291: d1 = r[0]; p1 = (const char *)r[1]; if (p1 && p1[0]) l1 = lend_dir(d1, p1, b1, 0100, &o1); break; /* stat of a name in a folder with mode 0 */
   case 38: case 276:
     d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1);
     d2 = r[2]; p2 = (const char *)r[3]; l2 = lend_parent(d2, p2, b2, &o2); break;
@@ -1795,6 +1797,11 @@ static int hook_errs(long *r, char *scr) {
   fr_errlog(nr, r[0], a0, p);
   return done;
 }
+/* /proc/sysvipc/shm, sem or msg (the path in r[1]): 0, 1, 2; else -1. An Android kernel has no such files: sysv.c makes them. */
+static long sysvipc_kind(const long *r) {
+  if (!r[1] || !pre((const char *)r[1], "/proc/sysvipc/")) return -1;
+  const char *k = (const char *)r[1] + 14; return streq(k, "shm") ? 0 : streq(k, "sem") ? 1 : streq(k, "msg") ? 2 : -1;
+}
 static int hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
   long nr = r[8], e;
@@ -1859,7 +1866,7 @@ static int hook(long *r, char *scr) {
     const char *h = (const char *)r[0];
     char cw[PATHMAX];
     if (h[0] != '/') { long n = sc(17, (long)cw, PATHMAX, 0, 0, 0, 0); if (n <= 0) { r[0] = n; return 1; } size_t cl = slen(cw), hl = slen(h); if (cl + hl + 2 > PATHMAX) { r[0] = -ENAMETOOLONG_; return 1; } cw[cl] = '/'; mcopy(cw + cl + 1, h, hl + 1); h = cw; }
-    long fd = sc(56, AT_FDCWD, (long)h, 0x10000 | 0x200000 | 0x80000, 0, 0, 0); /* O_DIRECTORY|O_PATH|O_CLOEXEC: the real path of the folder */
+    long fd = sc(56, AT_FDCWD, (long)h, 040000 | 0x200000 | 0x80000, 0, 0, 0); /* O_DIRECTORY|O_PATH|O_CLOEXEC: the real path of the folder */
     if (fd < 0) { r[0] = fd; return 1; }
     char ln[32]; fdlink(ln, fd); long n = sc(78, AT_FDCWD, (long)ln, (long)lnk, 255, 0, 0); sc(57, fd, 0, 0, 0, 0, 0);
     if (n <= 0 || n >= 250) { r[0] = n <= 0 ? n : -ENAMETOOLONG_; return 1; }
@@ -2054,10 +2061,7 @@ static int hook(long *r, char *scr) {
   }
   case 56:                                                      /* openat */
     if ((r[2] & 0x404000) == 0x404000) { r[0] = -95; return 1; }   /* O_TMPFILE: Qt then makes a named temp file; linkat of /proc/self/fd/N would make a dangling link */
-    if (r[1] && pre((const char *)r[1], "/proc/sysvipc/")) {      /* ipcs: the SysV objects of sysv.c */
-      const char *k = (const char *)r[1] + 14; int kind = streq(k, "shm") ? 0 : streq(k, "sem") ? 1 : streq(k, "msg") ? 2 : -1;
-      if (kind >= 0) { r[0] = fr_sysv_proc(kind, r[2]); return 1; }
-    }
+    if ((e = sysvipc_kind(r)) >= 0) { r[0] = fr_sysv_proc((int)e, r[2]); return 1; } /* ipcs: the SysV objects of sysv.c */
     if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != NOFAKE) { r[0] = e; return 1; }
     int ts56 = r[1] && tslash((const char *)r[1]);
     /* The folder /dev of the phone cannot be listed by an app (EACCES). A listing opens the folder dev of the Linux system instead, and
@@ -2097,25 +2101,38 @@ static int hook(long *r, char *scr) {
        Was: ENOSYS; tar has no fallback for it. */
     if (((uint64_t *)r[2])[2] & 0x18) break; /* BENEATH, IN_ROOT: the path is relative to a folder of the host. The others (NO_SYMLINKS, NO_MAGICLINKS, NO_XDEV, CACHED): translate. Was: no resolve flag got a translation. */
     TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
-  case 79: {                                                    /* newfstatat */
+  case 79: case 291: case 48: case 439:
+    if ((e = sysvipc_kind(r)) >= 0) { /* stat and access of a /proc/sysvipc file: a stat of the made file, mode 0444 (uutils cat stats first).
+                                         Was: ENOENT. */
+      if (nr == 48 || nr == 439) { r[0] = (r[2] & 1) ? -13 : 0; return 1; }
+      long fd = fr_sysv_proc((int)e, 0x80000);
+      if (fd < 0) { r[0] = fd; return 1; }
+      long n = nr == 79 ? sc(79, fd, (long)"", r[2], 0x1000, 0, 0) : sc(291, fd, (long)"", 0x1000, r[3], r[4], 0);
+      sc(57, fd, 0, 0, 0, 0, 0);
+      if (n == 0) { if (nr == 79) *(uint32_t *)((char *)r[2] + 16) = 0100444; else *(uint16_t *)((char *)r[4] + 28) = 0100444; }
+      r[0] = n; return 1;
+    }
+    if (nr == 291) goto statx_;
+    if (nr == 48 || nr == 439) goto access_;
+  {                                                    /* newfstatat */
     int ts = r[1] && tslash((const char *)r[1]);
     TR(1, r[0], !(r[3] & 0x100), out);
     if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; } /* x on the folders */
-    long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);
+    long n = run_root(79, r, rest, lnk);
     if (n == 0 && ts && !(r[3] & 0x100) && (*(uint32_t *)((char *)r[2] + 16) & 0170000) != 0040000) n = -20; /* ENOTDIR */
     if (n == 0) { stat_owner(r[0], (r[3] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[3] & 0x100), *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 24), out2); if ((r[3] & 0x1000) && !((const char *)r[1])[0]) l2s_nlink_fd(r[0], *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 20)); else l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
     r[0] = n; return 1;
   }
-  case 291: {                                                   /* statx: uid at 20, gid at 24 */
+  statx_: {                                                     /* statx: uid at 20, gid at 24 */
     int ts = r[1] && tslash((const char *)r[1]);
     TR(1, r[0], !(r[2] & 0x100), out);
     if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; }
-    long n = sc(291, r[0], r[1], r[2], r[3], r[4], 0);
+    long n = run_root(291, r, rest, lnk);
     if (n == 0 && ts && !(r[2] & 0x100) && (r[3] & 1) && (*(uint16_t *)((char *)r[4] + 28) & 0170000) != 0040000) n = -20; /* ENOTDIR */
     if (n == 0) { stat_owner(r[0], (r[2] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[2] & 0x100), *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 20), out2); if ((r[2] & 0x1000) && !((const char *)r[1])[0]) l2s_nlink_fd(r[0], *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 16)); else l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
     r[0] = n; return 1;
   }
-  case 48: case 439: {                                          /* faccessat faccessat2: for the fake ids (fake_access) */
+  access_: {                                                    /* faccessat faccessat2: for the fake ids (fake_access) */
     TR(1, r[0], nr == 48 || !(r[3] & 0x100), out);
     if (!r[1]) return 0;
     long n = fake_access(r[0], (const char *)r[1], r[2], nr == 439 ? r[3] : 0);

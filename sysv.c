@@ -11,7 +11,8 @@
 // sequence with FUTEX_WAIT; a change bumps it and wakes all. Futexes on a shared file mapping work across processes.
 // The root user owns all: no permission checks. SEM_UNDO is undone at exit_group (not after a kill by a signal, not after exec).
 // /proc/sysvipc/{shm,sem,msg} are made from the files (ipcs). The header lock holds the pid of its owner, and a segment keeps the pids
-// that attached: a killed process leaves no lock and no attach. Not done: MSG_COPY, nattch after fork and after exec.
+// that attached: a killed process leaves no lock and no attach. nattch comes from the mappings in /proc/<pid>/maps (fork, exec, kill
+// as on Linux). Not done: MSG_COPY.
 #include <stdint.h>
 #include <stddef.h>
 #include "sys.h"
@@ -247,6 +248,57 @@ static void prune(hdr *h) {
   apid *a = APIDS(h);
   for (int i = 0; i < NAP; i++) if (a[i].pid && gone_pid(a[i].pid)) { h->nattch -= a[i].n < h->nattch ? a[i].n : h->nattch; a[i].pid = 0; a[i].n = 0; }
 }
+/* The attaches of segment id as the kernel counts them: the mappings of its file at offset PG in /proc/<pid>/maps of each process.
+   A fork child has the mappings of its parent; exec and a kill drop them. skip: leave this process out (exit_group). -1: no scan.
+   Was: the pids in the header only; a fork child was not counted, and a process kept its count after exec. */
+static int maps_hit(const char *l, size_t n, const char *p, size_t pl, unsigned long ino) {
+  if (n < pl + 1) return 0;
+  for (size_t i = 0; i < pl; i++) if (l[n - pl + i] != p[i]) return 0;
+  unsigned long f[5] = {0}; size_t i = 0;                        /* address, perms, offset (hex), device, inode (decimal) */
+  for (int k = 0; k < 5; k++) {
+    for (; i < n && l[i] != ' '; i++) if (k == 2) f[2] = f[2] * 16 + (unsigned long)(l[i] <= '9' ? l[i] - '0' : (l[i] | 32) - 'a' + 10);
+                                      else if (k == 4) f[4] = f[4] * 10 + (unsigned long)(l[i] - '0');
+    i++;
+  }
+  return f[2] == PG && f[4] == ino;
+}
+static long users(long id, int skip) {
+  char p[440]; name(p, "shm", id);
+  uint64_t st[16]; if (sc(79, AT_FDCWD, (long)p, (long)st, 0, 0, 0) < 0) return -1;
+  size_t pl = ln(p), d = pl; while (d && p[d - 1] != '/') d--; d--; /* "/shm.<id>": the kernel can show the root with another prefix */
+  long pf = sc(56, AT_FDCWD, (long)"/proc", 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC; was 0x10000, O_DIRECT on aarch64: /proc refuses it */, 0, 0, 0);
+  if (pf < 0) return -1;
+  const size_t cap = 256 << 10, dl = 8192, room = cap - dl;
+  long m = sc(222, 0, cap, 3, 0x22, -1, 0);
+  if (m < 0 && m > -4096) { sc(57, pf, 0, 0, 0, 0, 0); return -1; }
+  char *b = (char *)m, *dents = b + room; unsigned long ino = st[1];
+  long me = pid(), cnt = 0;
+  for (long n; (n = sc(61, pf, (long)dents, dl, 0, 0, 0)) > 0;)
+    for (long o = 0; o < n;) {
+      const char *nm = dents + o + 19; o += *(uint16_t *)(dents + o + 16);
+      long v = 0; const char *q = nm; if (*q < '0' || *q > '9') continue;
+      while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+      if (*q || (skip && v == me)) continue;
+      char mp[40]; size_t k = 0; cp(mp, "/proc/", 6); k = 6; decs(mp, &k, v); cp(mp + k, "/maps", 6);
+      long fd = sc(56, AT_FDCWD, (long)mp, 0x80000, 0, 0, 0);
+      if (fd < 0) continue;
+      size_t have = 0;
+      for (long r; (r = sc(63, fd, (long)(b + have), room - have, 0, 0, 0)) > 0;) {
+        have += (size_t)r; size_t s0 = 0;
+        for (size_t i = 0; i < have; i++) if (b[i] == '\n') { cnt += maps_hit(b + s0, i - s0, p + d, pl - d, ino); s0 = i + 1; }
+        cp(b, b + s0, have - s0); have -= s0;
+        if (have == room) have = 0; /* a line longer than the buffer: no segment file */
+      }
+      sc(57, fd, 0, 0, 0, 0, 0);
+    }
+  sc(57, pf, 0, 0, 0, 0, 0); sc(215, m, cap, 0, 0, 0, 0);
+  return cnt;
+}
+/* nattch from the scan; the pids of the header when there is no scan. The scan runs before the lock: it reads many files. */
+static void recount(hdr *h, long id, int skip) {
+  long n = users(id, skip);
+  lock(h); if (n >= 0) h->nattch = (uint64_t)n; else prune(h); unlock(h);
+}
 static long x_shmat(long id, unsigned long addr, long flg) {
   hdr *h; long e = get(0, id, &h); if (e) return e;
   if (setdir()) return E(ENOMEM_);
@@ -270,7 +322,7 @@ static long x_shmat(long id, unsigned long addr, long flg) {
   return m;
 }
 /* One attach less: the header of segment id, and the file goes when the segment is removed and the last attach is gone. */
-static void shm_detach_hdr(long id) {
+static void shm_detach_hdr(long id, int skip) {
   char p[440]; name(p, "shm", id);
   long fd = sc(56, AT_FDCWD, (long)p, 2 | 0x80000, 0, 0, 0);
   if (fd < 0) return;
@@ -278,6 +330,7 @@ static void shm_detach_hdr(long id) {
   if (m < 0 && m > -4096) return;
   hdr *h = (hdr *)m; int gone = 0;
   lock(h); if (h->nattch) h->nattch--; att_count(h, (int)pid(), -1); h->dtime = now(); h->lpid = (int32_t)pid(); gone = h->removed && !h->nattch; unlock(h);
+  if (h->removed) { recount(h, id, skip); gone = !h->nattch; } /* a fork child can still map it */
   sc(215, m, PG, 0, 0, 0, 0);
   if (gone) rmfile(0, id);
 }
@@ -290,7 +343,7 @@ static long x_shmdt(unsigned long addr) {
   sc(215, addr, len, 0, 0, 0, 0);
   /* An attach that a fork child inherited was counted by its parent only: no change of the count. Was: the child's detach
      took one from the parent's count. */
-  if (mine) shm_detach_hdr(id);
+  if (mine) shm_detach_hdr(id, 0);
   return 0;
 }
 /* At exit_group: the attaches of this process go (a program does not call shmdt before it ends). Was: the count stayed, and a removed
@@ -302,7 +355,7 @@ static void shm_exit(void) {
     while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
     if (att[i].addr && att[i].pid == me) { id = att[i].id; att[i].addr = 0; }
     __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
-    if (id >= 0) shm_detach_hdr(id);
+    if (id >= 0) shm_detach_hdr(id, 1);
   }
 }
 static long x_shmctl(long id, long cmd, char *buf) {
@@ -318,14 +371,15 @@ static long x_shmctl(long id, long cmd, char *buf) {
   switch (cmd) {
   case IPC_STAT: case 13: case 15: /* SHM_STAT SHM_STAT_ANY */
     if (!buf) return E(EFAULT_);
-    lock(h); prune(h); unlock(h);
+    recount(h, id, 0);
     zero(buf, 112); perm_out(buf, h, id);
     *(int64_t *)(buf + 48) = h->size; *(int64_t *)(buf + 56) = h->atime; *(int64_t *)(buf + 64) = h->dtime; *(int64_t *)(buf + 72) = h->ctime;
     *(int32_t *)(buf + 80) = h->cpid; *(int32_t *)(buf + 84) = h->lpid; *(uint64_t *)(buf + 88) = h->nattch;
     return cmd == IPC_STAT ? 0 : id;
   case IPC_SET: if (!buf) return E(EFAULT_); lock(h); h->mode = *(uint32_t *)(buf + 20) & 0777; h->ctime = now(); unlock(h); return 0;
   case IPC_RMID: {
-    lock(h); prune(h); int gone = !h->nattch; h->removed = 1; unkey(0, h, id); unlock(h);
+    recount(h, id, 0);
+    lock(h); int gone = !h->nattch; h->removed = 1; unkey(0, h, id); unlock(h);
     if (gone) rmfile(0, id);
     return 0;
   }
@@ -542,7 +596,7 @@ long fr_sysv_proc(int kind, long flags) {
   long mf = sc(279, (long)"sysvipc", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
   if (mf < 0) return mf;
   sc(64, mf, (long)head[kind], ln(head[kind]), 0, 0, 0);
-  long dfd = sc(56, AT_FDCWD, (long)dir, 0x10000 | 0x80000, 0, 0, 0);
+  long dfd = sc(56, AT_FDCWD, (long)dir, 040000 | 0x80000, 0, 0, 0);
   char buf[4096], m[400];
   for (long n; dfd >= 0 && (n = sc(61, dfd, (long)buf, sizeof buf, 0, 0, 0)) > 0;) {
     for (long o = 0; o < n;) {
@@ -553,7 +607,7 @@ long fr_sysv_proc(int kind, long flags) {
       hdr *h; if (get(kind, id, &h)) continue;
       size_t k = 0;
       pad(m, &k, h->key, 10, 0); m[k++] = ' '; pad(m, &k, id, 10, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->mode, 4, 1); m[k++] = ' ';
-      if (kind == 0) { lock(h); prune(h); unlock(h); pad(m, &k, h->size, 21, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->nattch, 5, 0); }
+      if (kind == 0) { recount(h, id, 0); pad(m, &k, h->size, 21, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->nattch, 5, 0); }
       else if (kind == 1) pad(m, &k, h->size, 10, 0);
       else { m[k++] = ' '; pad(m, &k, h->cbytes, 10, 0); m[k++] = ' '; pad(m, &k, h->nattch, 10, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); }
       for (int j = 0; j < 4; j++) { m[k++] = ' '; pad(m, &k, 0, 5, 0); }                /* uid gid cuid cgid: root */

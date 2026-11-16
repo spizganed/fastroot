@@ -77,6 +77,8 @@ check trailing-slash-open python3 'echo keep > tk; python3 -c "import os
 for p, f in ((\"tn/\", os.O_CREAT | os.O_WRONLY), (\"tq/x/\", os.O_CREAT | os.O_WRONLY), (\"tk/\", os.O_WRONLY | os.O_TRUNC)):
     try: os.open(p, f, 0o644); print(\"opened\", end=\" \")
     except OSError as e: print(e.errno, end=\" \")"; ls tn 2>&1 | grep -c "No such"; cat tk' '^21 2 20 1 keep'
+# The fake root reads a name in a folder with mode 0, as Linux root does. Was: EACCES (Python test_pathlib test_glob_inaccessible).
+check root-mode0-dir - 'mkdir m0; echo abc > m0/f; chmod 0 m0; echo $(stat -c %s m0/f) $(test -e m0/f && echo e-ok) $(ls m0); chmod 755 m0; rm -r m0 && echo rm-ok' '^4 e-ok f rm-ok'
 check root-only-calls python3 'python3 -c "
 import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)
@@ -140,6 +142,8 @@ check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
 check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' '[Nn]ot supported.*a'
 check groupadd groupadd 'groupadd -g 4242 compatg && getent group compatg; groupdel compatg' 'compatg'
 check sysv-ipc python3 'python3 "$SYSV" 2>&1 | tail -1' '^27 passed, 0 failed'
+# stat and cat of /proc/sysvipc/shm (uutils cat stats first). Was: ENOENT.
+check sysvipc-cat - 'cat /proc/sysvipc/shm | head -1 | cut -c1-25; stat -c %A /proc/sysvipc/sem' 'key +shmid.* -r--r--r--'
 check chown-stored - 'echo a > co; chown 1234:5678 co; stat -c %u:%g co; chown 0:0 co; stat -c %u:%g co' '1234:5678 0:0'
 check root-override - 'echo a > rw; chmod 444 rw; echo b > rw; cat rw; mkdir rd; chmod 555 rd; touch rd/x && ls rd; chmod 755 rd' 'b x'
 check fake-user runuser 'runuser -u nobody -- sh -c "id -u; touch /tmp/compat-fu.$$; stat -c %u /tmp/compat-fu.$$"; rm -f /tmp/compat-fu.$$' '65534 65534'
@@ -346,6 +350,21 @@ os.waitpid(p,0); b=ctypes.create_string_buffer(112); l.shmctl(i,2,b); n=struct.u
 s=l.semget(0,1,0o1600); f=os.open(\"/dev/shm/.fr-sysv/sem.%d\"%s,os.O_RDWR); os.pwrite(f,struct.pack(\"I\",p),4)
 t=time.time(); r=l.semop(s,(ctypes.c_short*3)(0,1,0),1); d=time.time()-t
 l.shmctl(i,0,None); l.semctl(s,0,0); print(\"nattch\",n,\"semop\",r,d<5)"' 'nattch 0 semop 0 True'
+# nattch counts a fork child (it has the mappings of its parent) and drops the attach of a child at exec. Was: 1 after the fork, 2 after exec.
+check sysv-fork-exec python3 'timeout -s KILL 20 python3 -c "
+import ctypes,os,struct,time
+l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int]
+i=l.shmget(0,4096,0o1600); l.shmat(i,None,0); r,w=os.pipe(); r2,w2=os.pipe(); p=os.fork()
+if p==0:
+    os.write(w,b\"x\"); os.read(r2,1); os.execv(\"/bin/sleep\",[\"sleep\",\"30\"])
+def n():
+    b=ctypes.create_string_buffer(112); l.shmctl(i,2,b); return struct.unpack_from(\"Q\",b,88)[0]
+os.read(r,1); a=n(); os.write(w2,b\"g\")
+for k in range(30):
+    c=n()
+    if c==1: break
+    time.sleep(0.1)
+os.kill(p,9); os.waitpid(p,0); l.shmctl(i,0,None); print(\"fork\",a,\"exec\",c)"' 'fork 2 exec 1'
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'
