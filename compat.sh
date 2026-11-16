@@ -59,7 +59,8 @@ s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(\"/tmp/sk/s\")
 c = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); c.bind(\"/tmp/sk/c\"); c.sendto(b\"x\", \"/tmp/sk/s\")
 print(s.recvfrom(10)[1])
 "' '^/tmp/sk/c'
-check proc-exe - 'sleep 30 & P=$!; readlink /proc/$P/exe; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
+# The readlink waits for the exec of sleep: right after the fork it shows the shell (a race, also on Linux).
+check proc-exe - 'sleep 30 & P=$!; for i in 1 2 3 4 5 6 7 8 9 10; do x=$(readlink /proc/$P/exe); case $x in */sleep) break;; esac; sleep 0.2; done; echo $x; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
 check trailing-slash - 'echo a > tf; test -f tf/ && echo wrong; test -d tf/ && echo wrong2; cat tf/ 2>&1 | head -1; mkdir td; test -d td/ && echo dir-ok' 'Not a directory.*dir-ok|ot a directory dir-ok'
 check root-only-calls python3 'python3 -c "
 import ctypes, os
@@ -183,6 +184,39 @@ int main(void) {
 }
 EOF
 cc -O1 regs.c -o regs && ./regs' 'regs-ok'
+# The SIGSYS of a seccomp filter of the program goes to the handler of the program (Chromium and Firefox sandboxes), with the
+# arguments of the program (not the path that the hook rewrote). Was: fastroot dropped that handler and answered ENOSYS.
+check sigsys-chain gcc 'cat > sc.c <<EOF
+#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <ucontext.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+static void h(int s, siginfo_t *si, void *u) {
+  unsigned long long *r = ((ucontext_t *)u)->uc_mcontext.regs;
+  if (si->si_syscall == 173 && si->si_errno == 5) r[0] = 42;
+  else if (si->si_syscall == 56 && si->si_errno == 6) r[0] = strcmp((char *)r[1], "/etc/os-release") ? 44 : 43;
+  else r[0] = 99;
+}
+int main(void) {
+  struct sigaction a = {0}, o; a.sa_sigaction = h; a.sa_flags = SA_SIGINFO; sigaction(SIGSYS, &a, 0); sigaction(SIGSYS, 0, &o);
+  struct sock_filter f[] = { BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 173, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 5), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 56, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 6), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW) };
+  struct sock_fprog p = {6, f};
+  prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p)) { puts("no-filter"); return 1; }
+  long x = syscall(173), y = syscall(56, AT_FDCWD, "/etc/os-release", O_RDONLY);
+  printf("chain %ld %ld %d\n", x, y, o.sa_sigaction == h);
+  return 0;
+}
+EOF
+cc -O1 sc.c -o sc && ./sc' 'chain 42 43 1'
 check posix-spawn python3 'python3 -c "import os; print(\"rc\", os.waitpid(os.posix_spawn(\"/bin/true\", [\"true\"], os.environ), 0)[1])"' 'rc 0'
 # uutils takes the tool name from AT_EXECFN in /proc/self/auxv (01509fc)
 check uutils-name - 'ls --version | head -1' '^ls \('

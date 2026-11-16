@@ -113,8 +113,10 @@ static void dbg(const char *m) { if (!getenv("FR_DEBUG")) return; size_t n = 0; 
 extern void fr_tw(const char *m, size_t n);
 extern void fr_tw(const char *m, size_t n);
 static int sys_debug;
+extern int fr_sys_chain(int sig, char *si, char *uc); /* translate.c: the SIGSYS of a filter of the program goes to its handler */
 static void on_sigsys(int sig, siginfo_t *si, void *uc_) {
   ucontext_t *uc = uc_;
+  if (fr_sys_chain(sig, (char *)si, (char *)uc_)) return;
   if (sys_debug) {
     char m[40] = "fastroot: ENOSYS for syscall "; size_t k = 29; int v = si->si_syscall; char d[12]; int dn = 0;
     do { d[dn++] = '0' + v % 10; v /= 10; } while (v);

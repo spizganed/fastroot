@@ -33,8 +33,9 @@ typedef struct { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align
 static int dbg_on, novdso;
 static const char *execfn; /* FR_EXE: AT_EXECFN */
 void fr_errlog(long nr, long res, long a0, const char *path); /* translate.c */
+int fr_sys_chain(int sig, char *si, char *uc); /* translate.c: the SIGSYS of a filter of the program goes to its handler */
 static void on_sys(int sig, char *si, char *uc) {
-  (void)sig;
+  if (fr_sys_chain(sig, si, uc)) return;
   if (dbg_on) {
     char m[40] = "launch: ENOSYS for syscall "; u64 k = 27; int v = *(int *)(si + 24); char d[12]; int dn = 0;
     do { d[dn++] = '0' + v % 10; v /= 10; } while (v);

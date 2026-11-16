@@ -108,6 +108,9 @@ fr_common:
 	ldp x12, x13, [x17, #112]
 	ldp x14, x15, [x17, #128]
 	cbnz x16, 7f
+	.globl fr_svc_hooked
+	.hidden fr_svc_hooked
+fr_svc_hooked:                  // fr_sys_chain (translate.c): a SIGSYS here gets the arguments of the program back from the frame
 	svc #0                      // the scratch of the hook is still on the stack: the arguments point into it
 7:	ldr x2, [sp, #8]           // after the call: give the stack level back (a signal during the svc must not use the stack of the call)
 	cbz x2, 6f
@@ -128,3 +131,6 @@ fr_common:
 	add sp, sp, #288
 	mov x30, x17
 	ret
+	.globl fr_common_end
+	.hidden fr_common_end
+fr_common_end:

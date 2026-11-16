@@ -20,7 +20,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   `clone` and `clone3` can start the child on a new stack: `fr_common` drops the stub frame before the svc and returns to a second stub tail that uses no stack. Was: the return address in x16 and no stack; Claude Code then read no file above 256 KB.
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps with `MAP_SHARED`; a futex in its header is the lock, a second one the wait for a change. A key is a symbolic link to the id.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro; `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh` (100 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
+- `compat.sh` (101 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
 
 ## Main flow
 
@@ -58,7 +58,7 @@ With `FR_KEXEC=1`, steps 2 and 3 change: the launcher maps the program and the l
 - **Netlink.** A fake NETLINK_ROUTE socket (a socket pair) answers link and address dumps (`getifaddrs`, node, Go): `lo` and one `wlan0` with the phone address, one route, no notifications. `write()` requests work (Firefox). The table has a lock (`docs/GAPS.md`).
 - **`chroot`** gives the process and its children a new root (`FR_ROOT`, `FR_LIBPATH`).
 - **Known break.** `clone`, `clone3` and `rt_sigreturn` through a generic wrapper such as `syscall()` break: the stub frame is on the stack.
-- **SIGSYS.** `rt_sigaction` and `rt_sigprocmask` keep the ENOSYS handler: a program must not replace or block it.
+- **SIGSYS.** `rt_sigaction` and `rt_sigprocmask` keep the ENOSYS handler: a program must not replace or block it. The action of the program goes to `prog_sys`; `fr_sys_chain` (`translate.c`) calls it for a trap of the filter of the program (data not 0). Was: the action of the program was dropped.
 - **Tested.** Syncthing, tailscaled with headscale and Tailscale SSH, PostgreSQL 18 on SysV IPC, Termux with proot-distro and Ubuntu 26.04. **Not tested:** the desktop under load, Fedora in Termux.
 
 ## Path walk and pass-through folders

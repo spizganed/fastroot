@@ -1718,10 +1718,56 @@ static void prot_exec(unsigned long a, unsigned long len, char *buf) {
   if (!any) for (int j = 0; j < NFMAP; j++) if (fmap[j].hi > a && fmap[j].lo < a + len) fmap[j].lo = fmap[j].hi = 0; /* anonymous now: forget it */
 }
 static int hook(long *r, char *scr);
+/* The SIGSYS action of the program (kernel layout: handler, flags, restorer, mask). The handler of fastroot stays installed: rt_sigaction
+   keeps the action of the program here, and fr_sys_chain calls it. Was: the action of the program was dropped (Chromium and Firefox sandboxes
+   answer their own filter in a SIGSYS handler). */
+static unsigned long prog_sys[4];
+extern char fr_common[], fr_common_end[], fr_svc_hooked[]; /* stub.S */
+extern char __ehdr_start[] __attribute__((visibility("hidden"))), __etext[] __attribute__((visibility("hidden")));
+/* A SIGSYS handler of fastroot calls this first. Returns 1 when the handler of the program took the signal. si_errno is the data of the
+   filter that trapped: the app filter of Android traps with data 0, Chromium with data 1 or more. So data 0 gets ENOSYS (the caller),
+   and other data goes to the handler of the program. A call that fastroot itself makes (its text, not fr_common) gets ENOSYS: the program
+   does not know that call. A path call that the hook rewrote (fr_svc_hooked) gets the arguments of the program back first. */
+/* A call that the hook makes itself (its text) and that the filter of the program traps gets ENOSYS. fr_hook then sees prog_traps change.
+   When the trapped call is the call of the program, fr_hook gives the stub the registers of the program back, and the stub makes the call
+   at fr_svc_hooked: the filter traps it again, and the handler of the program gets it. One slot for each thread that trapped. */
+static volatile int prog_traps;
+static struct { volatile int tid, nr; } trap_of[32];
+int fr_sys_chain(int sig, char *si, char *uc) {
+  unsigned long h = prog_sys[0], *regs = (unsigned long *)(uc + 184), pc = *(unsigned long *)(si + 16); /* uc_mcontext.regs, si_call_addr */
+  if (!*(int *)(si + 4) || h <= 1) return 0; /* data 0, or SIG_DFL or SIG_IGN */
+  if (pc >= (unsigned long)__ehdr_start && pc < (unsigned long)__etext && !(pc >= (unsigned long)fr_common && pc < (unsigned long)fr_common_end)) {
+    int tid = sc(178, 0, 0, 0, 0, 0, 0), i = 0;
+    while (i < 31 && trap_of[i].tid && trap_of[i].tid != tid) i++;
+    trap_of[i].nr = *(int *)(si + 24); trap_of[i].tid = tid; /* si_syscall; slot 31 is shared when the table is full */
+    __atomic_add_fetch(&prog_traps, 1, __ATOMIC_SEQ_CST);
+    return 0;
+  }
+  if (pc == (unsigned long)fr_svc_hooked || pc == (unsigned long)fr_svc_hooked + 4) { /* [sp] is the stub frame: x0..x15 of the program at +160 */
+    unsigned long *fr = *(unsigned long **)regs[31];
+    for (int i = 0; i < 16; i++) regs[i] = fr[20 + i];
+  }
+  if (prog_sys[1] & 4) ((void (*)(int, char *, char *))h)(sig, si, uc); /* SA_SIGINFO */
+  else ((void (*)(int))h)(sig);
+  return 1;
+}
 long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int kind, long flags); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
    return to the hook, or return on a new stack. */
+static int hook_errs(long *r, char *scr);
+/* r is the copy of x0..x15 in the stub frame; r[18 + i] is xi as the program gave it (stub.S). */
 int fr_hook(long *r, char *scr) {
+  if (prog_sys[0] <= 1) return hook_errs(r, scr);
+  int n = prog_traps, done = hook_errs(r, scr);
+  if (n == prog_traps) return done;
+  int tid = sc(178, 0, 0, 0, 0, 0, 0);
+  for (int i = 0; i < 32; i++) if (trap_of[i].tid == tid) {
+    int nr = trap_of[i].nr; trap_of[i].nr = -1;
+    if (nr == r[8]) { for (int j = 0; j < 16; j++) r[j] = r[18 + j]; return 0; }
+  }
+  return done;
+}
+static int hook_errs(long *r, char *scr) {
   if (!fr_errs) return hook(r, scr);
   long nr = r[8], a0 = nr == 29 ? r[1] : r[0]; const char *p = path_of(nr, r); /* ioctl: the request, not the fd */
   int done = hook(r, scr);
@@ -2335,9 +2381,15 @@ static int hook(long *r, char *scr) {
     r[0] = x; return 1;
   }
   /* The app filter kills a blocked call (SIGSYS); fastroot answers it with ENOSYS in a handler. A program must not replace that handler
-   * or block the signal: bash -i installs its own handler for SIGSYS (it counts as a terminating signal) and then dies. */
+   * or block the signal: bash -i installs its own handler for SIGSYS (it counts as a terminating signal) and then dies. The action of the
+   * program is kept (prog_sys) and gets the SIGSYS of its own seccomp filter (fr_sys_chain). */
   case 134: /* rt_sigaction(sig, act, oact, size) */
-    if ((r[0] & 0xffffffff) == 31 && r[1]) { if (r[2]) sc(134, 31, 0, r[2], r[3], 0, 0); r[0] = 0; return 1; }
+    if ((r[0] & 0xffffffff) == 31 && (r[1] || r[2])) { /* the action of the program goes to prog_sys; fr_sys_chain calls it */
+      unsigned long old[4] = {prog_sys[0], prog_sys[1], prog_sys[2], prog_sys[3]};
+      if (r[1]) for (int i = 0; i < 4; i++) prog_sys[i] = ((unsigned long *)r[1])[i];
+      if (r[2]) for (int i = 0; i < 4; i++) ((unsigned long *)r[2])[i] = old[i];
+      r[0] = 0; return 1;
+    }
     return 0;
   case 135: /* rt_sigprocmask(how, set, oset, size): SIG_BLOCK 0, SIG_SETMASK 2 */
     if (r[1] && r[3] == 8 && ((r[0] & 0xffffffff) == 0 || (r[0] & 0xffffffff) == 2)) {
