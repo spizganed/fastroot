@@ -30,6 +30,15 @@ check hardlink-rename - 'mkdir -p hd/bin; echo a > hf; ln hf hd/t; echo s > hd/b
 check hardlink-rename-count - 'echo a > rf; ln rf rg; echo b > rh; mv rh rg; stat -c %h rf; n=$(ls -A /.l2s | wc -l); echo old > rx; ln rx ry; echo new > rz; mv rz rx; rm ry rx rf rg; test $(ls -A /.l2s | wc -l) -le $n && echo no-leak' '^1 no-leak'
 check hardlink-dtype - 'echo a > da; ln da db; find . -maxdepth 1 -name "d?" -type f | wc -l; python3 -c "import os; print(sum(e.is_symlink() for e in os.scandir(chr(46)) if e.name in [chr(100)+chr(97), chr(100)+chr(98)]))"' '^2 0'
 check hardlink-fstat - 'echo a > fa; ln fa fb; python3 -c "import os; fd=os.open(chr(102)+chr(97),os.O_RDONLY); print(os.fstat(fd).st_nlink)"' '^2'
+# scandir: d_ino of a hard link is the inode that lstat shows. Was: the inode of the symlink on disk (Python test_os TestScandir).
+check hardlink-dino python3 'echo a > ia; ln ia ib; python3 -c "import os; print(all(e.inode() == os.lstat(e.path).st_ino for e in os.scandir(chr(46)) if e.name in (chr(105)+chr(97), chr(105)+chr(98))))"' '^True'
+# A tty ioctl on a file gives ENOTTY. Was: EACCES (SELinux), and Python get_terminal_size raised PermissionError.
+check tty-ioctl-file python3 'python3 -c "import os, sys
+try: os.get_terminal_size(1)
+except OSError as e: sys.stderr.write(str(e.errno) + chr(10))
+import termios
+try: termios.tcgetattr(1)
+except termios.error as e: sys.stderr.write(str(e.args[0]) + chr(10))" > tz; true' '^25 25'
 # 8 parallel ln of one file, 10 rounds: no ENOENT and the right count. Was: about 1 ln of 40 failed (the move to the store had no lock).
 check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
 check setuid-rules python3 'python3 -c "
@@ -63,6 +72,11 @@ print(s.recvfrom(10)[1])
 # The readlink waits for the exec of sleep: right after the fork it shows the shell (a race, also on Linux).
 check proc-exe - 'sleep 30 & P=$!; for i in 1 2 3 4 5 6 7 8 9 10; do x=$(readlink /proc/$P/exe); case $x in */sleep) break;; esac; sleep 0.2; done; echo $x; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
 check trailing-slash - 'echo a > tf; test -f tf/ && echo wrong; test -d tf/ && echo wrong2; cat tf/ 2>&1 | head -1; mkdir td; test -d td/ && echo dir-ok' 'Not a directory.*dir-ok|ot a directory dir-ok'
+# open of "name/" with O_CREAT gives EISDIR and makes no file; O_TRUNC of "file/" keeps the data. Was: a file "name"; an empty file.
+check trailing-slash-open python3 'echo keep > tk; python3 -c "import os
+for p, f in ((\"tn/\", os.O_CREAT | os.O_WRONLY), (\"tq/x/\", os.O_CREAT | os.O_WRONLY), (\"tk/\", os.O_WRONLY | os.O_TRUNC)):
+    try: os.open(p, f, 0o644); print(\"opened\", end=\" \")
+    except OSError as e: print(e.errno, end=\" \")"; ls tn 2>&1 | grep -c "No such"; cat tk' '^21 2 20 1 keep'
 check root-only-calls python3 'python3 -c "
 import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)
@@ -80,6 +94,10 @@ print(os.geteuid())
 "' '^1000'
 check dev-listing - 'ls /dev | grep -cx -e null -e zero -e shm -e fd' '^4'
 check mounts-small - 'wc -l < /proc/self/mountinfo; wc -l < /proc/mounts; df / 2>&1 | tail -1 | cut -c1-20' '^6 6'
+# A fake /proc file (maps, status) of a process with a closed stdin is fd 0. Was: the memfd stayed on fd 0 and the real file opened.
+check proc-fake-fd0 python3 'exec 0<&-; python3 -c "import os
+try: os.fstat(0); print(\"open\")
+except OSError as e: print(\"closed\", e.errno)"; grep ^Uid: /proc/self/status | cut -f2' '^closed 9 0'
 check ld-library-path gcc 'mkdir -p ll; echo "int zzq(void){return 7;}" > zz.c; gcc -shared -fPIC zz.c -o ll/libzzq.so; echo "int zzq(void); int main(void){return zzq() == 7 ? 0 : 1;}" > ldt.c; gcc ldt.c -o ldt -Lll -lzzq; ./ldt 2>&1 | head -1 | cut -c1-30; LD_LIBRARY_PATH=$PWD/ll ./ldt && echo lp-ok' 'lp-ok'
 check ld-library-path-child gcc 'LD_LIBRARY_PATH=/x/y sh -c "bash -c \"printenv LD_LIBRARY_PATH\""' '^/x/y'
 check ld-preload - 'mkdir -p ll; cp /usr/lib/aarch64-linux-gnu/libz.so.1 ll/libzz.so; LD_PRELOAD=$PWD/ll/libzz.so /bin/true 2>&1; LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libm.so.6 /bin/true 2>&1; echo pre-ok' '^pre-ok'

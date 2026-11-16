@@ -1199,13 +1199,15 @@ static long fake_request(int i, const unsigned char *req, long n, unsigned char 
 // Called with x0..x15 of the site in r and 16 KiB of scratch. Returns 1 when the call is done (the result is in r[0]), 0 to run the svc.
 /* /proc/<pid>/cmdline of a process that fastroot started shows "launch ld.so --library-path ... --preload ... --argv0 A prog args"
    or "launch --static prog A args". ps, pgrep -f and pkill -f must see "A args", as the kernel shows them without fastroot.
-   The open gets a memfd with that text. Returns the fd, or 0 when the file is not such a cmdline (the open runs as it is). */
+   The open gets a memfd with that text. Returns the fd, or NOFAKE when the file is not such a cmdline. */
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 static void put_dec(char *m, long *k, uint32_t v) { char d[12]; int n = 0; do { d[n++] = '0' + v % 10; v /= 10; } while (v); while (n) m[(*k)++] = d[--n]; }
 /* The /proc files that show fastroot: cmdline (the launcher and the loader), maps (the root prefix), environ (the FR_ variables),
    status of this process (the real ids), auxv of this process (the kernel shows the auxv of the launcher: AT_EXECFN is the
    launcher path, and uutils coreutils 0.7 takes its tool name from it: "unknown program 'libfastroot-launch'"). An open of one
-   gets a memfd with what Linux would show. Returns the fd, or 0 when the file is none of them (the open runs as it is). */
+   gets a memfd with what Linux would show. Returns the fd, or NOFAKE when the file is none of them (the open runs as it is).
+   The memfd can be fd 0 (a closed stdin). Was: 0 meant "none": the memfd stayed open on fd 0 and the open ran again. */
+#define NOFAKE (1L << 40)
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status, 5 auxv */
   const char *q;
@@ -1213,14 +1215,14 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     q = p + 6;
     if (streq(q, "mounts") || streq(q, "mountinfo")) self = 1;
     else if (pre(q, "self/")) { q += 5; self = 1; } else if (pre(q, "thread-self/")) { q += 12; self = 1; }
-    else { const char *d = q; long v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (q == d || *q++ != '/') return 0;
+    else { const char *d = q; long v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (q == d || *q++ != '/') return NOFAKE;
            self = v == sc(172, 0, 0, 0, 0, 0, 0);
-           if (pre(q, "task/")) { q += 5; d = q; while (*q >= '0' && *q <= '9') q++; if (q == d || *q++ != '/') return 0; } }
+           if (pre(q, "task/")) { q += 5; d = q; while (*q >= '0' && *q <= '9') q++; if (q == d || *q++ != '/') return NOFAKE; } }
   } else {
-    if (dfd == AT_FDCWD) return 0;
+    if (dfd == AT_FDCWD) return NOFAKE;
     char ln[32]; fdlink(ln, dfd);
     long m = sc(78, AT_FDCWD, (long)ln, (long)lnk, 64, 0, 0);
-    if (m < 7 || !pre(lnk, "/proc/")) return 0;
+    if (m < 7 || !pre(lnk, "/proc/")) return NOFAKE;
     lnk[m] = 0; const char *t = lnk + 6; long v = 0; while (*t >= '0' && *t <= '9') v = v * 10 + (*t++ - '0');
     self = v == sc(172, 0, 0, 0, 0, 0, 0);
     q = p;
@@ -1228,7 +1230,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   if (streq(q, "cmdline")) kind = 1; else if (streq(q, "maps")) kind = 2; else if (streq(q, "environ")) kind = 3; else if (streq(q, "status") && self) kind = 4;
   else if (streq(q, "auxv") && self && (fr_auxv || fr_exe[0])) kind = 5;
   else if (streq(q, "mounts")) kind = 6; else if (streq(q, "mountinfo")) kind = 7;
-  if (!kind) return 0;
+  if (!kind) return NOFAKE;
   if (kind >= 6) { /* the mount table of the phone (177 lines) means nothing here: the Linux system has its own small one */
     static const char *const mt[] = {"rootfs / rootfs rw 0 0", "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0", "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0",
       "tmpfs /dev tmpfs rw,nosuid,relatime,mode=755 0 0", "devpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620,ptmxmode=000 0 0", "tmpfs /dev/shm tmpfs rw,nosuid,nodev,relatime 0 0", 0};
@@ -1237,7 +1239,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     const char *const *L = kind == 7 ? mi : mt; long t = 0;
     for (int i = 0; L[i]; i++) { long l = slen(L[i]); mcopy(lnk + t, L[i], l); t += l; lnk[t++] = '\n'; }
     long mf2 = sc(279, (long)"mounts", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
-    if (mf2 < 0) return 0;
+    if (mf2 < 0) return NOFAKE;
     sc(64, mf2, (long)lnk, t, 0, 0, 0); sc(62, mf2, 0, 0, 0, 0, 0);
     return mf2;
   }
@@ -1245,7 +1247,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   if (fd < 0) return fd;
   unsigned long cap = 256 << 10;
   long m = sc(222, 0, cap, 3, 0x22, -1, 0);
-  if (m < 0 && m > -4096) { sc(57, fd, 0, 0, 0, 0, 0); return 0; }
+  if (m < 0 && m > -4096) { sc(57, fd, 0, 0, 0, 0, 0); return NOFAKE; }
   long n = 0, k;
   for (;;) {                                                       /* the whole file; a big maps grows the buffer */
     if ((unsigned long)n == cap) { if (cap >= (16UL << 20)) break; long m2 = sc(216, m, cap, cap * 2, 1 /* MREMAP_MAYMOVE */, 0, 0); if (m2 < 0 && m2 > -4096) break; m = m2; cap *= 2; }
@@ -1320,7 +1322,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     if (mf >= 0) sc(64, mf, m, w, 0, 0, 0);
   }
   sc(215, m, cap, 0, 0, 0, 0);
-  if (mf < 0) return 0;
+  if (mf < 0) return NOFAKE;
   sc(62, mf, 0, 0, 0, 0, 0);
   return mf;
 }
@@ -1980,7 +1982,8 @@ static int hook(long *r, char *scr) {
         }
         if (d[18] == 10 /* DT_LNK */) {
           long m = sc(78, fd, (long)(d + 19), (long)lnk, PATHMAX - 1, 0, 0);
-          if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) d[18] = 8; /* DT_REG */ }
+          if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) { d[18] = 8; /* DT_REG */
+            uint64_t ls[16]; if (sc(79, fd, (long)(d + 19), (long)ls, 0, 0, 0) == 0) *(uint64_t *)d = ls[1]; } } /* d_ino as lstat shows it (Python scandir) */
         }
         off += rl;
       }
@@ -2055,7 +2058,7 @@ static int hook(long *r, char *scr) {
       const char *k = (const char *)r[1] + 14; int kind = streq(k, "shm") ? 0 : streq(k, "sem") ? 1 : streq(k, "msg") ? 2 : -1;
       if (kind >= 0) { r[0] = fr_sysv_proc(kind, r[2]); return 1; }
     }
-    if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != 0) { r[0] = e; return 1; }
+    if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != NOFAKE) { r[0] = e; return 1; }
     int ts56 = r[1] && tslash((const char *)r[1]);
     /* The folder /dev of the phone cannot be listed by an app (EACCES). A listing opens the folder dev of the Linux system instead, and
        getdents64 adds the device nodes that work (dev_entries). The nodes themselves are still the phone's. */
@@ -2065,6 +2068,17 @@ static int hook(long *r, char *scr) {
     }
     TR(1, r[0], !(r[2] & 0x8000), out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
+    if (ts56 && !(r[2] & 040000)) { /* "name/" before the open: the translation drops the slash. Was: O_CREAT made a file "name" and
+                                      O_TRUNC emptied a file, then the open gave ENOTDIR (Python shutil.copyfile to "nodir/"). */
+      uint64_t fs[16]; long n = sc(79, r[0], r[1], (long)fs, 0, 0, 0);
+      if (n == -20 || (n == 0 && (((uint32_t *)fs)[4] & 0170000) != 0040000)) { r[0] = -20; return 1; } /* ENOTDIR */
+      if (n == -2 && (r[2] & 0100)) { /* no such name and O_CREAT: Linux gives EISDIR when the folder exists, else the error of the folder */
+        const char *p = (const char *)r[1]; size_t k = slen(p); while (k > 1 && p[k - 1] == '/') k--; while (k && p[k - 1] != '/') k--;
+        if (!k) { rest[0] = '.'; rest[1] = 0; } else { if (k >= PATHMAX) { r[0] = -36; return 1; } mcopy(rest, p, k); rest[k] = 0; }
+        n = sc(79, r[0], (long)rest, (long)fs, 0, 0, 0);
+        r[0] = n < 0 ? n : (((uint32_t *)fs)[4] & 0170000) == 0040000 ? -21 /* EISDIR */ : -20; return 1;
+      }
+    }
     if ((fid[0][1] || fid[1][1]) && (r[2] & 0100) && r[1]) {       /* O_CREAT by a fake user other than root: a new file gets its owner */
       int had = sc(48, r[0], r[1], 0, 0, 0, 0) == 0;
       long fd = sc(56, r[0], r[1], r[2], r[3], 0, 0);
@@ -2288,6 +2302,11 @@ static int hook(long *r, char *scr) {
   }
   case 29: {                                                    /* ioctl: the app does not allow the termios2 calls of glibc 2.42, the old ones work */
     uint32_t cmd = (uint32_t)r[1];
+    /* A tty request on a file, a pipe or a socket: SELinux says EACCES, Linux says ENOTTY (Python get_terminal_size with stdout to a
+       file). Only when the fd is no char device: on a tty an EACCES stays. Not FIONREAD and FIONBIO: they work on other files too. */
+#define TTYERR(n) ((n) == -13 && sc(80, r[0], (long)fs29, 0, 0, 0, 0) == 0 && (((uint32_t *)fs29)[4] & 0170000) != 0020000 ? -25 : (n))
+    uint64_t fs29[16];
+    if (cmd > 0x5400 && cmd < 0x5440 && cmd != 0x541b && cmd != 0x5421) { long n = sc(29, r[0], r[1], r[2], 0, 0, 0); r[0] = TTYERR(n); return 1; }
     if (cmd == 0x40049409 || cmd == 0x4020940d) {                /* FICLONE FICLONERANGE: SELinux says EACCES; cp --reflink must see "not supported" */
       long n = sc(29, r[0], r[1], r[2], 0, 0, 0); r[0] = n == -13 ? -95 : n; return 1;
     }
@@ -2300,11 +2319,12 @@ static int hook(long *r, char *scr) {
         static const uint32_t baudx[] = {0, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000};
         uint32_t b = (sp & 0x1000) ? baudx[sp & 0xf] : (sp & 0xf) ? baud[sp & 0xf] : 0;
         *(uint32_t *)((unsigned char *)r[2] + 36) = b; *(uint32_t *)((unsigned char *)r[2] + 40) = b; }
-      r[0] = n; return 1;
+      r[0] = TTYERR(n); return 1;
     }
     if (cmd == 0x402c542b || cmd == 0x402c542c || cmd == 0x402c542d) { /* TCSETS2 TCSETSW2 TCSETSF2 -> TCSETS TCSETSW TCSETSF */
-      r[0] = sc(29, r[0], 0x5402 + (cmd - 0x402c542b), r[2], 0, 0, 0); return 1;
+      long n = sc(29, r[0], 0x5402 + (cmd - 0x402c542b), r[2], 0, 0, 0); r[0] = TTYERR(n); return 1;
     }
+#undef TTYERR
     return 0;
   }
   case 198:                                                      /* socket: a netlink route socket is faked */
