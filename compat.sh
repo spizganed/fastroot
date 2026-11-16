@@ -76,6 +76,7 @@ os.setresuid(0, 1000, 0)
 p = os.posix_spawn(\"/bin/true\", [\"true\"], os.environ, resetids=True); os.waitpid(p, 0)
 print(os.geteuid())
 "' '^1000'
+check dev-listing - 'ls /dev | grep -cx -e null -e zero -e shm -e fd' '^4'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():

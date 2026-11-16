@@ -1600,7 +1600,7 @@ static int hook(long *r, char *scr) {
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
   /* /proc/self/exe as a file (open, stat, access): the file of the program, not the launcher. readlink and execve did this already. */
   if (fr_exe[0] && (nr == 56 || nr == 79 || nr == 291 || nr == 48) && r[1]) {
-    long nofollow = nr == 56 ? r[2] & 0x20000 : nr == 79 ? r[3] & 0x100 : nr == 291 ? r[2] & 0x100 : 0;
+    long nofollow = nr == 56 ? r[2] & 0x8000 : nr == 79 ? r[3] & 0x100 : nr == 291 ? r[2] & 0x100 : 0;
     if (!nofollow && self_exe((const char *)r[1])) r[1] = (long)fr_exe;
   }
   switch (nr) {
@@ -1752,6 +1752,33 @@ static int hook(long *r, char *scr) {
       }
       if (n == 0 && total > 0) again = 1; /* the buffer held only ".l2s": 0 would mean the end of the listing */
     }
+    { /* the folder dev of the Linux system, opened for /dev: after its own entries, the device nodes of the phone that work */
+      static unsigned char dev_done[1024]; static uint64_t ddev, dino; static int dknown;
+      if (fd >= 0 && fd < 1024) {
+        if (n > 0) dev_done[fd] = 0;
+        else if (n == 0 && !dev_done[fd] && r[2] >= 1024 && fr_rootlen + 5 < PATHMAX) {
+          if (!dknown) { mcopy(out, fr_root, fr_rootlen); mcopy(out + fr_rootlen, "/dev", 5); uint64_t ds[16]; if (sc(79, AT_FDCWD, (long)out, (long)ds, 0, 0, 0) == 0) { ddev = ds[0]; dino = ds[1]; dknown = 1; } else dknown = -1; }
+          uint64_t fs[16];
+          if (dknown == 1 && sc(80, fd, (long)fs, 0, 0, 0, 0) == 0 && fs[0] == ddev && fs[1] == dino) {
+            static const char *const nm[] = {"null", "zero", "full", "random", "urandom", "tty", "ptmx", "shm", "fd", "stdin", "stdout", "stderr", 0};
+            static const unsigned char ty[] = {2, 2, 2, 2, 2, 2, 2, 4, 10, 10, 10, 10};
+            long off = 0;
+            for (int i = 0; nm[i]; i++) {
+              int bound = 0; /* a bind (shm, fd, stdin ...) has its own placeholder in the folder: no second entry */
+              for (int b = 0; b < fr_nbind; b++) if (pre(fr_bind_v[b], "/dev/") && streq(fr_bind_v[b] + 5, nm[i])) bound = 1;
+              if (bound) continue;
+              long l = slen(nm[i]), rl = (19 + l + 1 + 7) & ~7L;
+              unsigned char *d = (unsigned char *)r[1] + off;
+              *(uint64_t *)d = 0x7000 + i; *(uint64_t *)(d + 8) = off + rl; *(uint16_t *)(d + 16) = (uint16_t)rl; d[18] = ty[i];
+              mcopy((char *)d + 19, nm[i], l + 1);
+              for (long z = 19 + l + 1; z < rl; z++) d[z] = 0;
+              off += rl;
+            }
+            n = off; dev_done[fd] = 1;
+          }
+        }
+      }
+    }
     if (!fr_nbind || fd < 0 || fd >= 1024) { r[0] = n; return 1; }
     if (n != 0) { if (n > 0) dents_done[fd] = 0; r[0] = n; return 1; }
     if (dents_done[fd]) { r[0] = 0; return 1; }
@@ -1796,6 +1823,12 @@ static int hook(long *r, char *scr) {
     }
     if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != 0) { r[0] = e; return 1; }
     int ts56 = r[1] && tslash((const char *)r[1]);
+    /* The folder /dev of the phone cannot be listed by an app (EACCES). A listing opens the folder dev of the Linux system instead, and
+       getdents64 adds the device nodes that work (dev_entries). The nodes themselves are still the phone's. */
+    if (r[1] && (r[2] & 040000) && fr_rootlen + 5 < PATHMAX && (streq((const char *)r[1], "/dev") || streq((const char *)r[1], "/dev/"))) {
+      mcopy(out, fr_root, fr_rootlen); mcopy(out + fr_rootlen, "/dev", 5); r[1] = (long)out;
+      r[0] = sc(56, AT_FDCWD, r[1], r[2], r[3], 0, 0); return 1;
+    }
     TR(1, r[0], !(r[2] & 0x8000), out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     if ((fid[0][1] || fid[1][1]) && (r[2] & 0100) && r[1]) {       /* O_CREAT by a fake user other than root: a new file gets its owner */
@@ -1805,7 +1838,7 @@ static int hook(long *r, char *scr) {
       r[0] = fd; return 1;
     }
     r[0] = run_root(56, r, rest, lnk);
-    if (r[0] >= 0 && ts56 && !(r[2] & 0200000)) { /* "file/": not a folder */
+    if (r[0] >= 0 && ts56 && !(r[2] & 040000)) { /* "file/": not a folder */
       uint64_t fs[16];
       if (sc(80, r[0], (long)fs, 0, 0, 0, 0) == 0 && (((uint32_t *)fs)[4] & 0170000) != 0040000) { sc(57, r[0], 0, 0, 0, 0, 0); r[0] = -20; } /* ENOTDIR */
     }
