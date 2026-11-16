@@ -1477,6 +1477,39 @@ static int send_xlate(long nr, long *r, char *out, char *out2, char *rest, char 
   if (fdc >= 0) { r[0] = sc(211, r[0], (long)m2, r[2], 0, 0, 0); sc(57, fdc, 0, 0, 0, 0, 0); return 1; }
   r[1] = (long)m2; return 0;
 }
+/* readlink of /proc/<pid>/exe of ANOTHER process: the kernel names the launcher. The program of that process is the FR_EXE of its environment
+   (same uid, readable). Returns the length of the path put into [dst], or 0 when [p] is no such link or the process has no FR_EXE.
+   [chunk]: PATHMAX bytes of scratch. */
+static long other_exe(const char *p, char *dst, char *chunk) {
+  if (!pre(p, "/proc/")) return 0;
+  const char *q = p + 6; long pid = 0;
+  while (*q >= '0' && *q <= '9') pid = pid * 10 + (*q++ - '0');
+  if (q == p + 6 || !pid || !pre(q, "/exe") || q[4]) return 0;
+  char env[40] = "/proc/"; size_t k = 6; char d[12]; int dn = 0; long v = pid;
+  do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+  while (dn) env[k++] = d[--dn];
+  mcopy(env + k, "/environ", 9);
+  long fd = sc(56, AT_FDCWD, (long)env, 0x80000, 0, 0, 0);
+  if (fd < 0) return 0;
+  long found = 0, carry = 0, off = 0;
+  for (int it = 0; it < 512 && !found; it++) { /* up to 2 MB of environment */
+    long n = sc(67, fd, (long)(chunk + carry), PATHMAX - 1 - carry, off, 0, 0); /* pread64 */
+    if (n <= 0) break;
+    long tot = carry + n; chunk[tot] = 0;
+    for (long i = 0; i + 7 < tot && !found; i++) {
+      if ((i == 0 ? off == 0 : chunk[i - 1] == 0) && pre(chunk + i, "FR_EXE=")) {
+        long l = slen(chunk + i + 7);
+        if (i + 7 + l < tot && l < 1024) { mcopy(dst, chunk + i + 7, l + 1); found = l; }
+      }
+    }
+    if (found) break;
+    off += n;
+    carry = tot > 8 ? 8 : tot; /* the tail can hold the start of the name */
+    for (long i = 0; i < carry; i++) chunk[i] = chunk[tot - carry + i];
+  }
+  sc(57, fd, 0, 0, 0, 0, 0);
+  return found;
+}
 /* The name of the peer that a call returned (a sockaddr_un in [sa], the length in [lp]): the root and the bind folders go, as in getsockname. */
 static void peer_fix(char *sa, int *lp) {
   if (sa && lp && *lp > 3 && *(uint16_t *)sa == 1 && sa[2] == '/') {
@@ -1519,6 +1552,11 @@ static int hook(long *r, char *scr) {
   }
 #define TR(pi, dfd, follow, buf) do { if (r[pi]) { e = resolve(dfd, (const char *)r[pi], follow, buf, rest, lnk); \
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
+  /* /proc/self/exe as a file (open, stat, access): the file of the program, not the launcher. readlink and execve did this already. */
+  if (fr_exe[0] && (nr == 56 || nr == 79 || nr == 291 || nr == 48) && r[1]) {
+    long nofollow = nr == 56 ? r[2] & 0x20000 : nr == 79 ? r[3] & 0x100 : nr == 291 ? r[2] & 0x100 : 0;
+    if (!nofollow && self_exe((const char *)r[1])) r[1] = (long)fr_exe;
+  }
   switch (nr) {
   case 93: case 94:                                              /* exit exit_group: SEM_UNDO, and the trace */
     if (nr == 94) fr_sysv_exit();
@@ -1853,6 +1891,8 @@ static int hook(long *r, char *scr) {
       long n = slen(fr_exe); if (n > r[3]) n = r[3];
       mcopy((char *)r[2], fr_exe, n); r[0] = n; return 1;
     }
+    { long el = r[1] ? other_exe((const char *)r[1], out2, rest) : 0; /* the program of another process */
+      if (el > 0) { if (el > r[3]) el = r[3]; mcopy((char *)r[2], out2, el); r[0] = el; return 1; } }
     TR(1, r[0], 0, out);
     if (r[3] > 0 && r[3] < PATHMAX) { /* a small buffer: strip the root from all of the link, then cut it */
       long n = sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0);

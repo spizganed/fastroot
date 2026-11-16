@@ -59,6 +59,7 @@ s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(\"/tmp/sk/s\")
 c = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); c.bind(\"/tmp/sk/c\"); c.sendto(b\"x\", \"/tmp/sk/s\")
 print(s.recvfrom(10)[1])
 "' '^/tmp/sk/c'
+check proc-exe - 'sleep 30 & P=$!; readlink /proc/$P/exe; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():
