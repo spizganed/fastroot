@@ -41,29 +41,50 @@ char fr_switch; /* 1: fr_hook runs on a stack of its own for each thread (Go, Bu
 #define STKSZ (64UL << 10)
 static struct { unsigned long key, top[NLVL]; int depth; } fr_stk[NSTK];
 typedef struct { unsigned long sp; int *depth; } stkres;
+static int tid_alive(unsigned long tid);
+/* The entries that own stacks. A new thread that finds no stack in its own entry takes the stacks of an entry whose thread is gone (a
+   finished spawn) instead of mapping new ones: 64 KB of address space for each spawn stayed in the parent until the table was full
+   (Bun and Go spawn with a vfork child that has an id of its own). A thread is gone when /proc/<tid> does not exist: a tgkill needs
+   the group of the tid. */
+#define RESERVED (~0UL)
+static int fr_alloc[NSTK]; static int fr_nalloc;
+static void stacks_from_dead(int dst) {
+  int n = __atomic_load_n(&fr_nalloc, __ATOMIC_ACQUIRE);
+  for (int a = 0; a < n && a < NSTK; a++) {
+    int src = fr_alloc[a];
+    if (src == dst) continue;
+    unsigned long old = __atomic_load_n(&fr_stk[src].key, __ATOMIC_ACQUIRE);
+    if (!old || old == RESERVED || !fr_stk[src].top[0] || tid_alive(old - 1)) continue;
+    if (!__atomic_compare_exchange_n(&fr_stk[src].key, &old, RESERVED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+    for (int l = 0; l < NLVL; l++) { fr_stk[dst].top[l] = fr_stk[src].top[l]; fr_stk[src].top[l] = 0; }
+    fr_alloc[a] = dst;                      /* the entry list follows the stacks */
+    __atomic_store_n(&fr_stk[src].key, 0, __ATOMIC_RELEASE);
+    return;
+  }
+}
 stkres fr_stack_for(unsigned long unused) {
   (void)unused;
   unsigned long tid = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0), k = tid + 1, h = tid * 2654435761UL;
-  int slot = -1;
+  int slot = -1, fresh = 0;
   for (int pass = 0; pass < 2 && slot < 0; pass++) {
     for (int n = 0; n < 64; n++) {
       unsigned long i = (h + n) % NSTK, *kp = &fr_stk[i].key, cur = __atomic_load_n(kp, __ATOMIC_ACQUIRE);
       if (cur == k) { slot = (int)i; break; }
       if (cur) continue;
       if (!__atomic_compare_exchange_n(kp, &cur, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { if (cur == k) { slot = (int)i; break; } continue; }
-      slot = (int)i; break;
+      slot = (int)i; fresh = 1; break;
     }
     if (slot >= 0 || pass) break;
-    /* no free entry in the probe run: reuse one whose thread is gone (tgkill of an id that does not exist: ESRCH) */
-    long pid = sc(172, 0, 0, 0, 0, 0, 0);
+    /* no free entry in the probe run: reuse one whose thread is gone */
     for (int n = 0; n < 64; n++) {
-      unsigned long i = (h + n) % NSTK, old = fr_stk[i].key;
-      if (old && sc(131, pid, (long)(old - 1), 0, 0, 0, 0) == -3 /* ESRCH */ && __atomic_compare_exchange_n(&fr_stk[i].key, &old, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      unsigned long i = (h + n) % NSTK, old = __atomic_load_n(&fr_stk[i].key, __ATOMIC_ACQUIRE);
+      if (old && old != RESERVED && !tid_alive(old - 1) && __atomic_compare_exchange_n(&fr_stk[i].key, &old, k, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&fr_stk[i].depth, 0, __ATOMIC_RELEASE); /* the stacks stay: their owner is gone */
         slot = (int)i; break;
       }
     }
   }
+  if (fresh && !fr_stk[slot].top[0]) stacks_from_dead(slot);
   if (slot < 0) { sc(94, 127, 0, 0, 0, 0, 0); }
   /* The depth first, then the stack: a signal that comes while the stack is made takes the next level. */
   int d = __atomic_fetch_add(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL);
@@ -72,6 +93,7 @@ stkres fr_stack_for(unsigned long unused) {
     long m = sc(222, 0, STKSZ, 3, 0x22, -1, 0);
     if (m < 0 && m > -4096) sc(94, 127, 0, 0, 0, 0, 0);
     fr_stk[slot].top[d] = (unsigned long)m + STKSZ - 16;
+    if (d == 0) { int a = __atomic_fetch_add(&fr_nalloc, 1, __ATOMIC_ACQ_REL); if (a < NSTK) fr_alloc[a] = slot; }
   }
   stkres res = {fr_stk[slot].top[d], &fr_stk[slot].depth};
   return res;
@@ -975,7 +997,7 @@ static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g
 // ---- Fake netlink (NETLINK_ROUTE). Android blocks it for apps, so getifaddrs fails. A socketpair stands in: a request sent on the
 // fake socket gets its answer written into the other end. Only the dumps of links and addresses are answered: lo and one interface.
 #define MAXFAKE 32
-static struct { int fd, peer; unsigned long ino; } fake[MAXFAKE];
+static struct { int fd, peer; unsigned long ino, pino; } fake[MAXFAKE];
 static int nfake;
 static unsigned wl_ip; /* the address of the phone (network order), 0 when not known */
 
@@ -994,7 +1016,7 @@ static void fake_unlock(void) { __atomic_store_n(&fake_lk, 0, __ATOMIC_RELEASE);
 static void drop_fake(int i) {
   int n = nfake;
   if (n <= 0 || n > MAXFAKE || i < 0 || i >= n) return;
-  sc(57, fake[i].peer, 0, 0, 0, 0, 0);
+  if (ino_of(fake[i].peer) == fake[i].pino) sc(57, fake[i].peer, 0, 0, 0, 0, 0); /* not an fd that took the number later */
   fake[i] = fake[n - 1]; nfake = n - 1;
 }
 static void purge_fake(void) { /* entries whose fd was closed (or reused by another file) go, with their peer fd */
@@ -1041,6 +1063,9 @@ static unsigned char *add_addr(unsigned char *w, unsigned seq, unsigned pid, int
   put32(st, p - st); return p;
 }
 
+/* The peer end of a fake netlink socket sits in the fd table of the program. A program that closed it, and opened a file that got the same number,
+   would get the next answer in that file. The inode of the peer is checked before each write. */
+static long peer_write(int i, const void *p, long n) { return ino_of(fake[i].peer) == fake[i].pino ? sc(64, fake[i].peer, (long)p, n, 0, 0, 0) : -9; }
 static long fake_request(int i, const unsigned char *req, long n, unsigned char *out) { /* out: 2048 bytes of the scratch of the call (threads must not share it) */
   if (n < 16) return -22;
   unsigned type = req[4] | req[5] << 8, seq = req[8] | req[9] << 8 | req[10] << 16 | (unsigned)req[11] << 24;
@@ -1086,16 +1111,16 @@ static long fake_request(int i, const unsigned char *req, long n, unsigned char 
     } else { /* no such route (IPv6: the phone has no address here): the kernel answers ENETUNREACH */
       unsigned char *p = nlmsg(w, 2, 0, seq, pid, 36); put32(p, (unsigned)-101);
       for (int k = 0; k < 16; k++) p[4 + k] = req[k];
-      sc(64, fake[i].peer, (long)out, 36, 0, 0, 0);
+      peer_write(i, out, 36);
       return n;
     }
-    sc(64, fake[i].peer, (long)out, w - out, 0, 0, 0); /* one datagram for each message, like the kernel */
-    if (flags & 4) { unsigned char *p = nlmsg(out, 2, 0, seq, pid, 36); put32(p, 0); for (int k = 0; k < 16; k++) p[4 + k] = req[k]; sc(64, fake[i].peer, (long)out, 36, 0, 0, 0); }
+    peer_write(i, out, w - out); /* one datagram for each message, like the kernel */
+    if (flags & 4) { unsigned char *p = nlmsg(out, 2, 0, seq, pid, 36); put32(p, 0); for (int k = 0; k < 16; k++) p[4 + k] = req[k]; peer_write(i, out, 36); }
     return n;
   }
-  if (w != out) sc(64, fake[i].peer, (long)out, w - out, 0, 0, 0); /* the data: one datagram, like the kernel */
+  if (w != out) peer_write(i, out, w - out); /* the data: one datagram, like the kernel */
   unsigned char *d = nlmsg(out, 3, 2, seq, pid, 20); put32(d, 0);    /* NLMSG_DONE: the next datagram */
-  sc(64, fake[i].peer, (long)out, 20, 0, 0, 0);
+  peer_write(i, out, 20);
   return n;
 }
 
@@ -2091,7 +2116,7 @@ static int hook(long *r, char *scr) {
       fake_lock();
       int slot = nfake;
       if (e2 < 0 || slot < 0 || slot >= MAXFAKE) { fake_unlock(); if (e2 >= 0) { sc(57, sv[0], 0, 0, 0, 0, 0); sc(57, sv[1], 0, 0, 0, 0, 0); } r[0] = e2 < 0 ? e2 : -24; return 1; }
-      fake[slot].fd = sv[0]; fake[slot].peer = sv[1]; fake[slot].ino = ino_of(sv[0]); nfake = slot + 1;
+      fake[slot].fd = sv[0]; fake[slot].peer = sv[1]; fake[slot].ino = ino_of(sv[0]); fake[slot].pino = ino_of(sv[1]); nfake = slot + 1;
       fake_unlock();
       fr_tab[64] = 1; /* write goes through the hook from now on: Firefox writes its requests to the netlink socket */
       r[0] = sv[0]; return 1;
