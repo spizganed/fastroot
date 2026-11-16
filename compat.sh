@@ -30,7 +30,8 @@ check hardlink-rename - 'mkdir -p hd/bin; echo a > hf; ln hf hd/t; echo s > hd/b
 check hardlink-rename-count - 'echo a > rf; ln rf rg; echo b > rh; mv rh rg; stat -c %h rf; n=$(ls -A /.l2s | wc -l); echo old > rx; ln rx ry; echo new > rz; mv rz rx; rm ry rx rf rg; test $(ls -A /.l2s | wc -l) -le $n && echo no-leak' '^1 no-leak'
 check hardlink-dtype - 'echo a > da; ln da db; find . -maxdepth 1 -name "d?" -type f | wc -l; python3 -c "import os; print(sum(e.is_symlink() for e in os.scandir(chr(46)) if e.name in [chr(100)+chr(97), chr(100)+chr(98)]))"' '^2 0'
 check hardlink-fstat - 'echo a > fa; ln fa fb; python3 -c "import os; fd=os.open(chr(102)+chr(97),os.O_RDONLY); print(os.fstat(fd).st_nlink)"' '^2'
-check hardlink-parallel - 'echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i & done; wait; ls pb* | wc -l; cat pb8' '^8 a'
+# 8 parallel ln of one file, 10 rounds: no ENOENT and the right count. Was: about 1 ln of 40 failed (the move to the store had no lock).
+check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
 check setuid-rules python3 'python3 -c "
 import os
 os.setresuid(0, 0, 0)
@@ -305,6 +306,11 @@ import socket,os
 p=\"/tmp/cd$$.sock\"
 s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); s.bind(p); c=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
 c.sendto(b\"ok\",p); s.settimeout(3); print(s.recv(4).decode()); os.unlink(p)"' '^ok'
+# fchownat(fd, "", AT_EMPTY_PATH) on an O_PATH fd changes the owner, as on Linux. Was: EBADF (fsetxattr of an O_PATH fd).
+check chown-opath python3 'echo a > co; python3 -c "
+import ctypes,os
+l=ctypes.CDLL(None,use_errno=True); fd=os.open(\"co\",os.O_PATH)
+r=l.syscall(54,fd,b\"\",1000,1000,0x1000); print(r,ctypes.get_errno(),os.stat(\"co\").st_uid)"' '^0 0 1000'
 check shm-after-rmid python3 'python3 -c "
 import ctypes
 l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int]

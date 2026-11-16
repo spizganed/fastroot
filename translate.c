@@ -870,6 +870,15 @@ static void relpath(const char *linkp, const char *target, char *out) {
   size_t tl = slen(target + c);
   mcopy(out + k, target + c, tl + 1);
 }
+/* The store lock: flock of the folder /.l2s. emulate_link runs under it, so no process sees a file in the middle of its move. -1: none. */
+static long l2s_lock(void) {
+  if (!fr_rootlen) return -1;
+  char p[sizeof fr_root + 8]; mcopy(p, fr_root, fr_rootlen); mcopy(p + fr_rootlen, "/.l2s", 6);
+  long fd = sc(56, AT_FDCWD, (long)p, 0x10000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
+  if (fd == -2) { sc(34, AT_FDCWD, (long)p, 0700, 0, 0, 0); fd = sc(56, AT_FDCWD, (long)p, 0x10000 | 0x80000, 0, 0, 0); }
+  if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0);
+  return fd;
+}
 static long emulate_link(const char *oldp, const char *newp, char *rest, char *lnk) {
   long n = sc(78, AT_FDCWD, (long)oldp, (long)lnk, PATHMAX - 1, 0, 0);
   if (n > 0) { /* old is a symlink */
@@ -1928,6 +1937,12 @@ static int hook(long *r, char *scr) {
   case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
   case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
     if (r[1] && !((const char *)r[1])[0] && (r[4] & 0x1000)) { /* AT_EMPTY_PATH */
+      /* An O_PATH fd has no fsetxattr and no fchmod (EBADF): its name in /proc/self/fd leads to the file. Was: EBADF; Linux changes the owner. */
+      if (sc(25, r[0], 3, 0, 0, 0, 0) & 0x200000) { /* fcntl F_GETFL: O_PATH */
+        fdlink(out, r[0]);
+        if ((e = dac_chown(AT_FDCWD, out, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
+        r[0] = do_chown(AT_FDCWD, out, 1, r[2], r[3], out2); return 1;
+      }
       if ((e = dac_chown(r[0], 0, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
       r[0] = do_chown(r[0], 0, 1, r[2], r[3], out2); return 1;
     }
@@ -2135,12 +2150,17 @@ static int hook(long *r, char *scr) {
     TR(3, r[2], FORCE_ABS, out2);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
-    /* Another process that links the same file moves it to the store: for a moment the old name does not exist (ENOENT).
-       Wait a little and ask again; uv and pnpm link one cache file from many workers. A real ENOENT costs 0.5 ms. */
-    for (int i = 0; i < 5 && n == -2; i++) { long ts[2] = { 0, 100000 }; sc(101, (long)ts, 0, 0, 0, 0, 0); n = sc(37, r[0], r[1], r[2], r[3], r[4], 0); }
-    tnum("linkat", n);
-    if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
-      n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
+    /* Another process that links the same file moves it to the store: for a moment the old name does not exist (ENOENT), and its
+       count is not set yet. The move holds the store lock, so ENOENT asks again under that lock. uv and pnpm link one cache file
+       from many workers. Was: 5 waits of 0.1 ms; 8 parallel ln lost 1 link in 40 rounds (ENOENT). */
+    if (n == -2 || n == -13 || n == -1) {
+      long lk = l2s_lock();
+      if (n == -2) n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
+      tnum("linkat", n);
+      if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
+        n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
+      if (lk >= 0) sc(57, lk, 0, 0, 0, 0, 0);
+    }
     r[0] = n; return 1;
   }
   case 38: case 276: {                                          /* renameat renameat2: the names move */

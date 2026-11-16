@@ -20,7 +20,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   `clone` and `clone3` can start the child on a new stack: `fr_common` drops the stub frame before the svc and returns to a second stub tail that uses no stack. Was: the return address in x16 and no stack; Claude Code then read no file above 256 KB.
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps with `MAP_SHARED`; a futex in its header is the lock (it holds the pid of the owner), a second one the wait for a change. A key is a symbolic link to the id. The header page of a segment keeps the pids that attached, so a killed process leaves no attach and no lock.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro; `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh` (104 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
+- `compat.sh` (105 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
 
 ## Main flow
 
@@ -52,7 +52,7 @@ With `FR_KEXEC=1`, steps 2 and 3 change: the launcher maps the program and the l
 - **Launcher address.** python and gcc are not PIE and want 0x400000, so the launcher links at 0x1000000000.
 - **`accept`.** The app filter answers ENOSYS for `accept` (202); the hook turns it into `accept4`.
 - **O_TMPFILE.** `openat` answers EOPNOTSUPP, so Qt (KConfig, QSaveFile) uses a named temp file. Was: a dangling link from `linkat("/proc/self/fd/N")`, and Plasma lost its config.
-- **Hard links.** Each name is a relative symlink to a hidden file `/.l2s/.l2s.i<inode>`; the xattr `user.fr.nlink` keeps the count, and the last `unlink` deletes the file. A link that proot made shows the count of its name.
+- **Hard links.** Each name is a relative symlink to a hidden file `/.l2s/.l2s.i<inode>`; the xattr `user.fr.nlink` keeps the count, and the last `unlink` deletes the file. A link that proot made shows the count of its name. The move of a file to the store and its count run under one flock of `/.l2s`; a `linkat` that gets ENOENT asks again under it.
 - **`/proc`.** `cmdline`, `maps`, `environ`, `status` and `auxv` of a process are memfds with paths inside the root. `getcwd` in a bound folder shows the phone path.
 - **Binds.** A link as the last name of a bind is followed. `sem_open` links in `/dev/shm` and opens with `O_NOFOLLOW` (Python `multiprocessing`).
 - **Netlink.** A fake NETLINK_ROUTE socket (a socket pair) answers link and address dumps (`getifaddrs`, node, Go): `lo` and one `wlan0` with the phone address, one route, no notifications. `write()` requests work (Firefox). The table has a lock (`docs/GAPS.md`).

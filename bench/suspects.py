@@ -56,7 +56,7 @@ probe('setuid-getuid', lambda: sh('python3 -c "import os; os.setgid(1000); os.se
 probe('proc-status-uid', lambda: [l for l in open('/proc/self/status') if l.startswith('Uid:')][0].split()[1:3])
 probe('mknod-char', lambda: (os.mknod('nd', 0o600 | 0o020000, os.makedev(1, 3)), 'ok')[1])
 probe('mknod-fifo', lambda: (os.mknod('fi', 0o600 | 0o010000), oct(os.stat('fi').st_mode))[1])
-probe('chroot', lambda: (os.chroot(W), 'ok')[1])
+probe('chroot', lambda: sh(f'python3 -c "import os; os.chroot(\'{W}\'); print(os.listdir(\'/\')[:3])"'))  # in a child: a chroot here sent every later probe into W (ENOENT)
 probe('whoami', lambda: sh('whoami; id'))
 probe('chmod-setuid-bit', lambda: (os.chmod('f', 0o4755), oct(os.stat('f').st_mode))[1])
 
