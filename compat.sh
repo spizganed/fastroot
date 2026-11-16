@@ -157,6 +157,10 @@ check jq jq 'echo {\"a\":1} | jq .a' '^1'
 check fish fish 'fish -c "echo fish-ok"' 'fish-ok'
 check apt apt-get 'apt-get --version | head -1' 'apt'
 check gh gh 'gh --version | head -1' 'gh version'
+# FR_KEXEC=1: the launcher maps the program and its loader, the hook patches each new text. A new thread of gh started an unpatched
+# set_robust_list (the text copy merged with the hook stack, and SELinux refused R|X)
+check kexec-thread-start gh 'FR_KEXEC=1 sh -c "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do gh --version >/dev/null || exit 1; done; echo ok"' '^ok'
+check kexec-gdb gdb 'FR_KEXEC=1 sh -c "gdb -q -batch -ex run --args /bin/true" 2>&1' 'exited normally'
 check ffmpeg ffmpeg 'ffmpeg -loglevel error -f lavfi -i testsrc=d=1:s=64x64 -y o.mp4 && ls -s o.mp4' 'o.mp4'
 check vlc vlc 'vlc --version | head -1' 'VLC'
 check firefox firefox 'firefox --version' 'Firefox'

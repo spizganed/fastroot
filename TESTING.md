@@ -11,6 +11,7 @@ Find the level of your change, then run every step of that level and of the leve
 
 1. `make CC=gcc` (or the cross build) prints no warning.
 2. `sh compat.sh` inside a Linux system under fastroot. No check may go from PASS to FAIL. Compare with the output before your change.
+   Run it on both paths: the shim (default) and kexec (`FR_KEXEC=1 sh compat.sh`). A new launcher that the app does not ship yet runs with `FR_VIA=<fastroot-launch-pie>` (`docs/ARCHITECTURE.md`).
 3. The program that your change is for works (the bug is gone, or the new feature works).
 
 ### Level 2: risky changes

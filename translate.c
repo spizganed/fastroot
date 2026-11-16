@@ -22,6 +22,9 @@ char fr_env_trace[320];
 char fr_errs, fr_errs_file[300], fr_env_errs[320];
 char fr_dac; /* FR_DAC=1: the rights of fake users are checked (the system keeps the modes of its files; dac) */ /* FR_ERRS=<file>: log each call that gets ENOSYS, EPERM or EACCES */
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
+char fr_kexec; /* FR_KEXEC=1: execve runs "launch --exec <ld.so> <program>": the launcher maps both, and the hook patches each new text */
+char fr_via[300], fr_env_via[320]; /* FR_VIA: tests only. A launcher built as static-PIE that FR_LAUNCH maps (a new launcher with no APK) */
+int (*fr_exec_map)(unsigned long addr, unsigned long len, long fd, unsigned long off); /* static.c (the launcher with FR_KEXEC); 0 in the shim */
 char fr_env_binds[8192];
 #define MAXBIND 48 /* proot-distro passes about 30 binds (Termux); was 16 */
 char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/storage/emulated/0;..." : a path of the root that is a path of the phone */
@@ -633,8 +636,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     char *ev = pool; mcopy(ev, "FR_COMM=", 8); size_t k = 8; while (b[k - 8] && b[k - 8] != '/' && k < 8 + 15) { ev[k] = b[k - 8]; k++; }
     ev[k] = 0; pool += k + 1; e[ne++] = ev;
   }
-  const char *want[8] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : ""};
-  for (int k = 0; k < 8; k++) {
+  const char *want[10] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "FR_KEXEC=1" : "", fr_env_via};
+  for (int k = 0; k < 10; k++) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
@@ -742,6 +745,15 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
             e[ne++] = ev; e[ne] = 0;
           }
         }
+        if (fr_kexec && fr_launch[0]) { /* kexec: the launcher maps the program and its loader as the kernel would; no options, no shim */
+          if (!na) { a[s] = (char *)""; na = 1; } /* argv0 stays in a[s] */
+          char *t[5] = {fr_launch, fr_via, (char *)"--exec", loader, prog};
+          int via = fr_via[0] ? 1 : 0;
+          s -= 4 + via; na += 4 + via;
+          for (int k = 0, j = 0; k < 5; k++) if (k != 1 || via) a[s + j++] = t[k];
+          path = fr_launch;
+          break;
+        }
         char *argv0 = a[s] ? a[s] : (char *)"";
         a[s] = prog;
         const char *preload = fr_shim;
@@ -778,9 +790,11 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
           e[ne++] = ev; e[ne] = 0;
         }
       }
-      char *t[3] = {fr_launch, (char *)"--static", prog};
-      s -= 3; na += 3;
-      for (int k = 0; k < 3; k++) a[s + k] = t[k];
+      char *t[4] = {fr_launch, fr_via, (char *)"--static", prog};
+      int via = fr_via[0] ? 1 : 0;
+      if (s < 4) { ret = -E2BIG_; break; }
+      s -= 3 + via; na += 3 + via;
+      for (int k = 0, j = 0; k < 4; k++) if (k != 1 || via) a[s + j++] = t[k];
       path = fr_launch;
       break;
     }
@@ -1229,8 +1243,12 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     long i = 0, out = -1; const char *argv0 = 0;
 #define NEXT() do { while (i < n && b[i]) i++; i++; } while (0)
     if (fr_launch[0] && i < n && streq(b, fr_launch)) NEXT();
+    if (fr_via[0] && i < n && streq(b + i, fr_via)) NEXT();
     if (i < n && streq(b + i, "--static")) {
       NEXT(); NEXT(); out = i;
+    }
+    else if (i < n && streq(b + i, "--exec")) { /* --exec <ld.so> <program> <argv0> <args> */
+      NEXT(); NEXT(); NEXT(); out = i;
     }
     else if (i < n) {
       const char *a = b + i; size_t al = slen(a);
@@ -1648,6 +1666,57 @@ static void peer_fix(char *sa, int *lp) {
 }
 /* A path that ends with a slash names a folder. The walk drops that slash, so a call on a file would succeed (test -f file/ was true). */
 static int tslash(const char *p) { size_t n = slen(p); return n > 1 && p[n - 1] == '/'; }
+/* FR_KEXEC: the file mappings with no PROT_EXEC, so that an mprotect with PROT_EXEC on anonymous memory (a JIT: V8 changes the rights of its
+   code often) costs no read of /proc/self/maps. A ring: munmap is not followed, so an old entry costs one read of maps at most. */
+#define NFMAP 128
+static struct { unsigned long lo, hi; } fmap[NFMAP];
+static unsigned fmap_n;
+static void fmap_note(unsigned long a, unsigned long len) { unsigned i = __atomic_fetch_add(&fmap_n, 1, __ATOMIC_RELAXED) % NFMAP; fmap[i].lo = a; fmap[i].hi = a + len; }
+static int fmap_hit(unsigned long a, unsigned long len) {
+  for (int i = 0; i < NFMAP; i++) if (fmap[i].hi > a && fmap[i].lo < a + len) return 1;
+  return 0;
+}
+static unsigned long hexv(const char *b, long *i, long n) { unsigned long v = 0; for (; *i < n; (*i)++) { char c = b[*i]; if (c >= '0' && c <= '9') v = v * 16 + (unsigned long)(c - '0'); else if (c >= 'a' && c <= 'f') v = v * 16 + (unsigned long)(c - 'a' + 10); else break; } return v; }
+/* mprotect made [a, a + len) executable: patch each part that maps a file. The lines of /proc/self/maps come in pieces of [buf] (3 * PATHMAX). */
+static void prot_exec(unsigned long a, unsigned long len, char *buf) {
+  long fd = sc(56, AT_FDCWD, (long)"/proc/self/maps", 0x80000, 0, 0, 0);
+  if (fd < 0) return;
+  long have = 0, cap = 3 * PATHMAX, k;
+  int any = 0;
+  while ((k = sc(63, fd, (long)(buf + have), cap - 1 - have, 0, 0, 0)) > 0 || have) {
+    if (k > 0) have += k;
+    long e = 0; while (e < have && buf[e] != '\n') e++;
+    if (e == have && k > 0 && have < cap - 1) continue;      /* a part of a line: read more */
+    buf[e] = 0;
+    long i = 0; unsigned long lo = hexv(buf, &i, e); i++; unsigned long hi = hexv(buf, &i, e);
+    while (i < e && buf[i] == ' ') i++;
+    i += 5; while (i < e && buf[i] == ' ') i++;            /* the rights */
+    unsigned long off = hexv(buf, &i, e);
+    while (i < e && buf[i] == ' ') i++;
+    while (i < e && buf[i] != ' ') i++;                    /* the device */
+    while (i < e && buf[i] == ' ') i++;
+    unsigned long ino = 0; while (i < e && buf[i] >= '0' && buf[i] <= '9') ino = ino * 10 + (unsigned long)(buf[i++] - '0');
+    while (i < e && buf[i] == ' ') i++;
+    if (hi > a && lo < a + len && ino && i < e && buf[i] == '/' && !(e - i > 10 && pre(buf + e - 10, " (deleted)"))) {
+      long f = sc(56, AT_FDCWD, (long)(buf + i), 0x80000, 0, 0, 0);
+      if (f >= 0) {
+        kst st;
+        if (sc(80, f, (long)&st, 0, 0, 0, 0) == 0 && st.ino == ino) {
+          unsigned long s0 = lo > a ? lo : a, s1 = hi < a + len ? hi : a + len;
+          fr_exec_map(s0, s1 - s0, f, off + (s0 - lo));
+          any = 1;
+        }
+        sc(57, f, 0, 0, 0, 0, 0);
+      }
+    }
+    long rest = have - e - 1; if (rest < 0) rest = 0;
+    for (long j = 0; j < rest; j++) buf[j] = buf[e + 1 + j];
+    have = rest;
+    if (k <= 0 && !have) break;
+  }
+  sc(57, fd, 0, 0, 0, 0, 0);
+  if (!any) for (int j = 0; j < NFMAP; j++) if (fmap[j].hi > a && fmap[j].lo < a + len) fmap[j].lo = fmap[j].hi = 0; /* anonymous now: forget it */
+}
 static int hook(long *r, char *scr);
 long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int kind, long flags); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
@@ -2247,6 +2316,24 @@ static int hook(long *r, char *scr) {
       if (e2 >= 0 && (e = path_ok(AT_FDCWD, e2 == 1 ? (const char *)r[0] : out, 1, 1, out2, rest, lnk)) < 0) { r[0] = e; return 1; }
     }
     r[0] = do_execve(r, out, out2, rest, lnk); tnum("execve failed", r[0]); return 1;
+  /* FR_KEXEC: a text that the loader (or the program) maps from a file gets its sites patched after the call (static.c). stub.S sends only an
+     mmap with PROT_EXEC or of a file, and an mprotect with PROT_EXEC. A file mapping with no PROT_EXEC is noted: a later mprotect can make it
+     a text. An execute-only or shared text is not patched (the patch reads the text, and a copy of a shared page would lose the writes). */
+  case 222: {
+    if (!fr_exec_map) return 0;
+    long ad = sc(222, r[0], r[1], r[2], r[3], r[4], r[5]);
+    if (!(ad < 0 && ad > -4096) && !(r[3] & 0x20) && (int)r[4] >= 0) {
+      if (!(r[2] & 4)) fmap_note(ad, r[1]);
+      else if ((r[2] & 1) && (r[3] & 0xf) != 1) fr_exec_map(ad, r[1], (int)r[4], r[5]);
+    }
+    r[0] = ad; return 1;
+  }
+  case 226: {
+    if (!fr_exec_map) return 0;
+    long x = sc(226, r[0], r[1], r[2], 0, 0, 0);
+    if (!x && (r[2] & 5) == 5 && fmap_hit(r[0], r[1])) prot_exec(r[0], r[1], out);
+    r[0] = x; return 1;
+  }
   /* The app filter kills a blocked call (SIGSYS); fastroot answers it with ENOSYS in a handler. A program must not replace that handler
    * or block the signal: bash -i installs its own handler for SIGSYS (it counts as a terminating signal) and then dies. */
   case 134: /* rt_sigaction(sig, act, oact, size) */

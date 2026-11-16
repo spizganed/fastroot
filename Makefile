@@ -17,6 +17,11 @@ libfastroot.so: patch.c stub.S scan.h pathnr.h translate.o sysv.o
 fastroot-launch: launch.c static.c translate.c sysv.c stub.S sys.h scan.h pathnr.h
 	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-z,max-page-size=16384 -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c static.c translate.c sysv.c stub.S
 
+# Tests only: the same launcher as a static-PIE. The launcher of the app maps it as its loader (FR_VIA), so a new launcher runs with no APK.
+LAUNCH_FLAGS = -O2 -Wall -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-z,max-page-size=16384
+fastroot-launch-pie: launch.c static.c translate.c sysv.c stub.S sys.h scan.h pathnr.h
+	$(CC) $(LAUNCH_FLAGS) -fPIE -static-pie -DFR_PIE -o $@ launch.c static.c translate.c sysv.c stub.S
+
 # Small programs that print what fastroot shows them (debug/README.md). They are not the test suite: that is compat.sh.
 PROBES = debug/scan debug/paths debug/links debug/exe debug/exec debug/pty debug/ifaddrs debug/seccomp
 debug: $(PROBES) debug/static
@@ -32,7 +37,7 @@ test:
 	@echo "Run sh compat.sh inside a Linux system under fastroot. See TESTING.md."
 
 clean:
-	rm -f libfastroot.so fastroot-launch translate.o sysv.o $(PROBES) debug/static
+	rm -f libfastroot.so fastroot-launch fastroot-launch-pie translate.o sysv.o $(PROBES) debug/static
 
 # The MeowTTY app ships the shim and the launcher as native libraries (Android runs files only from there).
 JNI ?= ../../app/src/main/jniLibs/arm64-v8a
