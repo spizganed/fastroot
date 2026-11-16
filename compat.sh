@@ -70,6 +70,12 @@ check walk-missing - 'echo a > wf; cat nowhere/../wf 2>&1' 'No such file'
 check walk-file - 'echo a > wf; cat wf/../wf 2>&1' 'Not a directory'
 check walk-ok - 'echo a > wf; mkdir wd; cat wd/../wf; test -f /usr/../etc/hostname && echo yes' '^a yes'
 check openat2-noresolve gcc 'printf "#include <unistd.h>\n#include <fcntl.h>\n#include <stdint.h>\n#include <sys/syscall.h>\nstruct h { uint64_t f, m, r; };\nint main(){ struct h h = {0, 0, 4}; long fd = syscall(437, AT_FDCWD, \"/etc/os-release\", &h, sizeof h); printf(\"%%s\\n\", fd >= 0 ? \"openat2-ok\" : \"openat2-fail\"); return 0; }\n" > o2.c; sed -i "1i #include <stdio.h>" o2.c; gcc o2.c -o o2 && ./o2' 'openat2-ok'
+check vfork-ids python3 'python3 -c "
+import os
+os.setresuid(0, 1000, 0)
+p = os.posix_spawn(\"/bin/true\", [\"true\"], os.environ, resetids=True); os.waitpid(p, 0)
+print(os.geteuid())
+"' '^1000'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():

@@ -80,11 +80,48 @@ static void stack_reset(void) {
   unsigned long tid = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0), k = tid + 1, h = tid * 2654435761UL;
   for (int n = 0; n < 64; n++) { unsigned long i = (h + n) % NSTK; if (fr_stk[i].key == k) { __atomic_store_n(&fr_stk[i].depth, 0, __ATOMIC_RELEASE); return; } if (!fr_stk[i].key) return; }
 }
-static uint32_t fid[2][3]; /* the fake ids: [uid, gid][real, effective, saved] */
+static uint32_t gfid[2][3]; /* the fake ids of the process that owns this memory: [uid, gid][real, effective, saved] */
 /* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Was: a new program was root again
    (pg_createcluster sets the uid of postgres, then initdb said "cannot be run as root"). */
 #define NGRP 64
-static uint32_t fgrp[NGRP]; static int nfgrp; static char fkeepcaps; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
+static uint32_t gfgrp[NGRP]; static int gnfgrp; static char fkeepcaps; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
+/* The ids belong to a process, not to a memory. A vfork child shares the memory of its parent: glibc posix_spawn (resetids) and Go
+   (SysProcAttr.Credential) set ids in that child, and the parent got them (os.setresuid then posix_spawn(resetids): the parent was
+   changed). The globals above are the ids of the process that wrote first (fr_ids_tgid). A write by another process (a vfork child, or
+   a fork child with a stale value) goes to a record of its own, found by its pid. A read looks there only once such a record exists
+   (fr_ids_multi), so a process with no vfork child pays nothing. A record of a pid that is gone is reused. */
+typedef struct { long pid; uint32_t id[2][3]; uint32_t g[NGRP]; int ng; } idrec;
+#define NIDREC 32
+static idrec fr_idtab[NIDREC];
+static long fr_ids_tgid; static char fr_ids_multi;
+static int tid_alive(unsigned long tid);
+static idrec *id_record(int create) {
+  long me = sc(172, 0, 0, 0, 0, 0, 0); /* getpid */
+  if (me == fr_ids_tgid) return 0;
+  idrec *free_rec = 0;
+  for (int i = 0; i < NIDREC; i++) {
+    if (fr_idtab[i].pid == me) return &fr_idtab[i];
+    if (!free_rec && (!fr_idtab[i].pid || !tid_alive((unsigned long)fr_idtab[i].pid))) free_rec = &fr_idtab[i];
+  }
+  if (!create) return 0;
+  if (!free_rec) return 0; /* the table is full of live processes: the shared ids, as before */
+  free_rec->pid = me; free_rec->ng = gnfgrp;
+  for (int i = 0; i < 6; i++) free_rec->id[i / 3][i % 3] = gfid[i / 3][i % 3];
+  for (int i = 0; i < gnfgrp; i++) free_rec->g[i] = gfgrp[i];
+  return free_rec;
+}
+static uint32_t (*idp(void))[3] { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->id : gfid; }
+static uint32_t *grpp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->g : gfgrp; }
+static int *ngp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? &r->ng : &gnfgrp; }
+/* Before a write of the ids: a process that is not the owner of the globals gets its own record. */
+static void ids_prepare(void) {
+  long me = sc(172, 0, 0, 0, 0, 0, 0);
+  if (!fr_ids_tgid) { fr_ids_tgid = me; return; }
+  if (me != fr_ids_tgid) { fr_ids_multi = 1; id_record(1); }
+}
+#define fid idp()
+#define fgrp grpp()
+#define nfgrp (*ngp())
 void fr_ids_init(const char *v) { /* after the 6 ids: the groups */
   for (int i = 0; i < 6 + NGRP && v && *v; i++) {
     uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0');
@@ -1628,6 +1665,7 @@ static int hook(long *r, char *scr) {
     r[0] = nfgrp; return 1;
   }
   case 159: {                                                    /* setgroups(size, list): kept for this process and its programs */
+    ids_prepare();
     long n = r[0] & 0xffffffff;
     if (n > NGRP) { r[0] = -22; return 1; }
     for (long i = 0; i < n; i++) fgrp[i] = ((uint32_t *)r[1])[i];
@@ -1645,12 +1683,14 @@ static int hook(long *r, char *scr) {
     if (fid[0][1] == 0 || id == fid[k][0] || id == fid[k][1] || id == fid[k][2]) fsid[k] = id;
     r[0] = old; return 1; }
   case 146: case 144: {                                         /* setuid setgid */
+    ids_prepare();
     int k = nr == 144; uint32_t id = r[0] & 0xffffffff;
     if (fid[0][1] == 0) fid[k][0] = fid[k][1] = fid[k][2] = id;
     else if (id == fid[k][0] || id == fid[k][2]) fid[k][1] = id;
     else { r[0] = -1; return 1; }                               /* EPERM */
     r[0] = 0; return 1; }
   case 145: case 143: {                                         /* setreuid setregid */
+    ids_prepare();
     int k = nr == 143; uint32_t re = r[0] & 0xffffffff, ee = r[1] & 0xffffffff, *f = fid[k];
     if (fid[0][1] != 0) {
       if (re != 0xffffffff && re != f[0] && re != f[1]) { r[0] = -1; return 1; }
@@ -1661,6 +1701,7 @@ static int hook(long *r, char *scr) {
     if (ee != 0xffffffff) f[1] = ee;
     r[0] = 0; return 1; }
   case 147: case 149: {                                         /* setresuid setresgid */
+    ids_prepare();
     int k = nr == 149; uint32_t *f = fid[k];
     if (fid[0][1] != 0) for (int i = 0; i < 3; i++) { uint32_t v = r[i] & 0xffffffff; if (v != 0xffffffff && v != f[0] && v != f[1] && v != f[2]) { r[0] = -1; return 1; } }
     for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) f[i] = r[i] & 0xffffffff;
