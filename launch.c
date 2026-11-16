@@ -176,7 +176,7 @@ void start_c(u64 *sp) {
     pargc = argc - i; pargv = argv + i;
   } else { prog = argv[1]; pargc = argc - 1; pargv = argv + 1; }
   int engine = loader || prog != argv[1]; /* the launcher holds the hook: a static program, or kexec */
-  if (engine) fr_static_setup(envp, kexec);
+  if (engine) { fr_static_setup(envp, kexec); fr_switch = !fr_errs || genv(envp, "FR_SWITCH="); } /* the hook on a stack of its own (translate.c) */
   { /* the name of the process: FR_COMM (the file of execve, translate.c), else the last part of FR_EXE */
     const char *cm = genv(envp, "FR_COMM="), *ex = genv(envp, "FR_EXE=");
     execfn = ex;

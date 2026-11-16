@@ -33,7 +33,10 @@ long fr_uid; /* the real uid of the app: the root sees it as 0 */
 
 unsigned long fr_pg = 4096; /* the page size: read from the kernel at start (16 KB on some phones) */
 uint8_t fr_tab[512]; /* fr_tab[nr] = 1: the syscall is handled by fr_hook (stub.S reads it) */
-char fr_switch; /* 1: fr_hook runs on a stack of its own for each thread (Go, Bun: small stacks) */
+/* 1: fr_hook runs on a stack of its own for each thread. On by default: the hook needs about 17 KB, and a signal handler on a
+   sigaltstack of 16 KB, a Go or Bun thread and other small stacks overflowed (SIGSEGV). Off with FR_ERRS (the hook then runs every call,
+   also the calls that wait), except for Go and Bun. Cost: one gettid for each hooked call (+5 % on a loop of stat). Was: Go and Bun only. */
+char fr_switch;
 // The key is the thread id (gettid). Go on arm64 gives a new thread no thread pointer of its own: tpidr_el0 is the same for all.
 // A vfork child has an id of its own too; its entry stays until the table is full, then the entries of threads that are gone are reused.
 // A signal handler can run a hooked call while the thread is inside the hook (Go preempts with a signal; its handler runs on another stack).
@@ -87,14 +90,17 @@ stkres fr_stack_for(unsigned long unused) {
       }
     }
   }
+  /* No entry (more than NSTK threads) or no memory: the call runs on the stack of the caller (depth 0: the stub gives nothing back).
+     Was: exit_group(127). */
+  stkres own = {(unsigned long)__builtin_frame_address(0) & ~15UL, 0};
+  if (slot < 0) return own;
   if (fresh && !fr_stk[slot].top[0]) stacks_from_dead(slot);
-  if (slot < 0) { sc(94, 127, 0, 0, 0, 0, 0); }
   /* The depth first, then the stack: a signal that comes while the stack is made takes the next level. */
   int d = __atomic_fetch_add(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL);
   if (d >= NLVL) d = NLVL - 1; /* too deep: share the last one (the depth still counts, so the stub gives it back) */
   if (!fr_stk[slot].top[d]) {
     long m = sc(222, 0, STKSZ, 3, 0x22, -1, 0);
-    if (m < 0 && m > -4096) sc(94, 127, 0, 0, 0, 0, 0);
+    if (m < 0 && m > -4096) { __atomic_fetch_sub(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL); return own; }
     fr_stk[slot].top[d] = (unsigned long)m + STKSZ - 16;
     if (d == 0) { int a = __atomic_fetch_add(&fr_nalloc, 1, __ATOMIC_ACQ_REL); if (a < NSTK) fr_alloc[a] = slot; }
   }

@@ -217,6 +217,33 @@ int main(void) {
 }
 EOF
 cc -O1 sc.c -o sc && ./sc' 'chain 42 43 1'
+# A path call in a signal handler on a sigaltstack of 16 KB: the hook runs on a stack of its own (fr_switch). Was: SIGSEGV, the hook
+# needs about 17 KB. Many live threads: a thread with no entry in the stack table runs the hook on its own stack. Was: exit 127.
+check altstack-hook gcc 'cat > alt.c <<EOF
+#include <stdio.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+static volatile int ok;
+static void h(int s) { int fd = open("/etc/hostname", O_RDONLY); char b[8]; ok = fd >= 0 && read(fd, b, 8) > 0; close(fd); }
+int main(void) {
+  char *m = mmap(0, 4096 + 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  mprotect(m, 4096, PROT_NONE);
+  stack_t ss = {.ss_sp = m + 4096, .ss_size = 16384}; sigaltstack(&ss, 0);
+  struct sigaction a = {0}; a.sa_handler = h; a.sa_flags = SA_ONSTACK; sigaction(SIGUSR1, &a, 0);
+  raise(SIGUSR1);
+  puts(ok ? "altstack-ok" : "altstack-bad"); return 0;
+}
+EOF
+cc -O1 alt.c -o alt && ./alt' 'altstack-ok'
+check threads-2100 python3 'python3 -c "
+import threading,os
+threading.stack_size(262144); b=threading.Barrier(2101); n=[0]; l=threading.Lock()
+def f():
+    b.wait(); os.stat(\"/etc/hostname\"); b.wait()
+    with l: n[0]+=1
+ts=[threading.Thread(target=f) for _ in range(2100)]; [t.start() for t in ts]; b.wait(); b.wait(); [t.join() for t in ts]; print(\"threads\",n[0])"' 'threads 2100'
 check posix-spawn python3 'python3 -c "import os; print(\"rc\", os.waitpid(os.posix_spawn(\"/bin/true\", [\"true\"], os.environ), 0)[1])"' 'rc 0'
 # uutils takes the tool name from AT_EXECFN in /proc/self/auxv (01509fc)
 check uutils-name - 'ls --version | head -1' '^ls \('

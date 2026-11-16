@@ -20,7 +20,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
   `clone` and `clone3` can start the child on a new stack: `fr_common` drops the stub frame before the svc and returns to a second stub tail that uses no stack. Was: the return address in x16 and no stack; Claude Code then read no file above 256 KB.
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps with `MAP_SHARED`; a futex in its header is the lock, a second one the wait for a change. A key is a symbolic link to the id.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro; `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh` (101 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
+- `compat.sh` (103 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
 
 ## Main flow
 
@@ -64,4 +64,4 @@ With `FR_KEXEC=1`, steps 2 and 3 change: the launcher maps the program and the l
 ## Path walk and pass-through folders
 
 `resolve` (translate.c) walks a path part by part. After each part `special_at` asks: is the virtual path now exactly `/proc`, `/dev`, `/sys` or a bind? If so (also after a link or `..`), it folds the rest of the path (`fold`) and maps it with `bind_map` or the pass-through rule, or goes back to the root when `..` leaves the folder. A relative path with `..` whose folder is outside the root starts from the virtual folder (`vcwd`). Was: only the start of an absolute path was tested, so `/proc/../etc` and `cd /dev; ls ..` used the phone tree.
-The hook stack of a thread (`fr_switch`) has `NLVL` levels; the stub gives a level back after the call, so a signal handler that makes a hooked call uses the next one.
+Each thread runs the hook on a stack of its own (`fr_switch`, on by default; off with `FR_ERRS`, except Go and Bun). With no free entry (more than `NSTK` threads) the hook runs on the stack of the caller. Was: Go and Bun only; a signal handler on a small `sigaltstack` died with SIGSEGV. The hook stack of a thread has `NLVL` levels; the stub gives a level back after the call, so a signal handler that makes a hooked call uses the next one.

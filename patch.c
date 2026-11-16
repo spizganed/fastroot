@@ -397,7 +397,6 @@ __attribute__((constructor)) static void fr_init(void) {
   if (fr_rootlen >= sizeof fr_root || strlen(shim) >= sizeof fr_shim || strlen(lib) >= sizeof fr_libpath) return;
   memcpy(fr_root, root, fr_rootlen);
   strcpy(fr_shim, shim); strcpy(fr_libpath, lib);
-  if (getenv("FR_SWITCH")) fr_switch = 1; /* debug: the hook always runs on its own stack */
   fr_trace = getenv("FR_TRACE") != NULL;
   if (fr_trace) { const char *tv = getenv("FR_TRACE"); snprintf(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof fr_trace_file) strcpy(fr_trace_file, tv); }
   sys_debug = getenv("FR_DEBUG") != NULL;
@@ -441,6 +440,7 @@ __attribute__((constructor)) static void fr_init(void) {
   snprintf(fr_env_shim, sizeof fr_env_shim, "FR_SHIM=%s", shim);
   snprintf(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=%s", lib);
   for (size_t i = 0; i < NPATH; i++) fr_tab[PATHNR[i]] = 1;
+  fr_switch = !fr_errs || getenv("FR_SWITCH"); /* the hook on a stack of its own (translate.c); FR_SWITCH=1 keeps it with FR_ERRS */
   dl_iterate_phdr(cb, NULL);
   dl_iterate_phdr(cb_new, NULL); /* the objects of the start: done */
   /* FR_ERRS: every call goes through the hook, which logs the errors. Not with fr_switch (Go, Bun): a signal handler that makes a
