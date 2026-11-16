@@ -67,7 +67,8 @@ static void on_crash(int sig, char *si, char *uc) {
   sc(94, 128 + sig, 0, 0, 0, 0, 0);
 }
 
-#define PAGE 4096UL
+extern unsigned long fr_pg; /* translate.c: the page size */
+#define PAGE fr_pg
 #define PROT_R 1
 #define PROT_W 2
 #define PROT_X 4
@@ -78,6 +79,7 @@ void start_c(u64 *sp) {
   char **envp = argv + argc + 1;
   char **ep = envp; while (*ep) ep++;
   u64 *aux = (u64 *)(ep + 1);
+  for (u64 *a = aux; a[0]; a += 2) if (a[0] == 6 /* AT_PAGESZ */ && a[1] >= 4096) fr_pg = a[1];
   if (argc < 2) die("usage: launch <ld.so> <args>\n");
   for (char **e = envp; *e; e++) if (e[0][0] == 'F' && e[0][1] == 'R' && e[0][2] == '_' && e[0][3] == 'D' && e[0][4] == 'E') dbg_on = 1;
   for (char **e = envp; *e; e++) if (e[0][0] == 'F' && e[0][1] == 'R' && e[0][2] == '_' && e[0][3] == 'N' && e[0][4] == 'O' && e[0][5] == 'V') novdso = 1; /* FR_NOVDSO */

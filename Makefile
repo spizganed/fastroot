@@ -11,11 +11,11 @@ translate.o: translate.c sys.h
 sysv.o: sysv.c sys.h
 	$(CC) $(CFLAGS) $(HOOK) -c -o $@ sysv.c
 libfastroot.so: patch.c stub.S scan.h pathnr.h translate.o sysv.o
-	$(CC) $(CFLAGS) -shared -fPIC -mgeneral-regs-only -fvisibility=hidden -Wl,-z,now -o $@ patch.c stub.S translate.o sysv.o
+	$(CC) $(CFLAGS) -shared -fPIC -mgeneral-regs-only -fvisibility=hidden -Wl,-z,now -Wl,-z,max-page-size=16384 -o $@ patch.c stub.S translate.o sysv.o
 
 # The launcher has no libc. It is linked high (0x1000000000): python and gcc are not PIE and want 0x400000.
 fastroot-launch: launch.c static.c translate.c sysv.c stub.S sys.h scan.h pathnr.h
-	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c static.c translate.c sysv.c stub.S
+	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-z,max-page-size=16384 -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c static.c translate.c sysv.c stub.S
 
 # Small programs that print what fastroot shows them (debug/README.md). They are not the test suite: that is compat.sh.
 PROBES = debug/scan debug/paths debug/links debug/exe debug/exec debug/pty debug/ifaddrs debug/seccomp

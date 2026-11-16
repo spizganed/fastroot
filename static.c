@@ -16,7 +16,7 @@ extern char fr_trace, fr_switch;
 extern size_t fr_rootlen;
 extern int fr_nbind;
 extern long fr_uid;
-extern uint8_t fr_tab[512];
+extern unsigned long fr_pg; extern uint8_t fr_tab[512];
 extern char fr_stub_tmpl[], fr_stub_end[];
 extern void fr_common(void);
 
@@ -100,14 +100,14 @@ static u64 map_area(u64 at, u64 len) {
   return 0;
 }
 static u64 area_above(u64 hi, u64 len) {
-  for (int k = 1; k < 90; k++) { u64 a = map_area(((hi + 0xfff) & ~0xfffUL) + ((u64)k << 20), len); if (a) return a; }
+  for (int k = 1; k < 90; k++) { u64 a = map_area(((hi + fr_pg - 1) & ~(fr_pg - 1)) + ((u64)k << 20), len); if (a) return a; }
   return 0;
 }
 static u64 area_below(u64 lo, u64 len) {
   for (int k = 1; k < 90; k++) {
     u64 d = len + ((u64)k << 20);
     if (lo < d + 0x20000) break;
-    u64 a = map_area((lo - d) & ~0xfffUL, len);
+    u64 a = map_area((lo - d) & ~(fr_pg - 1), len);
     if (a) return a;
   }
   return 0;
@@ -129,7 +129,7 @@ int fr_patch_text(u64 lo, u64 hi) {
   }
   if (n >= MAXSITES && dbg) { static const char m[] = "launch: more call sites than MAXSITES, the rest is not patched\n"; sc(64, 2, (long)m, sizeof m - 1, 0, 0, 0); }
   if (!n) return 0;
-  u64 stub = (u64)(fr_stub_end - fr_stub_tmpl), len = (32 + (u64)n * stub + 0xfff) & ~0xfffUL;
+  u64 stub = (u64)(fr_stub_end - fr_stub_tmpl), len = (32 + (u64)n * stub + fr_pg - 1) & ~(fr_pg - 1);
   u64 ar[2] = {area_above(hi, len), area_below(lo, len)}; /* [0]: above the text, [1]: below it */
   int used[2] = {0, 0}, far = 0;
   for (int i = 0; i < n; i++) {
@@ -167,9 +167,9 @@ int fr_patch_text(u64 lo, u64 hi) {
   int done = 0;
   for (int i = 0; i < n;) {
     if (!stub_of[i]) { i++; continue; }
-    u64 a = (u64)sites[i] & ~0xfffUL, e = a + 0x1000;
+    u64 a = (u64)sites[i] & ~(fr_pg - 1), e = a + fr_pg;
     int j = i + 1;
-    while (j < n && ((u64)sites[j] & ~0xfffUL) <= e) { if (stub_of[j]) e = ((u64)sites[j] & ~0xfffUL) + 0x1000; j++; }
+    while (j < n && ((u64)sites[j] & ~(fr_pg - 1)) <= e) { if (stub_of[j]) e = ((u64)sites[j] & ~(fr_pg - 1)) + fr_pg; j++; }
     u64 tl = e - a;
     long t = sc(222, 0, tl, 3 /* R|W */, 0x22 /* PRIVATE|ANON */, -1, 0);
     if (t < 0 && t > -4096) return -1;

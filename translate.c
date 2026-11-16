@@ -28,6 +28,7 @@ char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/sto
 int fr_nbind;
 long fr_uid; /* the real uid of the app: the root sees it as 0 */
 
+unsigned long fr_pg = 4096; /* the page size: read from the kernel at start (16 KB on some phones) */
 uint8_t fr_tab[512]; /* fr_tab[nr] = 1: the syscall is handled by fr_hook (stub.S reads it) */
 char fr_switch; /* 1: fr_hook runs on a stack of its own for each thread (Go, Bun: small stacks) */
 // The key is the thread id (gettid). Go on arm64 gives a new thread no thread pointer of its own: tpidr_el0 is the same for all.

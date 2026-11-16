@@ -24,7 +24,8 @@ enum { EPERM_ = 1, ENOENT_ = 2, EINTR_ = 4, E2BIG_S = 7, EAGAIN_ = 11, ENOMEM_ =
        EFBIG_ = 27, ENOSPC_ = 28, ERANGE_ = 34, ENOMSG_ = 42, EIDRM_ = 43, ETIMEDOUT_ = 110 };
 enum { IPC_CREAT = 01000, IPC_EXCL = 02000, IPC_NOWAIT = 04000, IPC_RMID = 0, IPC_SET = 1, IPC_STAT = 2, IPC_INFO = 3 };
 #define MAGIC 0x76737266u /* "frsv" */
-#define PG 4096UL
+extern unsigned long fr_pg; /* translate.c */
+#define PG fr_pg
 
 static size_t ln(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static void cp(void *d, const void *s, size_t n) { char *a = d; const char *b = s; if (a < b) for (size_t i = 0; i < n; i++) a[i] = b[i]; else while (n--) a[n] = b[n]; }

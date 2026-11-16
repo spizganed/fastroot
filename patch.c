@@ -23,7 +23,7 @@
 
 extern char fr_stub_tmpl[], fr_stub_end[];
 extern void fr_common(void);
-extern uint8_t fr_tab[512]; extern char fr_switch; /* translate.c */
+extern unsigned long fr_pg; extern uint8_t fr_tab[512]; extern char fr_switch; /* translate.c */
 static int patched;
 extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256]; extern int fr_nbind; extern long fr_uid;
 extern char fr_errs, fr_errs_file[300], fr_env_errs[320]; void fr_errlog(long nr, long res, long a0, const char *path);
@@ -67,7 +67,7 @@ static uint8_t *alloc_gap(uintptr_t lo, uintptr_t hi, size_t len) {
     /* the gap [prev, a): the end next to the text, inside [min, max] */
     uintptr_t g0 = prev > min ? prev : min, g1 = a < max ? a : max;
     if (g1 > g0 && g1 - g0 >= len) {
-      uintptr_t c = g1 <= lo ? ((g1 - len) & ~0xfffUL) : ((g0 + 0xfff) & ~0xfffUL);
+      uintptr_t c = g1 <= lo ? ((g1 - len) & ~(fr_pg - 1)) : ((g0 + fr_pg - 1) & ~(fr_pg - 1));
       uintptr_t d = c < lo ? lo - c : c - hi;
       if (c >= g0 && c + len <= g1 && d < bestd) { best = c; bestd = d; }
     }
@@ -84,7 +84,7 @@ static uint8_t *alloc_gap(uintptr_t lo, uintptr_t hi, size_t len) {
 }
 static uint8_t *alloc_near(uintptr_t lo, uintptr_t hi, size_t len) {
   for (int k = 0; k < 90; k++) {
-    uintptr_t c[2] = {((lo - len) & ~0xfffUL) - ((uintptr_t)k << 20), ((hi + 0xfff) & ~0xfffUL) + ((uintptr_t)k << 20)};
+    uintptr_t c[2] = {((lo - len) & ~(fr_pg - 1)) - ((uintptr_t)k << 20), ((hi + fr_pg - 1) & ~(fr_pg - 1)) + ((uintptr_t)k << 20)};
     for (int s = 0; s < 2; s++) {
       void *p = mmap((void *)c[s], len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
       if (p == (void *)c[s]) return p;
@@ -292,7 +292,7 @@ static void patch_obj_(struct dl_phdr_info *info) {
   if (!n) return;
   if (!info->dlpi_name[0]) fr_switch = 1; /* a patched main program (Go, Bun) has small stacks: the hook gets a stack of its own */
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %s: %d sites, text %lx-%lx\n", info->dlpi_name, n, (unsigned long)lo, (unsigned long)hi);
-  size_t len = (32 + (size_t)n * STUB_SIZE + 0xfff) & ~0xfffUL;
+  size_t len = (32 + (size_t)n * STUB_SIZE + fr_pg - 1) & ~(fr_pg - 1);
   uint8_t *area = alloc_near(lo, hi, len);
   if (!area) { fprintf(stderr, "fastroot: %s: no free memory in branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program"); return; }
   // The veneer: ldr x16, #8; br x16; the address of fr_common.
@@ -323,9 +323,9 @@ static void patch_obj_(struct dl_phdr_info *info) {
   // Only the pages that hold a site are copied: Bun (claude) has a text of 337 MB and a few thousand sites, so copying all of it cost
   // about 200 ms and 337 MB of memory for each start. Neighbour pages go into one run, and the copy of a run goes over the original.
   for (int i = 0; i < n;) {
-    uintptr_t a = (uintptr_t)sites[i] & ~0xfffUL, e = a + 0x1000;
+    uintptr_t a = (uintptr_t)sites[i] & ~(fr_pg - 1), e = a + fr_pg;
     int j = i + 1;
-    while (j < n && ((uintptr_t)sites[j] & ~0xfffUL) <= e) { e = ((uintptr_t)sites[j] & ~0xfffUL) + 0x1000; j++; }
+    while (j < n && ((uintptr_t)sites[j] & ~(fr_pg - 1)) <= e) { e = ((uintptr_t)sites[j] & ~(fr_pg - 1)) + fr_pg; j++; }
     size_t tl = e - a;
     long t = raw_sc(222, 0, tl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (t < 0 && t > -4096) { dbg("no memory for the text copy\n"); return; }
@@ -405,6 +405,7 @@ __attribute__((constructor)) static void fr_init(void) {
   sa.sa_sigaction = on_sigsys; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
   sigaction(SIGSYS, &sa, NULL);
   if (getenv("FR_TRACE")) { fr_where = where; struct sigaction sg; memset(&sg, 0, sizeof sg); sg.sa_sigaction = on_segv; sg.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sg, NULL); sigaction(SIGBUS, &sg, NULL); sigaction(SIGILL, &sg, NULL); }
+  { long ps = sysconf(_SC_PAGESIZE); if (ps >= 4096) fr_pg = (unsigned long)ps; }
   fr_uid = getuid();
   { extern void fr_ids_init(const char *); fr_ids_init(getenv("FR_IDS")); }
   { extern char fr_dac; const char *dv = getenv("FR_DAC"); fr_dac = dv && dv[0] == '1'; }
