@@ -27,6 +27,7 @@ check symlink - 'echo a > f; ln -s f l; cat l; readlink l' 'a f'
 check hardlink - 'echo a > f; ln f g; echo b >> g; cat f' 'a b'
 # esbuild: a hard link moves into a deeper folder, over an old file
 check hardlink-rename - 'mkdir -p hd/bin; echo a > hf; ln hf hd/t; echo s > hd/bin/x; mv hd/t hd/bin/x; cat hd/bin/x' '^a'
+check hardlink-rename-count - 'echo a > rf; ln rf rg; echo b > rh; mv rh rg; stat -c %h rf; n=$(ls -A /.l2s | wc -l); echo old > rx; ln rx ry; echo new > rz; mv rz rx; rm ry rx rf rg; test $(ls -A /.l2s | wc -l) -le $n && echo no-leak' '^1 no-leak'
 # uv: the cache folder goes (rm -rf), the venv keeps its links
 check hardlink-rmdir - 'mkdir -p hc hv; echo a > hc/f; ln hc/f hv/f; rm -rf hc; cat hv/f' '^a'
 check cp-a-folder - 'mkdir -p cps/d cpd; echo a > cps/d/f; cp -a cps/. cpd/ && cat cpd/d/f' '^a *$'

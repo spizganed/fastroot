@@ -655,6 +655,7 @@ static void l2s_count(const char *p, long d) {
   }
   if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
 }
+static int same_path(const char *a, const char *b) { size_t i = 0; while (a[i] && a[i] == b[i]) i++; return !a[i] && !b[i]; }
 static void l2s_nlink(const char *p, uint32_t *nl) { if (p && *nl == 1 && is_l2s(p)) { long c = l2s_get(p); if (c > 1) *nl = (uint32_t)c; } }
 /* The path that a symbolic link at [linkp] needs to reach [target] (both absolute): "../x/.l2s.f.0001". A link of --link2symlink with a
    relative path survives the rename of a folder above both names (uv unpacks a wheel in a temp folder and renames it; with an
@@ -1658,7 +1659,25 @@ static int hook(long *r, char *scr) {
   case 38: case 276: {                                          /* renameat renameat2: the names move */
     TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
-    long n = run_root(nr, r, rest, lnk);
+    /* A name that this rename replaces can be a link of --link2symlink: its hidden file loses one name. Linux lowers the count of the
+       replaced inode. Was: the count stayed, and the old data stayed in /.l2s with no name (dpkg replaces each file this way). The
+       path of the hidden file waits in [lnk]: nothing between here and l2s_count writes to it. */
+    int hid = 0;
+    if (r[1] && r[3] && !(nr == 276 && (r[4] & 2))) { /* not RENAME_EXCHANGE */
+      long m = sc(78, r[2], r[3], (long)lnk, PATHMAX - 1, 0, 0);
+      if (m > 0) lnk[m] = 0;
+      hid = m > 0 && is_l2s(lnk) && !same_path((const char *)r[1], (const char *)r[3]);
+      if (hid && lnk[0] != '/') { /* a relative text (see relpath): from the folder of the name */
+        const char *nm = (const char *)r[3]; size_t d = slen(nm), t = (size_t)m; while (d && nm[d - 1] != '/') d--;
+        if (nm[0] == '/' && d + t + 1 < PATHMAX) { mcopy(rest, nm, d); mcopy(rest + d, lnk, t + 1); mcopy(lnk, rest, d + t + 1); } else hid = 0;
+      }
+    }
+    long n;
+    if (hid) { /* run_root writes into its buffers when the call fails with EACCES: then the path is lost, and the count stays as before */
+      n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+      if (n == -13 && fid[0][1] == 0) { hid = 0; n = run_root(nr, r, rest, lnk); }
+    } else n = run_root(nr, r, rest, lnk);
+    if (n == 0 && hid) l2s_count(lnk, -1);
     if (n == 0 && r[1] && r[3] && !(nr == 276 && (r[4] & 2))) l2s_moved(r[0], (const char *)r[1], r[2], (const char *)r[3], out, rest, lnk); /* not RENAME_EXCHANGE */
     r[0] = n; return 1;
   }
