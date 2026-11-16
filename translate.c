@@ -573,6 +573,35 @@ static void exec_area_put(int slot, char *area, unsigned long len) {
   if (slot < 0) { sc(215, (long)area, len, 0, 0, 0, 0); return; } /* munmap */
   __atomic_store_n(&fr_ea[slot].tid, 0, __ATOMIC_RELEASE);
 }
+/* LD_LIBRARY_PATH and LD_PRELOAD of a program that runs through the loader of the Linux system. Their paths are virtual (/usr/lib/x), but
+   the loader opens the paths of the phone. So the lists are translated and handed to the loader as options (--library-path and --preload
+   replace the variables there). The program itself keeps the variables (the shim puts them back, see FR_LD_*): its children inherit them.
+   Was: no effect for LD_LIBRARY_PATH (autotools and cargo test runs failed), and LD_PRELOAD=/usr/lib/.../x.so said "cannot be preloaded". */
+static const char *env_val(char **envp, size_t envc, const char *name) {
+  size_t nl = slen(name);
+  for (size_t i = 0; i < envc; i++) if (pre(envp[i], name) && envp[i][nl] == '=') return envp[i] + nl + 1;
+  return 0;
+}
+/* [list] to a colon list of phone paths in the pool. [spaces]: a space also separates (LD_PRELOAD). Returns the list, 0 for no room or no entry. */
+static char *ld_list(const char *list, int spaces, char **pool, char *end, char *o1, char *o2, char *o3, char *o4) {
+  char *res = *pool; size_t w = 0; int any = 0;
+  for (const char *q = list; *q;) {
+    while (*q == ':' || (spaces && *q == ' ')) q++;
+    const char *b = q; while (*q && *q != ':' && !(spaces && *q == ' ')) q++;
+    size_t l = (size_t)(q - b);
+    if (!l || l >= PATHMAX) continue;
+    mcopy(o1, b, l); o1[l] = 0;
+    const char *use = o1;
+    if (o1[0] == '/') { long rc = resolve(AT_FDCWD, o1, 1, o2, o3, o4); if (rc < 0) continue; if (rc == 0) use = o2; }
+    size_t ul = slen(use);
+    if (res + w + ul + 2 > end) return 0;
+    if (any) res[w++] = ':';
+    mcopy(res + w, use, ul); w += ul; any = 1;
+  }
+  if (!any) return 0;
+  res[w] = 0; *pool = res + w + 1;
+  return res;
+}
 static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *cur = (const char *)r[0];
   if (!cur) return -14; /* EFAULT */
@@ -715,7 +744,21 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         }
         char *argv0 = a[s] ? a[s] : (char *)"";
         a[s] = prog;
-        char *t[8] = {fr_launch, loader, (char *)"--library-path", libs, (char *)"--preload", fr_shim, (char *)"--argv0", argv0};
+        const char *preload = fr_shim;
+        { /* LD_LIBRARY_PATH and LD_PRELOAD: see ld_list. The loader must not see the variables (it would open the virtual paths). */
+          const char *llp = env_val(envp, envc, "LD_LIBRARY_PATH"), *lpr = env_val(envp, envc, "LD_PRELOAD");
+          char *pl = (llp && *llp) ? ld_list(llp, 0, &pool, end, out, out2, rest, lnk) : 0;
+          char *pr = (lpr && *lpr) ? ld_list(lpr, 1, &pool, end, out, out2, rest, lnk) : 0;
+          if (pl) { size_t a1 = slen(pl), a2 = slen(libs); if (pool + a1 + a2 + 2 <= end) { char *nl = pool; mcopy(nl, pl, a1); nl[a1] = ':'; mcopy(nl + a1 + 1, libs, a2 + 1); pool += a1 + a2 + 2; libs = nl; } }
+          if (pr) { size_t a1 = slen(fr_shim), a2 = slen(pr); if (pool + a1 + a2 + 2 <= end) { char *np = pool; mcopy(np, fr_shim, a1); np[a1] = ':'; mcopy(np + a1 + 1, pr, a2 + 1); pool += a1 + a2 + 2; preload = np; } }
+          for (size_t i = 0; i < ne; i++) { /* the program's own copy of the variables: FR_LD_*, the shim restores them */
+            if (pre(e[i], "LD_PRELOAD=") || pre(e[i], "LD_LIBRARY_PATH=")) {
+              size_t l = slen(e[i]);
+              if (pool + l + 4 <= end) { mcopy(pool, "FR_", 3); mcopy(pool + 3, e[i], l + 1); e[i] = pool; pool += l + 4; }
+            }
+          }
+        }
+        char *t[8] = {fr_launch, loader, (char *)"--library-path", libs, (char *)"--preload", (char *)preload, (char *)"--argv0", argv0};
         int first = fr_launch[0] ? 0 : 1; /* without a launcher the kernel runs the loader */
         s -= 8 - first; na += 8 - first;
         for (int k = first; k < 8; k++) a[s + k - first] = t[k];

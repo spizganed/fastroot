@@ -78,6 +78,9 @@ print(os.geteuid())
 "' '^1000'
 check dev-listing - 'ls /dev | grep -cx -e null -e zero -e shm -e fd' '^4'
 check mounts-small - 'wc -l < /proc/self/mountinfo; wc -l < /proc/mounts; df / 2>&1 | tail -1 | cut -c1-20' '^6 6'
+check ld-library-path gcc 'mkdir -p ll; echo "int zzq(void){return 7;}" > zz.c; gcc -shared -fPIC zz.c -o ll/libzzq.so; echo "int zzq(void); int main(void){return zzq() == 7 ? 0 : 1;}" > ldt.c; gcc ldt.c -o ldt -Lll -lzzq; ./ldt 2>&1 | head -1 | cut -c1-30; LD_LIBRARY_PATH=$PWD/ll ./ldt && echo lp-ok' 'lp-ok'
+check ld-library-path-child gcc 'LD_LIBRARY_PATH=/x/y sh -c "bash -c \"printenv LD_LIBRARY_PATH\""' '^/x/y'
+check ld-preload - 'mkdir -p ll; cp /usr/lib/aarch64-linux-gnu/libz.so.1 ll/libzz.so; LD_PRELOAD=$PWD/ll/libzz.so /bin/true 2>&1; LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libm.so.6 /bin/true 2>&1; echo pre-ok' '^pre-ok'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():

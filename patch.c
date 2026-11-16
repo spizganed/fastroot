@@ -405,6 +405,13 @@ __attribute__((constructor)) static void fr_init(void) {
   sa.sa_sigaction = on_sigsys; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
   sigaction(SIGSYS, &sa, NULL);
   if (getenv("FR_TRACE")) { fr_where = where; struct sigaction sg; memset(&sg, 0, sizeof sg); sg.sa_sigaction = on_segv; sg.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sg, NULL); sigaction(SIGBUS, &sg, NULL); sigaction(SIGILL, &sg, NULL); }
+  { /* LD_PRELOAD and LD_LIBRARY_PATH of the program came as FR_LD_* (execve of translate.c): the loader must not read them. Put them back
+       in the array itself: a program that gets main(argc, argv, envp) reads that array, not a copy that setenv makes. "FR_" + name:
+       the string one step on is the variable. */
+    extern char **environ;
+    for (char **ep = environ; ep && *ep; ep++)
+      if (!strncmp(*ep, "FR_LD_PRELOAD=", 14) || !strncmp(*ep, "FR_LD_LIBRARY_PATH=", 19)) *ep += 3;
+  }
   { long ps = sysconf(_SC_PAGESIZE); if (ps >= 4096) fr_pg = (unsigned long)ps; }
   fr_uid = getuid();
   { extern void fr_ids_init(const char *); fr_ids_init(getenv("FR_IDS")); }
