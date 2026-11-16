@@ -344,6 +344,13 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
     size_t cl = rp - c;
     if (cl == 1 && c[0] == '.') continue;
     if (cl == 2 && c[0] == '.' && c[1] == '.') {
+      /* The kernel leaves a folder only when it exists and is one: "missing/../x" is ENOENT and "file/../file" is ENOTDIR. The walk
+         works on text, so it asks. Was: both worked. (A ".." costs one stat.) */
+      if (len > fr_rootlen) {
+        out[len] = 0; uint64_t sb[16]; long sr = sc(79, AT_FDCWD, (long)out, (long)sb, 0, 0, 0);
+        if (sr < 0) return sr;
+        if ((((uint32_t *)sb)[4] & 0170000) != 0040000) return -20; /* ENOTDIR */
+      }
       size_t i = len;
       while (i > fr_rootlen && out[i - 1] != '/') i--;
       if (i > fr_rootlen) i--;

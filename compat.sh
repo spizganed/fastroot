@@ -66,6 +66,9 @@ import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)
 print(libc.sethostname(b\"fr-test\", 7), libc.setfsuid(0))
 "' '^0 0'
+check walk-missing - 'echo a > wf; cat nowhere/../wf 2>&1' 'No such file'
+check walk-file - 'echo a > wf; cat wf/../wf 2>&1' 'Not a directory'
+check walk-ok - 'echo a > wf; mkdir wd; cat wd/../wf; test -f /usr/../etc/hostname && echo yes' '^a yes'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():
