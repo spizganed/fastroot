@@ -656,6 +656,17 @@ static void l2s_count(const char *p, long d) {
   if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
 }
 static int same_path(const char *a, const char *b) { size_t i = 0; while (a[i] && a[i] == b[i]) i++; return !a[i] && !b[i]; }
+/* fstat of an open file has no name: ask the file itself. Only a regular file with one link can be a hidden file of --link2symlink. */
+static void l2s_nlink_fd(long fd, uint32_t mode, uint32_t *nl) {
+  if (*nl != 1 || (mode & 0170000) != 0100000 || fd < 0) return;
+  char p[32] = "/proc/self/fd/"; size_t k = 14; char d[12]; int dn = 0; long v = fd;
+  do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+  while (dn) p[k++] = d[--dn];
+  p[k] = 0;
+  char v2[16]; if (sc(8, (long)p, (long)"user.fr.nlink", (long)v2, sizeof v2 - 1, 0, 0) <= 0) return; /* only a count that fastroot keeps */
+  long c = l2s_get(p);
+  if (c > 1) *nl = (uint32_t)c;
+}
 static void l2s_nlink(const char *p, uint32_t *nl) { if (p && *nl == 1 && is_l2s(p)) { long c = l2s_get(p); if (c > 1) *nl = (uint32_t)c; } }
 /* The path that a symbolic link at [linkp] needs to reach [target] (both absolute): "../x/.l2s.f.0001". A link of --link2symlink with a
    relative path survives the rename of a folder above both names (uv unpacks a wheel in a temp folder and renames it; with an
@@ -1574,7 +1585,7 @@ static int hook(long *r, char *scr) {
   }
   case 80: {                                                      /* fstat */
     long n = sc(80, r[0], r[1], 0, 0, 0, 0);
-    if (n == 0) stat_owner(r[0], 0, 1, *(uint32_t *)((char *)r[1] + 16), (uint32_t *)((char *)r[1] + 24), out2);
+    if (n == 0) { l2s_nlink_fd(r[0], *(uint32_t *)((char *)r[1] + 16), (uint32_t *)((char *)r[1] + 20)); stat_owner(r[0], 0, 1, *(uint32_t *)((char *)r[1] + 16), (uint32_t *)((char *)r[1] + 24), out2); }
     r[0] = n; return 1;
   }
   case 56:                                                      /* openat */
@@ -1603,14 +1614,14 @@ static int hook(long *r, char *scr) {
     TR(1, r[0], !(r[3] & 0x100), out);
     if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; } /* x on the folders */
     long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);
-    if (n == 0) { stat_owner(r[0], (r[3] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[3] & 0x100), *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 24), out2); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
+    if (n == 0) { stat_owner(r[0], (r[3] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[3] & 0x100), *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 24), out2); if ((r[3] & 0x1000) && !((const char *)r[1])[0]) l2s_nlink_fd(r[0], *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 20)); else l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
     r[0] = n; return 1;
   }
   case 291: {                                                   /* statx: uid at 20, gid at 24 */
     TR(1, r[0], !(r[2] & 0x100), out);
     if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; }
     long n = sc(291, r[0], r[1], r[2], r[3], r[4], 0);
-    if (n == 0) { stat_owner(r[0], (r[2] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[2] & 0x100), *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 20), out2); l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
+    if (n == 0) { stat_owner(r[0], (r[2] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[2] & 0x100), *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 20), out2); if ((r[2] & 0x1000) && !((const char *)r[1])[0]) l2s_nlink_fd(r[0], *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 16)); else l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
     r[0] = n; return 1;
   }
   case 48: case 439: {                                          /* faccessat faccessat2: for the fake ids (fake_access) */
