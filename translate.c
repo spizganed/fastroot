@@ -1477,6 +1477,15 @@ static int send_xlate(long nr, long *r, char *out, char *out2, char *rest, char 
   if (fdc >= 0) { r[0] = sc(211, r[0], (long)m2, r[2], 0, 0, 0); sc(57, fdc, 0, 0, 0, 0, 0); return 1; }
   r[1] = (long)m2; return 0;
 }
+/* The name of the peer that a call returned (a sockaddr_un in [sa], the length in [lp]): the root and the bind folders go, as in getsockname. */
+static void peer_fix(char *sa, int *lp) {
+  if (sa && lp && *lp > 3 && *(uint16_t *)sa == 1 && sa[2] == '/') {
+    long pl = *lp - 2; if (pl > 108) pl = 108;
+    while (pl > 0 && !sa[2 + pl - 1]) pl--;
+    long l = pl; strip_root(sa + 2, &l);
+    if (l != pl) { sa[2 + l] = 0; *lp = 2 + l + 1; }
+  }
+}
 static int hook(long *r, char *scr);
 long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int kind, long flags); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
@@ -1884,7 +1893,19 @@ static int hook(long *r, char *scr) {
     }
     r[0] = n; return 1;
   }
-  case 202: r[0] = sc(242, r[0], r[1], r[2], 0, 0, 0); return 1;  /* accept: the app filter answers ENOSYS for it, accept4 works */
+  case 202: case 242: {                                         /* accept: the app filter answers ENOSYS for it, accept4 works; accept4 and accept name the peer */
+    long n = sc(242, r[0], r[1], r[2], nr == 242 ? r[3] : 0, 0, 0);
+    if (n >= 0) peer_fix((char *)r[1], (int *)r[2]);
+    r[0] = n; return 1;
+  }
+  case 1000: recvfix: {                                         /* recvfrom recvmsg of a socket that is not fake: the sender name */
+    long n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+    if (n >= 0) {
+      if (nr == 207) peer_fix((char *)r[4], (int *)r[5]);
+      else { long *mh = (long *)r[1]; peer_fix((char *)mh[0], (int *)((char *)mh + 8)); }
+    }
+    r[0] = n; return 1;
+  }
   case 29: {                                                    /* ioctl: the app does not allow the termios2 calls of glibc 2.42, the old ones work */
     uint32_t cmd = (uint32_t)r[1];
     if (cmd == 0x40049409 || cmd == 0x4020940d) {                /* FICLONE FICLONERANGE: SELinux says EACCES; cp --reflink must see "not supported" */
@@ -1929,7 +1950,7 @@ static int hook(long *r, char *scr) {
     r[0] = fake_request(is_fake(r[0] & 0xffffffff) - 1, (const unsigned char *)r[1], r[2], (unsigned char *)out2); return 1;
   }
   case 204: case 208: case 207: case 212: case 206: case 211: case 209: {
-    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; if (nr == 206 || nr == 211) return send_xlate(nr, r, out, out2, rest, lnk); return 0; }
+    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; if (nr == 206 || nr == 211) return send_xlate(nr, r, out, out2, rest, lnk); if (nr == 207 || nr == 212) goto recvfix; return 0; }
     int i = is_fake(r[0] & 0xffffffff) - 1;
     if (nr == 204) { /* getsockname: nl_family, pad, nl_pid, nl_groups */
       unsigned char *sa = (unsigned char *)r[1]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, (unsigned)sc(172, 0, 0, 0, 0, 0, 0)); put32(sa + 8, 0);

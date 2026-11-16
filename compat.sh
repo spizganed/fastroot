@@ -49,6 +49,16 @@ check exec-enoexec - 'printf "echo ok\n" > ns; chmod +x ns; sh -c ./ns; env ./ns
 check exec-not-aarch64 - 'printf "\177ELF\002\001\001\000" > x86; head -c 64 /dev/zero >> x86; chmod +x x86; ./x86 2>&1 | head -1; sh -c "./x86; echo rc=\$?" 2>&1 | tail -1' 'rc=(126|2|127|8)'
 check store-hidden - 'echo a > sa; ln sa sb; ls -A / | grep -c "^[.]l2s$"; python3 -c "import os; print(len([e for e in os.listdir(chr(47)) if e.startswith(chr(46) + chr(108))]))"; ls -A / | wc -l' '^0 0 [0-9]'
 check getcwd-bind - 'cd /dev/shm && python3 -c "import os; print(os.getcwd())"; cd /dev/shm && pwd -P' '^/dev/shm /dev/shm'
+check recvfrom-peer python3 'python3 -c "
+import socket, os
+os.makedirs(\"/tmp/sk\", exist_ok=True)
+for n in (\"s\", \"c\"):
+    try: os.unlink(\"/tmp/sk/\" + n)
+    except OSError: pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(\"/tmp/sk/s\")
+c = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); c.bind(\"/tmp/sk/c\"); c.sendto(b\"x\", \"/tmp/sk/s\")
+print(s.recvfrom(10)[1])
+"' '^/tmp/sk/c'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():
