@@ -27,6 +27,7 @@ Open items, most important first. Item 5 is a check, not a fix.
    option of Pixel 8 and newer) refuses a `mmap` or `mprotect` that is not 16 KB aligned, so the launcher and the patch fail.
    Fix: read the page size from AT_PAGESZ, align every map and patch to it, and link the shim and the launcher with
    `-Wl,-z,max-page-size=16384` (Google Play also needs that alignment for the native libraries of the app). Test on a 16 KB phone.
+0b. **Orphans in `/.l2s`** (open): older versions leaked hidden files (a rename over a link did not lower the count; fixed 2026-11-16). A sweep must find files that no link names. Under fastroot `lstat` hides the links, so `find -type l` finds none: the scan needs a raw view of the file system (Android side, or a launcher mode with the translation off).
 1. **Old systems** (their files are 0600 from the old unpack of the app): Settings, Linux systems, "Fix file modes" downloads the
    tarball again and gives each unchanged file its mode and owner (`Userland.fixModes`). A file that the tarball lacks gets a mode from its content (ELF library 0644, program 0755).
 2. **Borrowed test suites**: LTP (the syscalls part), Debian autopkgtest of coreutils, git, Python and Node. Run them under fastroot
