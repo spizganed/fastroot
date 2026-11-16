@@ -1113,7 +1113,8 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   const char *q;
   if (pre(p, "/proc/")) {
     q = p + 6;
-    if (pre(q, "self/")) { q += 5; self = 1; } else if (pre(q, "thread-self/")) { q += 12; self = 1; }
+    if (streq(q, "mounts") || streq(q, "mountinfo")) self = 1;
+    else if (pre(q, "self/")) { q += 5; self = 1; } else if (pre(q, "thread-self/")) { q += 12; self = 1; }
     else { const char *d = q; long v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (q == d || *q++ != '/') return 0;
            self = v == sc(172, 0, 0, 0, 0, 0, 0);
            if (pre(q, "task/")) { q += 5; d = q; while (*q >= '0' && *q <= '9') q++; if (q == d || *q++ != '/') return 0; } }
@@ -1128,7 +1129,20 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   }
   if (streq(q, "cmdline")) kind = 1; else if (streq(q, "maps")) kind = 2; else if (streq(q, "environ")) kind = 3; else if (streq(q, "status") && self) kind = 4;
   else if (streq(q, "auxv") && self && (fr_auxv || fr_exe[0])) kind = 5;
+  else if (streq(q, "mounts")) kind = 6; else if (streq(q, "mountinfo")) kind = 7;
   if (!kind) return 0;
+  if (kind >= 6) { /* the mount table of the phone (177 lines) means nothing here: the Linux system has its own small one */
+    static const char *const mt[] = {"rootfs / rootfs rw 0 0", "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0", "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0",
+      "tmpfs /dev tmpfs rw,nosuid,relatime,mode=755 0 0", "devpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620,ptmxmode=000 0 0", "tmpfs /dev/shm tmpfs rw,nosuid,nodev,relatime 0 0", 0};
+    static const char *const mi[] = {"1 0 0:1 / / rw - rootfs rootfs rw", "2 1 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw", "3 1 0:3 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw",
+      "4 1 0:4 / /dev rw,nosuid,relatime - tmpfs tmpfs rw,mode=755", "5 4 0:5 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,mode=620,ptmxmode=000", "6 4 0:6 / /dev/shm rw,nosuid,nodev,relatime - tmpfs tmpfs rw", 0};
+    const char *const *L = kind == 7 ? mi : mt; long t = 0;
+    for (int i = 0; L[i]; i++) { long l = slen(L[i]); mcopy(lnk + t, L[i], l); t += l; lnk[t++] = '\n'; }
+    long mf2 = sc(279, (long)"mounts", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
+    if (mf2 < 0) return 0;
+    sc(64, mf2, (long)lnk, t, 0, 0, 0); sc(62, mf2, 0, 0, 0, 0, 0);
+    return mf2;
+  }
   long fd = sc(56, dfd, (long)p, 0x80000, 0, 0, 0);
   if (fd < 0) return fd;
   unsigned long cap = 256 << 10;
