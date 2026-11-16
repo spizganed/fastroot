@@ -40,6 +40,8 @@ import termios
 try: termios.tcgetattr(1)
 except termios.error as e: sys.stderr.write(str(e.args[0]) + chr(10))" > tz; true' '^25 25'
 # 8 parallel ln of one file, 10 rounds: no ENOENT and the right count. Was: about 1 ln of 40 failed (the move to the store had no lock).
+# ls -la of a name after the first name of the hard link is gone. Was: EINVAL (the hidden file was next to the first name).
+check hardlink-first-gone - 'echo a > g1; ln g1 g2; ln g1 g3; rm g1; ls -la g2 | awk "{print \$2}"; cat g3' '^2 a'
 check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
 check setuid-rules python3 'python3 -c "
 import os
@@ -365,6 +367,8 @@ for k in range(30):
     if c==1: break
     time.sleep(0.1)
 os.kill(p,9); os.waitpid(p,0); l.shmctl(i,0,None); print(\"fork\",a,\"exec\",c)"' 'fork 2 exec 1'
+# kexec: every svc site of agy (text 164 MB, 103 MB of data above it) gets a stub. Was: 123 sites out of reach. The old path (FR_KEXEC=0) still leaves 90.
+check agy-sites agy 'FR_DEBUG=1 timeout 60 agy --version 2>&1 | grep -c "out of reach"' '^0'
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'

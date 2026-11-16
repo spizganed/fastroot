@@ -175,37 +175,45 @@ static int want_nr(long nr) { return nr < 0 || (nr < 512 && (want_all || want[nr
 static int patch_sites(int first, int n, u64 lo, u64 hi) {
   u32 **S = sites + first; u64 *SO = stub_of + first;
   u64 stub = (u64)(fr_stub_end - fr_stub_tmpl), len = (32 + (u64)n * stub + fr_pg - 1) & ~(fr_pg - 1);
-  u64 ar[2] = {area_above(hi, len), area_below(lo, len)}; /* [0]: above the text, [1]: below it */
+  u64 ar[3] = {area_above(hi, len), area_below(lo, len), 0}, al[3] = {len, len, 0}; /* [0]: above the text, [1]: below it, [2]: see below */
   if (!ar[0] && !ar[1]) { u64 g = area_gap(lo, hi, len); if (g >= hi) ar[0] = g; else ar[1] = g; }
-  int used[2] = {0, 0}, far = 0;
+  int used[3] = {0, 0, 0}, far = 0;
+  u64 flo = ~0UL, fhi = 0;
   for (int i = 0; i < n; i++) {
     int w = -1;
     u64 p = (u64)S[i];
     if (ar[0] && ar[0] - p < REACH) w = 0;
     else if (ar[1] && p - (ar[1] + len) < REACH) w = 1;
-    if (w < 0) { SO[i] = 0; far++; continue; }
+    if (w < 0) { SO[i] = 0; far++; if (p < flo) flo = p; if (p + 4 > fhi) fhi = p + 4; continue; }
     SO[i] = ar[w] + 32 + (u64)used[w]++ * stub;
   }
-  for (int w = 0; w < 2; w++) {
+  /* The sites that neither area reaches get a small area in a free gap in range of all of them. agy has a text of 164 MB and 103 MB of
+     data right above it: the area above went past the data, out of reach (90 sites unpatched; they made native path calls). */
+  if (far) {
+    al[2] = (32 + (u64)far * stub + fr_pg - 1) & ~(fr_pg - 1);
+    ar[2] = area_gap(flo, fhi, al[2]);
+    if (ar[2]) for (int i = 0; i < n; i++) if (!SO[i]) { SO[i] = ar[2] + 32 + (u64)used[2]++ * stub; far--; }
+  }
+  for (int w = 0; w < 3; w++) {
     if (!ar[w]) continue;
-    if (!used[w]) { sc(215, ar[w], len, 0, 0, 0, 0); ar[w] = 0; continue; }
+    if (!used[w]) { sc(215, ar[w], al[w], 0, 0, 0, 0); ar[w] = 0; continue; }
     u32 *v = (u32 *)ar[w];
     v[0] = 0x58000051; v[1] = 0xd61f0220; /* ldr x17, #8; br x17 */
     *(u64 *)(ar[w] + 8) = (u64)fr_common;
   }
   for (int i = 0; i < n; i++) {
     if (!SO[i]) continue;
-    int w = SO[i] >= ar[0] && ar[0] ? 0 : 1;
+    int w = 0; while (w < 2 && !(ar[w] && SO[i] >= ar[w] && SO[i] < ar[w] + al[w])) w++;
     u32 *st = (u32 *)SO[i];
     for (u64 k = 0; k < stub / 4; k++) st[k] = ((u32 *)fr_stub_tmpl)[k];
     st[2] = br(0x94000000, &st[2], (u32 *)ar[w]);
     st[5] = br(0x14000000, &st[5], S[i] + 1);
     st[7] = br(0x14000000, &st[7], S[i] + 1);
   }
-  for (int w = 0; w < 2; w++) {
+  for (int w = 0; w < 3; w++) {
     if (!ar[w]) continue;
-    if (sc(226, ar[w], len, 5 /* R|X */, 0, 0, 0)) return -1;
-    flush(ar[w], len);
+    if (sc(226, ar[w], al[w], 5 /* R|X */, 0, 0, 0)) return -1;
+    flush(ar[w], al[w]);
   }
   // The text is mapped from the file (read-only). A page that holds a patched site is copied into anonymous memory, patched there,
   // and mapped over the file page: SELinux of an app does not let a file page that was written become executable. Only these pages
