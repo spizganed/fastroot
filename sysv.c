@@ -10,7 +10,8 @@
 // A header has a lock (a futex word) and a sequence number. A process that must wait (semop, msgsnd, msgrcv) waits on the
 // sequence with FUTEX_WAIT; a change bumps it and wakes all. Futexes on a shared file mapping work across processes.
 // The root user owns all: no permission checks. SEM_UNDO is undone at exit_group (not after a kill by a signal, not after exec).
-// /proc/sysvipc/{shm,sem,msg} are made from the files (ipcs). Not done: MSG_COPY, nattch after fork.
+// /proc/sysvipc/{shm,sem,msg} are made from the files (ipcs). The header lock holds the pid of its owner, and a segment keeps the pids
+// that attached: a killed process leaves no lock and no attach. Not done: MSG_COPY, nattch after fork and after exec.
 #include <stdint.h>
 #include <stddef.h>
 #include "sys.h"
@@ -47,13 +48,28 @@ typedef struct {
 #define MSGCAP 65536UL /* the room for messages in a queue file: qbytes is at most this */
 #define MSGHDR 16      /* mtype, length */
 
+/* A process is gone when kill(pid, 0) says ESRCH (EPERM: it lives, with another uid). */
+static int gone_pid(int p) { return p > 0 && sc(129, p, 0, 0, 0, 0, 0) == -3; }
+/* The lock word holds the pid of the owner, and bit 31 when a process waits. A process that dies with the lock (a kill of the app)
+   does not block the object for ever: a waiter checks the owner every second and takes the lock of a dead owner. Was: 0, 1, 2 (no
+   owner), and PostgreSQL hung on the old semaphores after a kill. Values 1 and 2 of an old version count as an owner that is gone. */
+#define WAITERS 0x80000000u
 static void lock(hdr *h) {
-  uint32_t c = 0;
-  if (__atomic_compare_exchange_n(&h->lock, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-  if (c != 2) c = __atomic_exchange_n(&h->lock, 2, __ATOMIC_ACQUIRE);
-  while (c) { sc(98, (long)&h->lock, 0 /* FUTEX_WAIT */, 2, 0, 0, 0); c = __atomic_exchange_n(&h->lock, 2, __ATOMIC_ACQUIRE); }
+  uint32_t me = (uint32_t)pid(), c = 0;
+  if (__atomic_compare_exchange_n(&h->lock, &c, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+  for (;;) {
+    if (!c) { if (__atomic_compare_exchange_n(&h->lock, &c, me | WAITERS, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return; continue; }
+    if (!(c & WAITERS) && !__atomic_compare_exchange_n(&h->lock, &c, c | WAITERS, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+    c |= WAITERS;
+    long ts[2] = {1, 0};
+    if (sc(98, (long)&h->lock, 0 /* FUTEX_WAIT */, c, (long)ts, 0, 0) == E(ETIMEDOUT_)) {
+      uint32_t o = c & ~WAITERS;
+      if ((o <= 2 || gone_pid((int)o)) && __atomic_compare_exchange_n(&h->lock, &c, me | WAITERS, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+    c = __atomic_load_n(&h->lock, __ATOMIC_RELAXED);
+  }
 }
-static void unlock(hdr *h) { if (__atomic_exchange_n(&h->lock, 0, __ATOMIC_RELEASE) == 2) sc(98, (long)&h->lock, 1 /* FUTEX_WAKE */, 1, 0, 0, 0); }
+static void unlock(hdr *h) { if (__atomic_exchange_n(&h->lock, 0, __ATOMIC_RELEASE) & WAITERS) sc(98, (long)&h->lock, 1 /* FUTEX_WAKE */, 1, 0, 0, 0); }
 static void changed(hdr *h) { __atomic_add_fetch(&h->seq, 1, __ATOMIC_RELEASE); sc(98, (long)&h->seq, 1, 0x7fffffff, 0, 0, 0); }
 /* Waits until seq changes from s (the lock is not held). deadline: 0 = none, else CLOCK_MONOTONIC in ns. */
 static long wait_seq(hdr *h, uint32_t s, long deadline) {
@@ -216,6 +232,21 @@ static void perm_out(char *b, hdr *h, long id) { /* struct ipc64_perm: key uid g
 static struct { unsigned long addr, len; long id; int pid; } att[NATT]; /* pid: the process that attached (a fork child inherits the entry and the mapping) */
 static uint32_t att_lock;
 
+/* The attaches of each process, in the header page of a segment (offset 1024; the old header page has zeros there). nattch counts
+   them; prune drops the attaches of a process that is gone (a kill: no exit_group). Was: a killed process kept its attaches, and
+   PostgreSQL refused to start on its old segment ("pre-existing shared memory block is still in use"). [lock] is held. */
+#define NAP 64
+typedef struct { int32_t pid; uint32_t n; } apid;
+#define APIDS(h) ((apid *)((char *)(h) + 1024))
+static void att_count(hdr *h, int p, int d) {
+  apid *a = APIDS(h); int f = -1;
+  for (int i = 0; i < NAP; i++) { if (a[i].pid == p) { f = i; break; } if (f < 0 && !a[i].pid) f = i; }
+  if (f >= 0 && (a[f].pid == p || d > 0)) { a[f].pid = p; a[f].n += d; if (!a[f].n) a[f].pid = 0; }
+}
+static void prune(hdr *h) {
+  apid *a = APIDS(h);
+  for (int i = 0; i < NAP; i++) if (a[i].pid && gone_pid(a[i].pid)) { h->nattch -= a[i].n < h->nattch ? a[i].n : h->nattch; a[i].pid = 0; a[i].n = 0; }
+}
 static long x_shmat(long id, unsigned long addr, long flg) {
   hdr *h; long e = get(0, id, &h); if (e) return e;
   if (setdir()) return E(ENOMEM_);
@@ -235,7 +266,7 @@ static long x_shmat(long id, unsigned long addr, long flg) {
   for (int i = 0; i < NATT && !ok; i++) if (!att[i].addr) { att[i].addr = m; att[i].len = len; att[i].id = id; att[i].pid = (int)pid(); ok = 1; }
   __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
   if (!ok) { sc(215, m, len, 0, 0, 0, 0); return E(ENOMEM_); }
-  lock(h); h->nattch++; h->atime = now(); h->lpid = (int32_t)pid(); unlock(h);
+  lock(h); h->nattch++; att_count(h, (int)pid(), 1); h->atime = now(); h->lpid = (int32_t)pid(); unlock(h);
   return m;
 }
 /* One attach less: the header of segment id, and the file goes when the segment is removed and the last attach is gone. */
@@ -246,7 +277,7 @@ static void shm_detach_hdr(long id) {
   long m = mapfile(fd, PG, 0); sc(57, fd, 0, 0, 0, 0, 0);
   if (m < 0 && m > -4096) return;
   hdr *h = (hdr *)m; int gone = 0;
-  lock(h); if (h->nattch) h->nattch--; h->dtime = now(); h->lpid = (int32_t)pid(); gone = h->removed && !h->nattch; unlock(h);
+  lock(h); if (h->nattch) h->nattch--; att_count(h, (int)pid(), -1); h->dtime = now(); h->lpid = (int32_t)pid(); gone = h->removed && !h->nattch; unlock(h);
   sc(215, m, PG, 0, 0, 0, 0);
   if (gone) rmfile(0, id);
 }
@@ -287,13 +318,14 @@ static long x_shmctl(long id, long cmd, char *buf) {
   switch (cmd) {
   case IPC_STAT: case 13: case 15: /* SHM_STAT SHM_STAT_ANY */
     if (!buf) return E(EFAULT_);
+    lock(h); prune(h); unlock(h);
     zero(buf, 112); perm_out(buf, h, id);
     *(int64_t *)(buf + 48) = h->size; *(int64_t *)(buf + 56) = h->atime; *(int64_t *)(buf + 64) = h->dtime; *(int64_t *)(buf + 72) = h->ctime;
     *(int32_t *)(buf + 80) = h->cpid; *(int32_t *)(buf + 84) = h->lpid; *(uint64_t *)(buf + 88) = h->nattch;
     return cmd == IPC_STAT ? 0 : id;
   case IPC_SET: if (!buf) return E(EFAULT_); lock(h); h->mode = *(uint32_t *)(buf + 20) & 0777; h->ctime = now(); unlock(h); return 0;
   case IPC_RMID: {
-    lock(h); int gone = !h->nattch; h->removed = 1; unkey(0, h, id); unlock(h);
+    lock(h); prune(h); int gone = !h->nattch; h->removed = 1; unkey(0, h, id); unlock(h);
     if (gone) rmfile(0, id);
     return 0;
   }
@@ -521,7 +553,7 @@ long fr_sysv_proc(int kind, long flags) {
       hdr *h; if (get(kind, id, &h)) continue;
       size_t k = 0;
       pad(m, &k, h->key, 10, 0); m[k++] = ' '; pad(m, &k, id, 10, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->mode, 4, 1); m[k++] = ' ';
-      if (kind == 0) { pad(m, &k, h->size, 21, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->nattch, 5, 0); }
+      if (kind == 0) { lock(h); prune(h); unlock(h); pad(m, &k, h->size, 21, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->nattch, 5, 0); }
       else if (kind == 1) pad(m, &k, h->size, 10, 0);
       else { m[k++] = ' '; pad(m, &k, h->cbytes, 10, 0); m[k++] = ' '; pad(m, &k, h->nattch, 10, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); }
       for (int j = 0; j < 4; j++) { m[k++] = ' '; pad(m, &k, 0, 5, 0); }                /* uid gid cuid cgid: root */

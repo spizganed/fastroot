@@ -18,9 +18,9 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 - **Fake root** (`translate.c`): `chown` keeps the owner in the xattr `user.fr.owner`, and `stat` shows it. A call of the root that gets EACCES runs again with the owner bits it needs.
 - **Stub** (`stub.S`): keeps x16, x17 and x30 in a 32-byte frame on the stack. A patched site changes only x0, as a real svc does (LLVM code keeps values in x16 and x17 across a syscall). A path call gets a 288-byte frame (registers for the hook, and the program's registers, which come back after the call). No FP register is saved (`-mgeneral-regs-only`).
   `clone` and `clone3` can start the child on a new stack: `fr_common` drops the stub frame before the svc and returns to a second stub tail that uses no stack. Was: the return address in x16 and no stack; Claude Code then read no file above 256 KB.
-- `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps with `MAP_SHARED`; a futex in its header is the lock, a second one the wait for a change. A key is a symbolic link to the id.
+- `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps with `MAP_SHARED`; a futex in its header is the lock (it holds the pid of the owner), a second one the wait for a change. A key is a symbolic link to the id. The header page of a segment keeps the pids that attached, so a killed process leaves no attach and no lock.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro; `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh` (103 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
+- `compat.sh` (104 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
 
 ## Main flow
 

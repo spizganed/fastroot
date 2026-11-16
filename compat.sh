@@ -310,6 +310,18 @@ import ctypes
 l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int]
 i=l.shmget(0,4096,0o1600); a=l.shmat(i,None,0); l.shmctl(i,0,None); b=l.shmat(i,None,0); print(\"attached\" if b not in (None,2**64-1) else \"failed\")"' 'attached'
 
+# A process that is killed (no exit_group) leaves no attach and no lock: nattch drops its attaches, and a lock of a dead owner is taken
+# after 1 s. Was: nattch stayed 1 and the semaphore hung (PostgreSQL refused to start after a kill of the app).
+check sysv-killed python3 'timeout -s KILL 20 python3 -c "
+import ctypes,os,struct,time
+l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int]
+i=l.shmget(0,4096,0o1600); p=os.fork()
+if p==0:
+    l.shmat(i,None,0); os.kill(os.getpid(),9)
+os.waitpid(p,0); b=ctypes.create_string_buffer(112); l.shmctl(i,2,b); n=struct.unpack_from(\"Q\",b,88)[0]
+s=l.semget(0,1,0o1600); f=os.open(\"/dev/shm/.fr-sysv/sem.%d\"%s,os.O_RDWR); os.pwrite(f,struct.pack(\"I\",p),4)
+t=time.time(); r=l.semop(s,(ctypes.c_short*3)(0,1,0),1); d=time.time()-t
+l.shmctl(i,0,None); l.semctl(s,0,0); print(\"nattch\",n,\"semop\",r,d<5)"' 'nattch 0 semop 0 True'
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'
