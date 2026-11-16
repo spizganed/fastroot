@@ -1519,6 +1519,8 @@ static void peer_fix(char *sa, int *lp) {
     if (l != pl) { sa[2 + l] = 0; *lp = 2 + l + 1; }
   }
 }
+/* A path that ends with a slash names a folder. The walk drops that slash, so a call on a file would succeed (test -f file/ was true). */
+static int tslash(const char *p) { size_t n = slen(p); return n > 1 && p[n - 1] == '/'; }
 static int hook(long *r, char *scr);
 long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int kind, long flags); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
@@ -1627,6 +1629,14 @@ static int hook(long *r, char *scr) {
   /* The id rules of the kernel (kernel/sys.c): the fake CAP_SETUID and CAP_SETGID belong to a process with the effective uid 0 (that is the
      only fake capability fastroot has). A process without it may only set an id to one of its three. Was: any id, always; a program that
      dropped root (sshd, tor, apt) could get it back. */
+  /* Calls that only a real root may make. A root in a container gets 0 for them (proot does the same): debootstrap, arch-chroot and
+     hostname scripts go on. The change has no effect. A user other than root gets EPERM. Was: ENOSYS. */
+  case 39: case 40: case 161: case 162: r[0] = fid[0][1] == 0 ? 0 : -1; return 1; /* umount2 mount sethostname setdomainname */
+  case 151: case 152: {                                         /* setfsuid setfsgid: the answer is the old id */
+    static uint32_t fsid[2] = {0xffffffff, 0xffffffff};
+    int k = nr == 152; uint32_t id = r[0] & 0xffffffff, old = fsid[k] == 0xffffffff ? fid[k][1] : fsid[k];
+    if (fid[0][1] == 0 || id == fid[k][0] || id == fid[k][1] || id == fid[k][2]) fsid[k] = id;
+    r[0] = old; return 1; }
   case 146: case 144: {                                         /* setuid setgid */
     int k = nr == 144; uint32_t id = r[0] & 0xffffffff;
     if (fid[0][1] == 0) fid[k][0] = fid[k][1] = fid[k][2] = id;
@@ -1737,6 +1747,7 @@ static int hook(long *r, char *scr) {
       if (kind >= 0) { r[0] = fr_sysv_proc(kind, r[2]); return 1; }
     }
     if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != 0) { r[0] = e; return 1; }
+    int ts56 = r[1] && tslash((const char *)r[1]);
     TR(1, r[0], !(r[2] & 0x8000), out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     if ((fid[0][1] || fid[1][1]) && (r[2] & 0100) && r[1]) {       /* O_CREAT by a fake user other than root: a new file gets its owner */
@@ -1745,7 +1756,12 @@ static int hook(long *r, char *scr) {
       if (fd >= 0 && !had) new_owner_fd(fd, out2);
       r[0] = fd; return 1;
     }
-    r[0] = run_root(56, r, rest, lnk); return 1;
+    r[0] = run_root(56, r, rest, lnk);
+    if (r[0] >= 0 && ts56 && !(r[2] & 0200000)) { /* "file/": not a folder */
+      uint64_t fs[16];
+      if (sc(80, r[0], (long)fs, 0, 0, 0, 0) == 0 && (((uint32_t *)fs)[4] & 0170000) != 0040000) { sc(57, r[0], 0, 0, 0, 0, 0); r[0] = -20; } /* ENOTDIR */
+    }
+    return 1;
   case 437:                                                     /* openat2 */
     /* A resolve flag (RESOLVE_BENEATH, RESOLVE_IN_ROOT, ...) keeps the path inside the folder of the dirfd, a host folder already.
        A translated path is absolute and fails (GNU tar 1.35: "Cannot open: Invalid cross-device link"). So the path stays as it is.
@@ -1753,16 +1769,20 @@ static int hook(long *r, char *scr) {
     if (((uint64_t *)r[2])[2]) break;
     TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
   case 79: {                                                    /* newfstatat */
+    int ts = r[1] && tslash((const char *)r[1]);
     TR(1, r[0], !(r[3] & 0x100), out);
     if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; } /* x on the folders */
     long n = sc(79, r[0], r[1], r[2], r[3], 0, 0);
+    if (n == 0 && ts && !(r[3] & 0x100) && (*(uint32_t *)((char *)r[2] + 16) & 0170000) != 0040000) n = -20; /* ENOTDIR */
     if (n == 0) { stat_owner(r[0], (r[3] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[3] & 0x100), *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 24), out2); if ((r[3] & 0x1000) && !((const char *)r[1])[0]) l2s_nlink_fd(r[0], *(uint32_t *)((char *)r[2] + 16), (uint32_t *)((char *)r[2] + 20)); else l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[2] + 20)); }
     r[0] = n; return 1;
   }
   case 291: {                                                   /* statx: uid at 20, gid at 24 */
+    int ts = r[1] && tslash((const char *)r[1]);
     TR(1, r[0], !(r[2] & 0x100), out);
     if (fid[0][1] && fr_dac && r[1] && ((const char *)r[1])[0] && (e = path_ok(r[0], (const char *)r[1], 0, 0, out2, rest, lnk)) < 0) { r[0] = e; return 1; }
     long n = sc(291, r[0], r[1], r[2], r[3], r[4], 0);
+    if (n == 0 && ts && !(r[2] & 0x100) && (r[3] & 1) && (*(uint16_t *)((char *)r[4] + 28) & 0170000) != 0040000) n = -20; /* ENOTDIR */
     if (n == 0) { stat_owner(r[0], (r[2] & 0x1000) && !((const char *)r[1])[0] ? 0 : (const char *)r[1], !(r[2] & 0x100), *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 20), out2); if ((r[2] & 0x1000) && !((const char *)r[1])[0]) l2s_nlink_fd(r[0], *(uint16_t *)((char *)r[4] + 28), (uint32_t *)((char *)r[4] + 16)); else l2s_nlink((const char *)r[1], (uint32_t *)((char *)r[4] + 16)); }
     r[0] = n; return 1;
   }

@@ -60,6 +60,12 @@ c = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); c.bind(\"/tmp/sk/c\"); c.s
 print(s.recvfrom(10)[1])
 "' '^/tmp/sk/c'
 check proc-exe - 'sleep 30 & P=$!; readlink /proc/$P/exe; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
+check trailing-slash - 'echo a > tf; test -f tf/ && echo wrong; test -d tf/ && echo wrong2; cat tf/ 2>&1 | head -1; mkdir td; test -d td/ && echo dir-ok' 'Not a directory.*dir-ok|ot a directory dir-ok'
+check root-only-calls python3 'python3 -c "
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+print(libc.sethostname(b\"fr-test\", 7), libc.setfsuid(0))
+"' '^0 0'
 check spawn-leak python3 'python3 -c "
 import os
 def vm():
