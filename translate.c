@@ -1782,7 +1782,7 @@ static long dac(long nr, long *r) {
     if (!p || (f & 010000000)) return 0;                          /* O_PATH */
     const char *a = absp(r[0], p, b1); if (!a || !underroot(a)) return 0;
     kst st; long ex = sc(79, AT_FDCWD, (long)a, (long)&st, (f & 0100000) ? 0x100 : 0, 0, 0);
-    if (ex < 0) return !(f & 0100) ? 0 : a == b1 ? parent_ok(AT_FDCWD, a, 0, b2, b3, b1) : parent_ok(AT_FDCWD, a, 0, b1, b2, b3);
+    if (ex < 0) return !(f & 0100) ? 0 : parent_ok(r[0], p, 0, b1, b2, b3); /* the path as given: a relative path walks from its folder */
     uint32_t want = ((f & 3) != 1 ? 4 : 0) | ((f & 3) || (f & 01000) ? 2 : 0);
     if ((f & 0300) == 0300) return 0;                             /* O_CREAT|O_EXCL on a name that exists: EEXIST from the kernel */
     long e = walk(a, rel_from(a, p), b2, b3); if (e) return e;

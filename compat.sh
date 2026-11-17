@@ -266,7 +266,7 @@ for f in (lambda: os.mknod(\"/tmp/un.%d\" % os.getpid(), 0o20600, os.makedev(1, 
   except OSError as e: print(e.errno, end=\" \")"' '^1 1'
 check user-rights runuser 'runuser -u nobody -- sh -c "(echo x > /etc/compat-no-$$) 2>/dev/null || echo w-no; cat /etc/shadow >/dev/null 2>&1 || echo r-no; ls /root >/dev/null 2>&1 || echo x-no; head -c4 /etc/passwd; echo; touch /tmp/compat-ur.$$ && rm /tmp/compat-ur.$$ && echo own-ok" | tr "\n" " "' 'w-no r-no x-no root own-ok'
 # A relative path needs x on the working folder and after it, not above it (Linux). Was: EACCES under /root (mode 0700).
-check user-cwd-relative runuser 'rm -rf /root/cr.$$; mkdir -m 755 /root/cr.$$; echo hi > /root/cr.$$/f; chmod 644 /root/cr.$$/f; cd /root/cr.$$ && runuser -u nobody -- sh -c "cat f; cat /root/cr.$$/f 2>/dev/null || echo abs-no" | tr "\n" " "; cd /; rm -rf /root/cr.$$' '^hi abs-no'
+check user-cwd-relative runuser 'rm -rf /root/cr.$$; mkdir -m 755 /root/cr.$$; chown nobody /root/cr.$$; echo hi > /root/cr.$$/f; chmod 644 /root/cr.$$/f; cd /root/cr.$$ && runuser -u nobody -- sh -c "cat f; cat /root/cr.$$/f 2>/dev/null || echo abs-no; touch g 2>/dev/null || echo new-no" | tr "\n" " "; cd /; rm -rf /root/cr.$$' '^hi abs-no $'
 fi
 check tcp-loopback python3 'python3 -c "
 import socket
