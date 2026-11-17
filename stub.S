@@ -74,6 +74,7 @@ fr_common:
 	stp x10, x11, [sp, #96]
 	stp x12, x13, [sp, #112]
 	stp x14, x15, [sp, #128]
+	str x29, [sp, #144]         // for gdb (gdb/fastroot-gdb.py): the hook can change x29 while it runs
 	stp x0, x1, [sp, #160]      // the registers as the program gave them: the hook rewrites the copy above (a path in its scratch)
 	stp x2, x3, [sp, #176]
 	stp x4, x5, [sp, #192]

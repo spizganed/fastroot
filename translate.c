@@ -1292,6 +1292,19 @@ static long peer_auxv(long pid, char *out, char *buf, long bl) {
   sc(57, fd, 0, 0, 0, 0, 0);
   return (long)w;
 }
+/* gdb has no unwind data for the code of fastroot (stub.S, the hook): a thread that waits in a system call showed a broken backtrace.
+   gdb looks for an auto-load script of each object in /usr/share/gdb/auto-load/<path of the object>-gdb.py. When the system has no
+   such file, the open of one for reading gets a memfd with the unwinder of fastroot (gdb/fastroot-gdb.py; it registers once).
+   Returns the fd, or err when the path is no such script. */
+extern const char fr_gdbpy[]; /* gdbpy.S */
+static long gdb_script(const char *p, long flags, long err) {
+  size_t n = slen(p);
+  if (!pre(p, "/usr/share/gdb/auto-load/") || n < 32 || !streq(p + n - 7, "-gdb.py") || (flags & 3)) return err;
+  long mf = sc(279, (long)"fastroot-gdb.py", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
+  if (mf < 0) return err;
+  sc(64, mf, (long)fr_gdbpy, slen(fr_gdbpy), 0, 0, 0); sc(62, mf, 0, 0, 0, 0, 0);
+  return mf;
+}
 #define NOFAKE (1L << 40)
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status, 5 auxv */
@@ -2179,6 +2192,7 @@ static int hook(long *r, char *scr) {
       mcopy(out, fr_root, fr_rootlen); mcopy(out + fr_rootlen, "/dev", 5); r[1] = (long)out;
       r[0] = sc(56, AT_FDCWD, r[1], r[2], r[3], 0, 0); return 1;
     }
+    const char *vp56 = (const char *)r[1];
     TR(1, r[0], !(r[2] & 0x8000), out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     if (ts56 && !(r[2] & 040000)) { /* "name/" before the open: the translation drops the slash. Was: O_CREAT made a file "name" and
@@ -2199,6 +2213,7 @@ static int hook(long *r, char *scr) {
       r[0] = fd; return 1;
     }
     r[0] = run_root(56, r, rest, lnk);
+    if (r[0] == -2 && vp56) r[0] = gdb_script(vp56, r[2], r[0]); /* vp56: the path of the program (TR changed r[1]) */
     if (r[0] >= 0 && ts56 && !(r[2] & 040000)) { /* "file/": not a folder */
       uint64_t fs[16];
       if (sc(80, r[0], (long)fs, 0, 0, 0, 0) == 0 && (((uint32_t *)fs)[4] & 0170000) != 0040000) { sc(57, r[0], 0, 0, 0, 0, 0); r[0] = -20; } /* ENOTDIR */

@@ -400,6 +400,13 @@ print(\"entry-in-exe\" if m and m[0] == os.readlink(\"/proc/%s/exe\" % p) else \
 # gdb: a breakpoint in the program hits (the SIGTRAP of the exec comes after the launcher maps the program). Was: the program ran to the end.
 check gdb-break gdb 'printf "int sq(int x) { return x * x; }\nint main(void) { int b = sq(3); return b - 9; }\n" > g.c && gcc -g -O0 -o g g.c && gdb -q -batch -ex "break sq" -ex run -ex bt -ex finish -ex next -ex continue ./g 2>&1 | awk "/^#1 .* main /{a=1} /Value returned is .* = 9/{b=1} /exited normally/{c=1} END{print a b c}"' '^111'
 check gdb-crash gdb 'printf "int main(void) { int *p = 0; *p = 1; return 0; }\n" > gc.c && gcc -g -O0 -o gc gc.c && gdb -q -batch -ex run -ex bt ./gc 2>&1 | grep -c "^#0 .*main .*gc.c:1"' '^1'
+# gdb: a thread that waits in a system call has its pc in the stub code of fastroot; gdb/fastroot-gdb.py (a missing auto-load script
+# that the hook gives) unwinds it back to the program. Was: the backtrace stopped after frame 0 (gdb -p of a program in sleep).
+check gdb-attach gdb 'printf "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n" > ga.c && gcc -g -O0 -o ga ga.c && ./ga & sleep 1; p=$(pgrep -n -x ga); gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at ga.c"; kill $p' '^1'
+# a thread in the hook itself: the open of a FIFO waits for a writer
+check gdb-attach-hook gdb 'mkfifo gf && printf "#include <fcntl.h>\nint main(void) { return open(\"gf\", O_RDONLY); }\n" > gh.c && gcc -g -O0 -o gh gh.c && ./gh & sleep 1; p=$(pgrep -n -x gh); gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at gh.c"; kill $p' '^1'
+# a syscall stop at the svc of a path call (fr_svc_hooked), pc after the svc
+check gdb-catch-syscall gdb 'printf "#include <unistd.h>\nint main(void) { return chdir(\"/tmp\"); }\n" > gs.c && gcc -g -O0 -o gs gs.c && gdb -q -batch -ex "catch syscall chdir" -ex run -ex bt ./gs 2>&1 | grep -c " main () at gs.c"' '^1'
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'

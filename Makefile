@@ -10,17 +10,17 @@ translate.o: translate.c sys.h
 	$(CC) $(CFLAGS) $(HOOK) -c -o $@ translate.c
 sysv.o: sysv.c sys.h
 	$(CC) $(CFLAGS) $(HOOK) -c -o $@ sysv.c
-libfastroot.so: patch.c stub.S scan.h pathnr.h translate.o sysv.o
-	$(CC) $(CFLAGS) -shared -fPIC -mgeneral-regs-only -fvisibility=hidden -Wl,-z,now -Wl,-z,max-page-size=16384 -o $@ patch.c stub.S translate.o sysv.o
+libfastroot.so: patch.c stub.S gdbpy.S gdb/fastroot-gdb.py scan.h pathnr.h translate.o sysv.o
+	$(CC) $(CFLAGS) -shared -fPIC -mgeneral-regs-only -fvisibility=hidden -Wl,-z,now -Wl,-z,max-page-size=16384 -o $@ patch.c stub.S gdbpy.S translate.o sysv.o
 
 # The launcher has no libc. It is linked high (0x1000000000): python and gcc are not PIE and want 0x400000.
-fastroot-launch: launch.c static.c translate.c sysv.c stub.S sys.h scan.h pathnr.h
-	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-z,max-page-size=16384 -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c static.c translate.c sysv.c stub.S
+fastroot-launch: launch.c static.c translate.c sysv.c stub.S gdbpy.S gdb/fastroot-gdb.py sys.h scan.h pathnr.h
+	$(CC) -O2 -Wall -static -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-z,max-page-size=16384 -Wl,-Ttext-segment=0x1000000000 -o $@ launch.c static.c translate.c sysv.c stub.S gdbpy.S
 
 # Tests only: the same launcher as a static-PIE. The launcher of the app maps it as its loader (FR_VIA), so a new launcher runs with no APK.
 LAUNCH_FLAGS = -O2 -Wall -nostdlib -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -fvisibility=hidden -Wl,-z,norelro -Wl,-z,max-page-size=16384
-fastroot-launch-pie: launch.c static.c translate.c sysv.c stub.S sys.h scan.h pathnr.h
-	$(CC) $(LAUNCH_FLAGS) -fPIE -static-pie -DFR_PIE -o $@ launch.c static.c translate.c sysv.c stub.S
+fastroot-launch-pie: launch.c static.c translate.c sysv.c stub.S gdbpy.S gdb/fastroot-gdb.py sys.h scan.h pathnr.h
+	$(CC) $(LAUNCH_FLAGS) -fPIE -static-pie -DFR_PIE -o $@ launch.c static.c translate.c sysv.c stub.S gdbpy.S
 
 # Small programs that print what fastroot shows them (debug/README.md). They are not the test suite: that is compat.sh.
 PROBES = debug/scan debug/paths debug/links debug/exe debug/exec debug/pty debug/ifaddrs debug/seccomp
