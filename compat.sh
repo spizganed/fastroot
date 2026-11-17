@@ -91,8 +91,12 @@ fd = os.open(\"ltd\", os.O_RDONLY); open(\"ltf\", \"w\").close()
 try: os.truncate(\"ltf/x\", 0); e = 0
 except OSError as x: e = x.errno
 print(os.stat(\"ltr\").st_uid, os.stat(\"ltd\").st_uid, e)"; chmod $m .' '^65534 65534 20'
-# chown clears S_ISUID, and S_ISGID when the group has x, also for root (chown02). Root chmods a name in a folder with mode 0. Was: 6770; EACCES.
-check ltp-chown-chmod - 'echo x > ltc; chmod 6770 ltc; chown 1:1 ltc; stat -c %a ltc; mkdir lt0; echo x > lt0/f; chmod 0 lt0; chmod 640 lt0/f && echo chmod-ok; chmod 700 lt0/.; stat -c %a lt0; chmod 755 lt0' '^770 chmod-ok 700'
+# chown clears S_ISUID, and S_ISGID when the group has x, also for root (chown02). Root chmods and touches a name in a folder with mode 0. Was: 6770; EACCES.
+check ltp-chown-chmod - 'echo x > ltc; chmod 6770 ltc; chown 1:1 ltc; mkdir lt0; echo x > lt0/f; chmod 0 lt0; echo $(stat -c %a ltc) $(chmod 640 lt0/f && echo chmod-ok) $(touch -d @0 lt0/f && echo touch-ok); chmod 700 lt0/.; stat -c %a lt0; chmod 755 lt0' '^770 chmod-ok touch-ok 700'
+# Root: access of a name in a folder with no x, and unlinkat(dirfd, name) in a folder 0444 (LTP access01 and its cleanup). Was: EACCES.
+check ltp-root-noexec-dir python3 'mkdir lta; echo a > lta/f; echo b > lta/g; chmod 0444 lta; python3 -c "import os
+fd = os.open(\"lta\", os.O_RDONLY | os.O_DIRECTORY)
+print(os.access(\"lta/f\", os.W_OK), end=\" \"); os.unlink(\"g\", dir_fd=fd); print(\"unlinked\")"; chmod 755 lta' '^True unlinked'
 check root-only-calls python3 'python3 -c "
 import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)

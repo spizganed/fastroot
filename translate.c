@@ -1349,7 +1349,10 @@ static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *ol
 /* The folder that holds p, in b: a write in it needs w and x (0300), a stat of a name in it needs x (0100). */
 static int lend_dir(long dfd, const char *p, char *b, uint32_t bits, uint32_t *old) {
   size_t n = slen(p), k = n; while (k && p[k - 1] == '/') k--; while (k && p[k - 1] != '/') k--;
-  if (!k) { b[0] = '.'; b[1] = 0; } else { if (k > PATHMAX - 1) return 0; mcopy(b, p, k); b[k] = 0; }
+  /* A name with no folder: the folder of dfd or the working folder by its /proc link. A lookup of "." in it needs x on it.
+     Was: "."; an unlinkat(dirfd, name) of root in a folder with no x got EACCES (LTP tst_rmdir). */
+  if (!k) { if (dfd == AT_FDCWD) mcopy(b, "/proc/self/cwd", 15); else fdlink(b, dfd); }
+  else { if (k > PATHMAX - 1) return 0; mcopy(b, p, k); b[k] = 0; }
   return lend(dfd, b, 1, bits, old);
 }
 #define lend_parent(d, p, b, o) lend_dir(d, p, b, 0300, o)
@@ -1366,7 +1369,7 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
   }
   case 33: case 34: case 35: d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1); break;
   case 36: d1 = r[1]; p1 = (const char *)r[2]; l1 = lend_parent(d1, p1, b1, &o1); break;
-  case 53: case 79: case 291: { /* chmod, stat of a name in a folder with mode 0. Not "dir/." or "dir/..": the chmod would be undone */
+  case 53: case 79: case 88: case 291: { /* chmod, stat, utimes of a name in a folder with mode 0. Not "dir/." or "dir/..": the chmod would be undone */
     d1 = r[0]; p1 = (const char *)r[1];
     if (!p1 || !p1[0]) break;
     size_t k = slen(p1); while (k > 1 && p1[k - 1] == '/') k--; size_t b = k; while (b && p1[b - 1] != '/') b--;
@@ -1547,23 +1550,30 @@ static long dac_chown(long dfd, const char *p, int follow, uint32_t nu, uint32_t
    app uid, so root saw EACCES for W_OK on a file with mode 0444 too. */
 static long fake_access(long dfd, const char *p, long mode, long flags) {
   char b1[PATHMAX], b2[PATHMAX], b3[PATHMAX];
-  kst st; long n = sc(79, dfd, (long)p, (long)&st, (flags & 0x100) ? 0x100 : 0, 0, 0);
-  if (n < 0) return n;
-  if (!(mode & 7)) return 0;                                      /* F_OK */
-  if (st.uid != (uint32_t)fr_uid) return 1;                       /* not ours: the kernel answers */
-  if (fr_dac && ((flags & 0x200) ? fid[0][1] : fid[0][0])) { const char *a = absp(dfd, p, b1); if (a && !underroot(a)) return 1; } /* a bind: the kernel answers */
   uint32_t id = (flags & 0x200) ? fid[0][1] : fid[0][0];
-  if (id && !fr_dac) return 1; /* the modes of the system are not kept: the kernel answers, as before */
+  kst st; long n = sc(79, dfd, (long)p, (long)&st, (flags & 0x100) ? 0x100 : 0, 0, 0), res;
+  /* Root and a name in a folder with no x: x on the folder for a moment (the root override; b2 is free, root needs no walk).
+     Was: EACCES (LTP access01). */
+  uint32_t lo = 0; int lent = 0;
+  if (n == -13 && !id && p[0] && (lent = lend_dir(dfd, p, b2, 0100, &lo))) n = sc(79, dfd, (long)p, (long)&st, (flags & 0x100) ? 0x100 : 0, 0, 0);
+  if (n < 0) { res = n; goto out; }
+  if (!(mode & 7)) { res = 0; goto out; }                         /* F_OK */
+  if (st.uid != (uint32_t)fr_uid) { res = 1; goto out; }          /* not ours: the kernel answers */
+  if (fr_dac && id) { const char *a = absp(dfd, p, b1); if (a && !underroot(a)) { res = 1; goto out; } } /* a bind: the kernel answers */
+  if (id && !fr_dac) { res = 1; goto out; } /* the modes of the system are not kept: the kernel answers, as before */
   if (id) {
     const char *a = absp(dfd, p, b1);
-    if (a) { uint32_t e0 = fid[0][1]; fid[0][1] = id; long e = walk(a, b2, b3); fid[0][1] = e0; if (e) return e; }
+    if (a) { uint32_t e0 = fid[0][1]; fid[0][1] = id; long e = walk(a, b2, b3); fid[0][1] = e0; if (e) { res = e; goto out; } }
   }
-  uint32_t u = 0, g = 0; long m = mark();
-  if ((st.mode & 0170000) != 0120000 && (m < 0 || st.gid == (uint32_t)m)) owner_get(dfd, p, !(flags & 0x100), &u, &g, b3);
-  uint32_t eg = fid[1][1]; if (!(flags & 0x200)) fid[1][1] = fid[1][0];
-  int ok = may(id, u, g, st.mode, mode & 7);
-  fid[1][1] = eg;
-  return ok ? 0 : -13;
+  { uint32_t u = 0, g = 0; long m = mark();
+    if ((st.mode & 0170000) != 0120000 && (m < 0 || st.gid == (uint32_t)m)) owner_get(dfd, p, !(flags & 0x100), &u, &g, b3);
+    uint32_t eg = fid[1][1]; if (!(flags & 0x200)) fid[1][1] = fid[1][0];
+    int ok = may(id, u, g, st.mode, mode & 7);
+    fid[1][1] = eg;
+    res = ok ? 0 : -13; }
+out:
+  if (lent) sc(53, dfd, (long)b2, lo, 0, 0, 0);
+  return res;
 }
 /* A unix socket bound or connected through "/proc/self/fd/N/name" (a long path): the kernel keeps that name, getsockname and
    getpeername must show the path that the program gave. Entries: fd, its inode (an fd number comes back), peer or own, path. */
@@ -2192,7 +2202,7 @@ static int hook(long *r, char *scr) {
   case 53: TR(1, r[0], 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(53, r, rest, lnk); return 1; /* fchmodat */
   case 52: if (fid[0][1] && (e = dac_fd_owner(r[0])) < 0) { r[0] = e; return 1; } return 0; /* fchmod: the owner only */
   case 452: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* fchmodat2 (kernel 6.6): glibc uses it for AT_SYMLINK_NOFOLLOW; was not translated */
-  case 88: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* utimensat */
+  case 88: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(88, r, rest, lnk); return 1; /* utimensat */
   case 36: TR(2, r[1], 0, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(36, r, rest, lnk); return 1; /* symlinkat: the target text stays */
   case 37: {                                                    /* linkat */
     TR(1, r[0], (!!(r[4] & 0x400)) | FORCE_ABS | KEEP_L2S, out);
