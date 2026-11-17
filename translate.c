@@ -2506,7 +2506,9 @@ static int hook(long *r, char *scr) {
       r[0] = sc(56, AT_FDCWD, r[1], r[2], r[3], 0, 0); return 1;
     }
     const char *vp56 = (const char *)r[1];
-    TR(1, r[0], !(r[2] & 0x8000), out);
+    /* O_CREAT|O_EXCL does not follow a last symbolic link: EEXIST from the kernel. Was: the walk followed it and made the target
+       (git apply --reject wrote through a .rej link: t4115). */
+    TR(1, r[0], !(r[2] & 0x8000) && (r[2] & 0300) != 0300, out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     if (fid[0][1] && fr_dac && (r[2] & 01000000) && r[1]) { /* O_NOATIME: only the owner (Linux). Was: 0 for a fake user (LTP open02) */
       uint32_t u, g, md; if (fowner(r[0], (const char *)r[1], !(r[2] & 0100000), &u, &g, &md, rest) > 0 && u != fid[0][1]) { r[0] = -1; return 1; }

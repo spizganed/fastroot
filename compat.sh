@@ -232,6 +232,10 @@ a = os.stat(\"cct\").st_ctime_ns; time.sleep(1.1); os.chown(\"cct\", 0, 0)
 print(os.stat(\"cct\").st_ctime_ns > a)
 try: os.chown(\"cctl/\", 0, 0); print(\"ok\")
 except OSError as e: print(e.errno)"' '^True 20'
+check open-excl-link python3 'rm -f oel oet; ln -s oet oel; python3 -c "
+import os
+try: os.open(\"oel\", os.O_WRONLY | os.O_CREAT | os.O_EXCL); print(\"made\")
+except OSError as e: print(e.errno)"; ls oet 2>&1 | grep -c "No such"' '^17 1'
 check exec-no-x python3 'printf "#!/bin/sh\necho ran\n" > nx.sh; chmod 644 nx.sh; python3 -c "
 import os
 for p in (\"./nx.sh\", \".\"):
