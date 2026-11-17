@@ -90,6 +90,29 @@ import os
 os.setreuid(1000, 1000)
 print(os.getresuid())
 "' '^\(1000, 1000, 1000\)'
+check setpriv-ids setpriv 'setpriv --reuid 65534 --regid 65534 --clear-groups id' '^uid=65534.* gid=65534'
+check setres-order python3 'python3 -c "
+import os, subprocess
+os.setgroups([]); os.setresgid(65534, 65534, 65534); os.setresuid(65534, 65534, 65534)
+a = os.getresgid()
+try: os.setgroups([]); b = \"regained\"
+except PermissionError: b = \"eperm\"
+try: os.setresgid(0, 0, 0); c = \"regained\"
+except PermissionError: c = \"eperm\"
+print(a, b, c)"' '^\(65534, 65534, 65534\) eperm eperm'
+check setres-keepcaps python3 'python3 -c "
+import os, ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl(8, 1, 0, 0, 0)
+os.setresuid(65534, 65534, 65534)
+class H(ctypes.Structure): _fields_ = [(\"v\", ctypes.c_uint32), (\"p\", ctypes.c_int)]
+D = ctypes.c_uint32 * 6
+h = H(0x20080522, 0); d = D()
+libc.capget(ctypes.byref(h), d); lost = d[0]
+d[0] = d[1]; d[3] = d[4]
+r = libc.capset(ctypes.byref(h), d)
+os.setgroups([]); os.setresgid(65534, 65534, 65534)
+print(lost, r, os.getresgid())"' '^0 0 \(65534, 65534, 65534\)'
 check exec-enoexec - 'printf "echo ok\n" > ns; chmod +x ns; sh -c ./ns; env ./ns; python3 -c "import subprocess; print(subprocess.run([\"./ns\"], capture_output=True).returncode)" 2>&1 | head -1' 'ok'
 check exec-not-aarch64 - 'printf "\177ELF\002\001\001\000" > x86; head -c 64 /dev/zero >> x86; chmod +x x86; ./x86 2>&1 | head -1; sh -c "./x86; echo rc=\$?" 2>&1 | tail -1' 'rc=(126|2|127|8)'
 check store-hidden - 'echo a > sa; ln sa sb; ls -A / | grep -c "^[.]l2s$"; python3 -c "import os; print(len([e for e in os.listdir(chr(47)) if e.startswith(chr(46) + chr(108))]))"; ls -A / | wc -l' '^0 0 [0-9]'

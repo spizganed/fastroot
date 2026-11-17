@@ -116,13 +116,15 @@ static uint32_t gfid[2][3]; /* the fake ids of the process that owns this memory
 /* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Was: a new program was root again
    (pg_createcluster sets the uid of postgres, then initdb said "cannot be run as root"). */
 #define NGRP 64
-static uint32_t gfgrp[NGRP]; static int gnfgrp; static char fkeepcaps; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
+static uint32_t gfgrp[NGRP]; static int gnfgrp; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
+static uint32_t gfcap[4]; /* the fake capabilities: effective words 0 and 1, then permitted words 0 and 1 */
+static char fkeepcaps; /* PR_SET_KEEPCAPS */
 /* The ids belong to a process, not to a memory. A vfork child shares the memory of its parent: glibc posix_spawn (resetids) and Go
    (SysProcAttr.Credential) set ids in that child, and the parent got them (os.setresuid then posix_spawn(resetids): the parent was
    changed). The globals above are the ids of the process that wrote first (fr_ids_tgid). A write by another process (a vfork child, or
    a fork child with a stale value) goes to a record of its own, found by its pid. A read looks there only once such a record exists
    (fr_ids_multi), so a process with no vfork child pays nothing. A record of a pid that is gone is reused. */
-typedef struct { long pid; uint32_t id[2][3]; uint32_t g[NGRP]; int ng; } idrec;
+typedef struct { long pid; uint32_t id[2][3]; uint32_t g[NGRP]; int ng; uint32_t cap[4]; } idrec;
 #define NIDREC 32
 static idrec fr_idtab[NIDREC];
 static long fr_ids_tgid; static char fr_ids_multi;
@@ -138,6 +140,7 @@ static idrec *id_record(int create) {
   if (!create) return 0;
   if (!free_rec) return 0; /* the table is full of live processes: the shared ids, as before */
   free_rec->pid = me; free_rec->ng = gnfgrp;
+  for (int i = 0; i < 4; i++) free_rec->cap[i] = gfcap[i];
   for (int i = 0; i < 6; i++) free_rec->id[i / 3][i % 3] = gfid[i / 3][i % 3];
   for (int i = 0; i < gnfgrp; i++) free_rec->g[i] = gfgrp[i];
   return free_rec;
@@ -145,6 +148,7 @@ static idrec *id_record(int create) {
 static uint32_t (*idp(void))[3] { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->id : gfid; }
 static uint32_t *grpp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->g : gfgrp; }
 static int *ngp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? &r->ng : &gnfgrp; }
+static uint32_t *capp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->cap : gfcap; }
 /* Before a write of the ids: a process that is not the owner of the globals gets its own record. */
 static void ids_prepare(void) {
   long me = sc(172, 0, 0, 0, 0, 0, 0);
@@ -154,15 +158,33 @@ static void ids_prepare(void) {
 #define fid idp()
 #define fgrp grpp()
 #define nfgrp (*ngp())
+#define fcap capp()
+/* The fake capabilities follow the kernel rules for the ids (capabilities(7)): a program that starts with the effective uid 0 has
+   all of them, any other starts with none, and the setuid family and capset change them. The effective set decides CAP_SETUID and
+   CAP_SETGID. Was: the effective uid 0 meant both, so setpriv --reuid U --regid G (it drops the uid first with KEEPCAPS, then puts
+   the capabilities back with capset) got EPERM from setresgid. */
+#define CAP_SETGID 6
+#define CAP_SETUID 7
+static void cap_full(uint32_t *c) { c[0] = c[2] = 0xffffffff; c[1] = c[3] = 0x1ff; }
+static int capok(int bit) { return (fcap[0] >> bit) & 1; }
+/* After a change of the uid: the rules of cap_emulate_setxuid in the kernel. */
+static void cap_setxuid(const uint32_t o[3]) {
+  uint32_t *c = fcap, (*n)[3] = fid;
+  int had = !o[0] || !o[1] || !o[2], has = !n[0][0] || !n[0][1] || !n[0][2];
+  if (had && !has && !fkeepcaps) c[0] = c[1] = c[2] = c[3] = 0;
+  if (!o[1] && n[0][1]) c[0] = c[1] = 0;
+  if (o[1] && !n[0][1]) { c[0] = c[2]; c[1] = c[3]; }
+}
 void fr_ids_init(const char *v) { /* after the 6 ids: the groups */
   /* No FR_IDS: root with the supplementary group 0, as initgroups gives a root login on Linux. Was: no group, so setgid dropped
      group 0 from "id -G" (coreutils chroot-credentials). */
-  if (!v) { fgrp[0] = 0; nfgrp = 1; return; }
+  if (!v) { fgrp[0] = 0; nfgrp = 1; }
   for (int i = 0; i < 6 + NGRP && v && *v; i++) {
     uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0');
     if (i < 6) fid[i / 3][i % 3] = x; else fgrp[nfgrp++] = x;
     if (*v == ',') v++;
   }
+  if (!fid[0][1]) cap_full(fcap);
 }
 char fr_trace;
 char fr_trace_file[300]; /* FR_TRACE=<file>: the trace goes to this file (a daemon has no stderr) */
@@ -2360,6 +2382,7 @@ static int hook(long *r, char *scr) {
   case 159: {                                                    /* setgroups(size, list): kept for this process and its programs */
     ids_prepare();
     long n = r[0] & 0xffffffff;
+    if (!capok(CAP_SETGID)) { r[0] = -1; return 1; }           /* EPERM */
     if (n > NGRP) { r[0] = -22; return 1; }
     for (long i = 0; i < n; i++) fgrp[i] = ((uint32_t *)r[1])[i];
     nfgrp = (int)n; r[0] = 0; return 1;
@@ -2373,31 +2396,34 @@ static int hook(long *r, char *scr) {
   case 151: case 152: {                                         /* setfsuid setfsgid: the answer is the old id */
     static uint32_t fsid[2] = {0xffffffff, 0xffffffff};
     int k = nr == 152; uint32_t id = r[0] & 0xffffffff, old = fsid[k] == 0xffffffff ? fid[k][1] : fsid[k];
-    if (fid[0][1] == 0 || id == fid[k][0] || id == fid[k][1] || id == fid[k][2]) fsid[k] = id;
+    if (capok(k ? CAP_SETGID : CAP_SETUID) || id == fid[k][0] || id == fid[k][1] || id == fid[k][2]) fsid[k] = id;
     r[0] = old; return 1; }
   case 146: case 144: {                                         /* setuid setgid */
     ids_prepare();
-    int k = nr == 144; uint32_t id = r[0] & 0xffffffff;
-    if (fid[0][1] == 0) fid[k][0] = fid[k][1] = fid[k][2] = id;
+    int k = nr == 144; uint32_t id = r[0] & 0xffffffff, o[3] = {fid[0][0], fid[0][1], fid[0][2]};
+    if (capok(k ? CAP_SETGID : CAP_SETUID)) fid[k][0] = fid[k][1] = fid[k][2] = id;
     else if (id == fid[k][0] || id == fid[k][2]) fid[k][1] = id;
     else { r[0] = -1; return 1; }                               /* EPERM */
+    if (!k) cap_setxuid(o);
     r[0] = 0; return 1; }
   case 145: case 143: {                                         /* setreuid setregid */
     ids_prepare();
-    int k = nr == 143; uint32_t re = r[0] & 0xffffffff, ee = r[1] & 0xffffffff, *f = fid[k];
-    if (fid[0][1] != 0) {
+    int k = nr == 143; uint32_t re = r[0] & 0xffffffff, ee = r[1] & 0xffffffff, *f = fid[k], o[3] = {fid[0][0], fid[0][1], fid[0][2]};
+    if (!capok(k ? CAP_SETGID : CAP_SETUID)) {
       if (re != 0xffffffff && re != f[0] && re != f[1]) { r[0] = -1; return 1; }
       if (ee != 0xffffffff && ee != f[0] && ee != f[1] && ee != f[2]) { r[0] = -1; return 1; }
     }
     if (re != 0xffffffff || (ee != 0xffffffff && ee != f[0])) f[2] = ee != 0xffffffff ? ee : f[1]; /* the saved id follows the effective id */
     if (re != 0xffffffff) f[0] = re;
     if (ee != 0xffffffff) f[1] = ee;
+    if (!k) cap_setxuid(o);
     r[0] = 0; return 1; }
   case 147: case 149: {                                         /* setresuid setresgid */
     ids_prepare();
-    int k = nr == 149; uint32_t *f = fid[k];
-    if (fid[0][1] != 0) for (int i = 0; i < 3; i++) { uint32_t v = r[i] & 0xffffffff; if (v != 0xffffffff && v != f[0] && v != f[1] && v != f[2]) { r[0] = -1; return 1; } }
+    int k = nr == 149; uint32_t *f = fid[k], o[3] = {fid[0][0], fid[0][1], fid[0][2]};
+    if (!capok(k ? CAP_SETGID : CAP_SETUID)) for (int i = 0; i < 3; i++) { uint32_t v = r[i] & 0xffffffff; if (v != 0xffffffff && v != f[0] && v != f[1] && v != f[2]) { r[0] = -1; return 1; } }
     for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) f[i] = r[i] & 0xffffffff;
+    if (!k) cap_setxuid(o);
     r[0] = 0; return 1; }
   case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
   case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
@@ -2740,15 +2766,21 @@ static int hook(long *r, char *scr) {
     if (n == -1 && (o == 8 /* PR_SET_KEEPCAPS */ || (!fid[0][1] && (o == 24 /* PR_CAPBSET_DROP */ || o == 28 /* PR_SET_SECUREBITS */ || o == 47 /* PR_CAP_AMBIENT */)))) n = 0;
     r[0] = n; return 1;
   }
-  case 90: {                                                     /* capget(header, data): root has all, others none */
+  case 90: {                                                     /* capget(header, data): the fake capabilities of this process */
     long n = sc(90, r[0], r[1], 0, 0, 0, 0);
-    if (n == 0 && r[1] && !fid[0][1]) { uint32_t *d = (uint32_t *)r[1]; uint32_t v = ((uint32_t *)r[0])[0];
-      int two = v == 0x20071026 || v == 0x20080522; d[0] = d[1] = 0xffffffff; d[2] = 0; if (two) { d[3] = d[4] = 0x1ff; d[5] = 0; } }
+    if (n == 0 && r[1]) { uint32_t *d = (uint32_t *)r[1]; uint32_t v = ((uint32_t *)r[0])[0], *c = fcap;
+      int two = v == 0x20071026 || v == 0x20080522; d[0] = c[0]; d[1] = c[2]; d[2] = 0; if (two) { d[3] = c[1]; d[4] = c[3]; d[5] = 0; } }
     r[0] = n; return 1;
   }
-  case 91: {                                                     /* capset: root may set any */
+  case 91: {                                                     /* capset: the rules of the kernel on the fake capabilities */
     long n = sc(91, r[0], r[1], 0, 0, 0, 0);
-    if (n == -1 && (!fid[0][1] || fkeepcaps)) n = 0;           /* after setuid with PR_SET_KEEPCAPS the caps stay (setpriv) */
+    if ((n == -1 || n == 0) && r[1]) {
+      uint32_t *d = (uint32_t *)r[1], v = ((uint32_t *)r[0])[0], *c = fcap;
+      int two = v == 0x20071026 || v == 0x20080522;
+      uint32_t ne[2] = {d[0], two ? d[3] : 0}, np[2] = {d[1], two ? d[4] : 0};
+      if ((np[0] & ~c[2]) || (np[1] & ~c[3]) || (ne[0] & ~np[0]) || (ne[1] & ~np[1])) n = -1; /* EPERM: more than the permitted set, or e not in p */
+      else { c[0] = ne[0]; c[1] = ne[1]; c[2] = np[0]; c[3] = np[1]; n = 0; }
+    }
     r[0] = n; return 1;
   }
   case 78: {                                                    /* readlinkat: strip the root from the answer */
