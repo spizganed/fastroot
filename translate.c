@@ -883,13 +883,20 @@ static void l2s_count(const char *p, long d) {
   if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
 }
 static int same_path(const char *a, const char *b) { size_t i = 0; while (a[i] && a[i] == b[i]) i++; return !a[i] && !b[i]; }
-/* fstat of an open file has no name: ask the file itself. Only a regular file with one link can be a hidden file of --link2symlink. */
+static void l2s_nlink(const char *p, uint32_t *nl);
+/* fstat of an open file has no name: ask the file itself. Only a regular file or a symbolic link (an O_PATH fd) with one link can be a
+   hidden file of --link2symlink. A symbolic link holds no xattr: its real path (/proc/self/fd/N) names the hidden file and its count. */
 static void l2s_nlink_fd(long fd, uint32_t mode, uint32_t *nl) {
-  if (*nl != 1 || (mode & 0170000) != 0100000 || fd < 0) return;
+  if (*nl != 1 || fd < 0 || ((mode & 0170000) != 0100000 && (mode & 0170000) != 0120000)) return;
   char p[32] = "/proc/self/fd/"; size_t k = 14; char d[12]; int dn = 0; long v = fd;
   do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
   while (dn) p[k++] = d[--dn];
   p[k] = 0;
+  if ((mode & 0170000) == 0120000) {
+    char rp[512]; long n = sc(78, AT_FDCWD, (long)p, (long)rp, sizeof rp - 1, 0, 0); /* readlinkat */
+    if (n > 0) { rp[n] = 0; l2s_nlink(rp, nl); }
+    return;
+  }
   char v2[16]; long n = sc(8, (long)p, (long)"user.fr.nlink", (long)v2, sizeof v2 - 1, 0, 0); /* only a count that fastroot keeps */
   long c = n > 0 ? l2s_parse(v2, n) : 0; /* getxattr: /proc/self/fd/N must be followed */
   if (c > 1) *nl = (uint32_t)c;

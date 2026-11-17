@@ -52,6 +52,11 @@ e = [x for x in os.scandir() if x.name == \"y2\"][0]
 print(a == b == c, b.st_nlink, os.readlink(\"y2\"), open(\"y3\").read().strip(), e.is_symlink(), e.inode() == a.st_ino, os.lstat(\"y4\") == os.lstat(\"hs\"), end=\" \")
 os.unlink(\"y1\"); print(os.lstat(\"y2\").st_nlink, os.readlink(\"y3\"), end=\" \")
 os.unlink(\"y2\"); os.unlink(\"y3\"); os.unlink(\"y4\"); os.unlink(\"hs\"); print(\"leak\", len(os.listdir(\"/.l2s\")) - n0)"' '^True 3 hs a True True True 2 hs leak 0'
+# fstat of an O_PATH fd of a hard-linked symbolic link shows the count. Was: 1 (only a regular file was asked).
+check hardlink-symlink-fstat python3 'echo a > ht; ln -s ht z1; ln -P z1 z2; python3 -c "
+import os
+fd = os.open(\"z2\", os.O_PATH | os.O_NOFOLLOW); s = os.fstat(fd); l = os.lstat(\"z2\")
+print(s.st_nlink, s.st_ino == l.st_ino, oct(s.st_mode)[:4])"; rm -f z1 z2 ht' '^2 True 0o12'
 # the text of a hard-linked symbolic link is followed from the folder of each name, as on Linux
 check hardlink-symlink-rel - '(mkdir -p q1/q2 && echo top > q1/t && echo deep > q1/q2/t && ln -s t q1/q2/s && ln -P q1/q2/s q1/s2 && cat q1/s2 q1/q2/s && readlink q1/s2 && rm q1/q2/s && cat q1/s2) | tr "\n" " "' '^top deep t top'
 # the links of proot (--link2symlink): a name, a hidden link ".l2s.X0001", the file ".l2s.X0001.0002" (the count in the name)
