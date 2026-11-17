@@ -72,6 +72,10 @@ check hardlink-move-rmdir - 'rm -rf hq ho; mkdir -p hq/d ho/d; echo a > hq/d/t; 
 check hardlink-move-deeper - 'rm -rf hd hs; mkdir -p hd/o hs; echo a > hd/o/f; ln hd/o/f hd/o/g; mv hd hs/; cat hs/hd/o/f hs/hd/o/g | tr -d "\\n"; echo; stat -c %h hs/hd/o/f; rm hs/hd/o/g; stat -c %h hs/hd/o/f' '^aa 2 1'
 check hardlink-ro - 'rm -f ro1 ro2; echo a > ro1; chmod 444 ro1; ln ro1 ro2; stat -c %h ro1; rm ro2; stat -c "%h %a" ro1' '^2 1 444'
 check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
+check groups-root python3 'python3 -c "
+import os, subprocess
+a = os.getgroups(); os.setgid(65534); b = os.getgroups(); os.setgroups([])
+print(a, b, subprocess.run([\"id\", \"-G\"], capture_output=True, text=True).stdout.strip())"' '^\[0\] \[0\] 65534 *$'
 check setuid-rules python3 'python3 -c "
 import os
 os.setresuid(0, 0, 0)

@@ -155,6 +155,9 @@ static void ids_prepare(void) {
 #define fgrp grpp()
 #define nfgrp (*ngp())
 void fr_ids_init(const char *v) { /* after the 6 ids: the groups */
+  /* No FR_IDS: root with the supplementary group 0, as initgroups gives a root login on Linux. Was: no group, so setgid dropped
+     group 0 from "id -G" (coreutils chroot-credentials). */
+  if (!v) { fgrp[0] = 0; nfgrp = 1; return; }
   for (int i = 0; i < 6 + NGRP && v && *v; i++) {
     uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0');
     if (i < 6) fid[i / 3][i % 3] = x; else fgrp[nfgrp++] = x;
@@ -527,9 +530,10 @@ static long fd_vpath(long fd, char *b) {
 }
 typedef struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } kst;
 static long owner_get(long dfd, const char *p, int follow, uint32_t *u, uint32_t *g, char *buf);
-/* FR_IDS=... for the ids [id] and the groups: 0 when all are 0 (root), or no room. */
+/* FR_IDS=... for the ids [id] and the groups: 0 when all ids are 0 and the groups are [0] (the start of root), or no room. An empty
+   group list gives the 6 ids only. */
 static char *ids_env(char **pool, char *end, uint32_t id[2][3]) {
-  if (!(id[0][0] | id[0][1] | id[0][2] | id[1][0] | id[1][1] | id[1][2] | nfgrp)) return 0;
+  if (!(id[0][0] | id[0][1] | id[0][2] | id[1][0] | id[1][1] | id[1][2]) && nfgrp == 1 && fgrp[0] == 0) return 0;
   int all = 6 + nfgrp;
   if (end - *pool < 7 + all * 11) return 0;
   char *ev = *pool; mcopy(ev, "FR_IDS=", 7); size_t k = 7;
