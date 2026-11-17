@@ -32,7 +32,7 @@ Noise in a log: `set_robust_list` ENOSYS, `ioctl` 0x5413 and 0x802c542a EACCES o
 - No user namespaces (`unshare` EINVAL), no mounts. `ptrace` works.
 - Fake root: `/proc/self/status` shows the real uid.
 - No device nodes: the app has no `CAP_MKNOD`, so `mknod` of a device by the fake root gives an empty file with `st_rdev` 0 (LTP `statx01`: 2 checks).
-- No mounts, so no read-only file system (LTP: the EROFS, EXDEV and EBUSY cases need a mount of a read-only file system or a loop device: `creat06`, `link08`, `unlink10`, `mkdir03`, `mkdirat02`, `rmdir02`, `chmod06`, `fchmod06`, `chown04`, `fchown04`, `fchownat03`, `lchown02`, `access04`, `utime06`, `utimes01`, `mknod07`, and the TBROK of `tst_device`). `mount` gives EPERM: the app has no `CAP_SYS_ADMIN`.
+- No mounts, so no read-only file system (LTP: the EROFS, EXDEV and EBUSY cases need a mount of a read-only file system or a loop device: `creat06`, `link08`, `unlink10`, `mkdir03`, `mkdirat02`, `rmdir02`, `chmod06`, `fchmod06`, `chown04`, `fchown04`, `fchownat03`, `lchown02`, `access04`, `utime06`, `utimes01`, `mknod07`, and the TBROK of `tst_device`). The app has no `CAP_SYS_ADMIN`: `unshare -m` gives EPERM, and fastroot answers `mount` of the fake root with 0 and no change (the test then finds no read-only file system).
 - ETXTBSY for a running program: fastroot runs the program through the launcher, so the kernel does not know which file runs (LTP `creat07`). Linux gives ETXTBSY only for the file of an `execve`.
 
 ## Behaviors that fix a past gap
