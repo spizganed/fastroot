@@ -358,6 +358,7 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
   size_t len;
   dfd = (int)dfd; /* a 32-bit value in a register can be zero-extended */
   if (!*p) return 1;
+  size_t pl0 = slen(p); const int tslash = pl0 > 1 && p[pl0 - 1] == '/'; /* p can be in [rest]: read it now */
   if (fr_nbind && p[0] != '/' && p[0] != '.') {
     int bi = bind_by_name(dfd, p, rest, lnk);
     if (bi >= 0) {
@@ -498,6 +499,9 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
       }
     }
   }
+  /* The last slash stays: the kernel then gives ENOTDIR for a file. Was: the walk followed "link/" to the file and dropped the slash,
+     so stat of a link to a file with a slash worked (coreutils stat-slash). */
+  if (tslash && len > 0 && len + 1 < PATHMAX && out[len - 1] != '/') out[len++] = '/';
   out[len] = 0;
   return 0;
 }
@@ -1233,7 +1237,9 @@ static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g
   if (n == -1 && ty != 0100000 && ty != 0040000) n = -95;
   uint32_t md = st.mode & 07777;
   if (kill && (n == 0 || n == -95) && (st.mode & 0170000) != 0040000) { if (md & 04000) md &= ~04000u; if ((md & 02000) && (md & 010)) md &= ~02000u; }
-  if (lend || md != (st.mode & 07777)) { if (!p) sc(52, dfd, md, 0, 0, 0, 0); else sc(53, dfd, (long)p, md, 0, 0, 0); }
+  /* A chmod to the same mode too: Linux changes st_ctime at each chown, also with the same ids. Was: no change (the configure of
+     gnulib found CHOWN_CHANGE_TIME_BUG, and its lchown then called lchmod: cp -p of a symbolic link failed with EOPNOTSUPP). */
+  if (lend || md != (st.mode & 07777) || n == 0 || n == -95) { if (!p) sc(52, dfd, md, 0, 0, 0, 0); else sc(53, dfd, (long)p, md, 0, 0, 0); }
   return n == -95 ? 0 : n; /* no xattrs in this file system: as before, no change */
 }
 
@@ -1708,26 +1714,30 @@ static void walk_forget(void) { walk_ok_len = 0; }
 /* x on each folder of the path inside the root, the root itself too. Not the last name. The store /.l2s (mode 0700) is not a folder of
    the path: a hard link is a second name on Linux. Was: a fake user could not run a program with a hard link (uutils id: su nobody
    -c id said "Permission denied" on a fresh install). */
-static long walk(const char *a, char *t, char *buf) {
+/* [from]: the length of the folder that a relative path starts from (0: an absolute path). As on Linux, a relative path needs x on that
+   folder and on the folders after it, not on the folders above it. Was: each folder from the root (a fake user in a folder under /root,
+   mode 0700, that root gave it with chdir before setuid, could open no file there: coreutils tests with chroot --user). */
+static size_t rel_from(const char *a, const char *p) { return a == p || p[0] == '/' ? 0 : slen(a) - slen(p) - 1; }
+static long walk(const char *a, size_t from, char *t, char *buf) {
   if (!underroot(a)) return 0;
+  if (from <= fr_rootlen) from = 0;
   size_t n = slen(a); if (n >= PATHMAX || n <= fr_rootlen) return 0;
   mcopy(t, a, n + 1);
   size_t last = n; while (last > fr_rootlen && t[last - 1] == '/') last--; while (last > fr_rootlen && t[last - 1] != '/') last--;
   long cl = walk_ok_len;
   if (cl && (size_t)cl == last && pre(t, walk_ok) && cl == (long)slen(walk_ok)) return 0;
-  char c = t[fr_rootlen]; t[fr_rootlen] = 0;
-  long e = check(AT_FDCWD, fr_rootlen ? t : "/", 1, 1, buf);
-  t[fr_rootlen] = c;
+  long e = 0;
+  if (!from) { char c = t[fr_rootlen]; t[fr_rootlen] = 0; e = check(AT_FDCWD, fr_rootlen ? t : "/", 1, 1, buf); t[fr_rootlen] = c; }
   if (e) return e;
   for (size_t i = fr_rootlen + 1; i < last; i++) {
-    if (t[i] != '/' || t[i - 1] == '/') continue;
+    if (t[i] != '/' || t[i - 1] == '/' || i < from) continue;
     if (i == fr_rootlen + 5 && pre(t + fr_rootlen, "/.l2s/")) continue;
     t[i] = 0; e = check(AT_FDCWD, t, 1, 1, buf);
     if (e == -13) { kst st; if (sc(79, AT_FDCWD, (long)t, (long)&st, 0, 0, 0) == 0 && (st.mode & 0170000) != 0040000) e = -20; } /* a file in the path: ENOTDIR, as Linux (LTP truncate03) */
     t[i] = '/';
     if (e) return e;
   }
-  if (last < PATHMAX) { walk_ok_len = 0; mcopy(walk_ok, t, last); walk_ok[last] = 0; walk_ok_len = last; }
+  if (!from && last < PATHMAX) { walk_ok_len = 0; mcopy(walk_ok, t, last); walk_ok[last] = 0; walk_ok_len = last; } /* a full walk only */
   return 0;
 }
 /* The folder of a path: w and x for a new or removed name. A removed name in a sticky folder: the caller must own the file or
@@ -1736,8 +1746,9 @@ static long parent_ok(long dfd, const char *p, int removes, char *b1, char *b2, 
   if (!p) return 0;
   const char *a = absp(dfd, p, b1); if (!a) return 0;
   if (!underroot(a)) return 0; /* a bind to a phone folder (/dev/shm, /sdcard): the kernel decides */
+  size_t from = rel_from(a, p);
   if (a != b1) { size_t l = slen(a); if (l >= PATHMAX) return 0; mcopy(b1, a, l + 1); }
-  long e = walk(b1, b2, b3); if (e) return e;
+  long e = walk(b1, from, b2, b3); if (e) return e;
   size_t n = slen(b1), k = n; while (k > 1 && b1[k - 1] == '/') k--; while (k > 1 && b1[k - 1] != '/') k--;
   if (k < 1) return 0;
   uint32_t u, g, mode; long r;
@@ -1757,7 +1768,7 @@ static long path_ok(long dfd, const char *p, int follow, uint32_t want, char *b1
     if (!*q) return check(dfd, ".", 1, 1, b3);
   }
   const char *a = absp(dfd, p, b1); if (!a || !underroot(a)) return 0;
-  long e = walk(a, b2, b3); if (e) return e;
+  long e = walk(a, rel_from(a, p), b2, b3); if (e) return e;
   return want ? check(AT_FDCWD, a, follow, want, b3) : 0;
 }
 static long dac(long nr, long *r) {
@@ -1774,7 +1785,7 @@ static long dac(long nr, long *r) {
     if (ex < 0) return !(f & 0100) ? 0 : a == b1 ? parent_ok(AT_FDCWD, a, 0, b2, b3, b1) : parent_ok(AT_FDCWD, a, 0, b1, b2, b3);
     uint32_t want = ((f & 3) != 1 ? 4 : 0) | ((f & 3) || (f & 01000) ? 2 : 0);
     if ((f & 0300) == 0300) return 0;                             /* O_CREAT|O_EXCL on a name that exists: EEXIST from the kernel */
-    long e = walk(a, b2, b3); if (e) return e;
+    long e = walk(a, rel_from(a, p), b2, b3); if (e) return e;
     return want ? check(AT_FDCWD, a, !(f & 0100000), want, b3) : 0;
   }
   case 221: return 0;                                             /* execve: do_execve checks x */
@@ -1857,7 +1868,7 @@ static long fake_access(long dfd, const char *p, long mode, long flags) {
   if (id && !fr_dac) { res = 1; goto out; } /* the modes of the system are not kept: the kernel answers, as before */
   if (id) {
     const char *a = absp(dfd, p, b1);
-    if (a) { uint32_t e0 = fid[0][1]; fid[0][1] = id; long e = walk(a, b2, b3); fid[0][1] = e0; if (e) { res = e; goto out; } }
+    if (a) { uint32_t e0 = fid[0][1]; fid[0][1] = id; long e = walk(a, rel_from(a, p), b2, b3); fid[0][1] = e0; if (e) { res = e; goto out; } }
   }
   { uint32_t u = 0, g = 0; long m = mark();
     if ((st.mode & 0170000) != 0120000 && (m < 0 || st.gid == (uint32_t)m)) owner_get(dfd, p, !(flags & 0x100), &u, &g, b3);

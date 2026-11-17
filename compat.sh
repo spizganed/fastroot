@@ -225,6 +225,13 @@ check pgrep-f pgrep 'sleep 7.5 & p=$!; sleep 0.3; pgrep -f "sleep 7.5"; kill $p'
 check fexecve python3 'python3 -c "import os; fd=os.open(\"/usr/bin/git\", os.O_RDONLY); os.execve(fd, [\"git\", \"--version\"], {})"' 'git version'
 # execve of a bare name runs the file in the working folder, as on Linux (a relative path). Was: the loader of the old path searched
 # it as a library ("cannot open shared object file"; LTP creat07).
+check stat-slash - 'rm -rf ssf ssd ssl ssk; touch ssf; mkdir ssd; ln -s ssf ssl; ln -s ssd ssk; stat -c %n ssl/ 2>&1 | grep -c "Not a directory"; stat -c %F ssk/' '^1 directory'
+check chown-ctime python3 'rm -f cct cctl; touch cct; ln -s cct cctl; python3 -c "
+import os, time
+a = os.stat(\"cct\").st_ctime_ns; time.sleep(1.1); os.chown(\"cct\", 0, 0)
+print(os.stat(\"cct\").st_ctime_ns > a)
+try: os.chown(\"cctl/\", 0, 0); print(\"ok\")
+except OSError as e: print(e.errno)"' '^True 20'
 check exec-no-x python3 'printf "#!/bin/sh\necho ran\n" > nx.sh; chmod 644 nx.sh; python3 -c "
 import os
 for p in (\"./nx.sh\", \".\"):
@@ -253,6 +260,8 @@ for f in (lambda: os.mknod(\"/tmp/un.%d\" % os.getpid(), 0o20600, os.makedev(1, 
   try: f(); print(\"ok\", end=\" \")
   except OSError as e: print(e.errno, end=\" \")"' '^1 1'
 check user-rights runuser 'runuser -u nobody -- sh -c "(echo x > /etc/compat-no-$$) 2>/dev/null || echo w-no; cat /etc/shadow >/dev/null 2>&1 || echo r-no; ls /root >/dev/null 2>&1 || echo x-no; head -c4 /etc/passwd; echo; touch /tmp/compat-ur.$$ && rm /tmp/compat-ur.$$ && echo own-ok" | tr "\n" " "' 'w-no r-no x-no root own-ok'
+# A relative path needs x on the working folder and after it, not above it (Linux). Was: EACCES under /root (mode 0700).
+check user-cwd-relative runuser 'rm -rf /root/cr.$$; mkdir -m 755 /root/cr.$$; echo hi > /root/cr.$$/f; chmod 644 /root/cr.$$/f; cd /root/cr.$$ && runuser -u nobody -- sh -c "cat f; cat /root/cr.$$/f 2>/dev/null || echo abs-no" | tr "\n" " "; cd /; rm -rf /root/cr.$$' '^hi abs-no'
 fi
 check tcp-loopback python3 'python3 -c "
 import socket
