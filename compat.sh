@@ -314,6 +314,16 @@ check posix-spawn python3 'python3 -c "import os; print(\"rc\", os.waitpid(os.po
 check uutils-name - 'ls --version | head -1' '^ls \('
 # sudo: setuid root at the start, its libraries by RUNPATH (67ce526)
 check sudo sudo 'sudo -n id -u' '^0'
+# A new pty pair: openpty, then the chown to root:tty and the chmod 0620 that sudo (use_pty) and sshd make. Android gives no user xattr
+# on a device and refuses setattr on a pty (SELinux). Was: EPERM at the chown, "sudo: unable to allocate pty" in every terminal.
+check pty-pair python3 'python3 -c "import os,pty;m,s=pty.openpty();n=os.ttyname(s);os.chown(n,0,5);os.chmod(n,0o620);os.fchmod(s,0o620);print(n.startswith(\"/dev/pts/\"),os.isatty(s))"' '^True True'
+check script-c script 'script -qc "tty" /dev/null | tr -d "\r"' '^/dev/pts/'
+check sudo-pty script 'script -qc "sudo -n true && echo sudo-pty-ok" /dev/null | tr -d "\r"' 'sudo-pty-ok'
+check chown-special - 'mkfifo cs.f && chown nobody:nogroup cs.f && python3 -c "import socket,os;u=socket.socket(socket.AF_UNIX);u.bind(\"cs.s\");os.chown(\"cs.s\",65534,65534);print(\"sock-ok\")" && echo fifo-ok; rm -f cs.f cs.s' 'sock-ok fifo-ok'
+# A fake user runs a file with a hard link: the store /.l2s has mode 0700. Was: EACCES (uutils id: su nobody -c id on a fresh install).
+check fake-user-hardlink runuser 'printf "#!/bin/sh\necho hl-ok\n" > hl.sh; chmod 755 hl.sh; ln hl.sh hl2.sh; chmod 755 "$W"; runuser -u nobody -- sh -c "$W/hl2.sh; cat $W/hl.sh >/dev/null && echo cat-ok" | tr "\n" " "' 'hl-ok cat-ok'
+# ssh -t to an sshd in the system: sshd chowns and chmods the new pty (fatal on an error), then sudo in it.
+check sshd-pty sshd 'mkdir -p /run/sshd; ssh-keygen -A >/dev/null 2>&1; ssh-keygen -q -t ed25519 -N "" -f sk; mkdir -p ~/.ssh; cp ~/.ssh/authorized_keys ak.old 2>/dev/null; cat sk.pub >> ~/.ssh/authorized_keys; /usr/sbin/sshd -p 2299 -o ListenAddress=127.0.0.1 -o PidFile=$W/sshd.pid; sleep 1; script -qc "ssh -t -p 2299 -i sk -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1 \"echo pts=\\\$(tty) id=\\\$(sudo -n id -u)\"" /dev/null 2>&1 | tr -d "\r"; kill $(cat sshd.pid); if [ -f ak.old ]; then cp ak.old ~/.ssh/authorized_keys; else rm -f ~/.ssh/authorized_keys; fi' 'pts=/dev/pts/[0-9]+ id=0'
 check go go 'cat > m.go <<EOF
 package main
 import "fmt"

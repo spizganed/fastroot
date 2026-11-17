@@ -1108,6 +1108,10 @@ static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g
   uint32_t ou = 0, og = 0;
   if (u == 0xffffffff || g == 0xffffffff) owner_get(dfd, p, follow, &ou, &og, buf);
   n = owner_set(dfd, p, follow, u == 0xffffffff ? ou : u, g == 0xffffffff ? og : g, buf);
+  /* A device, a FIFO or a socket can have no user xattr (the kernel gives EPERM): no store, as with -95. Was: EPERM; sudo with use_pty
+     said "unable to allocate pty" (it chowns the new pty to root:tty), tar could not chown a FIFO. */
+  uint32_t ty = st.mode & 0170000;
+  if (n == -1 && ty != 0100000 && ty != 0040000) n = -95;
   uint32_t md = st.mode & 07777;
   if (kill && (n == 0 || n == -95) && (st.mode & 0170000) != 0040000) { if (md & 04000) md &= ~04000u; if ((md & 02000) && (md & 010)) md &= ~02000u; }
   if (lend || md != (st.mode & 07777)) { if (!p) sc(52, dfd, md, 0, 0, 0, 0); else sc(53, dfd, (long)p, md, 0, 0, 0); }
@@ -1479,6 +1483,17 @@ static int lend_dir(long dfd, const char *p, char *b, uint32_t bits, uint32_t *o
   return lend(dfd, b, 1, bits, old);
 }
 #define lend_parent(d, p, b, o) lend_dir(d, p, b, 0300, o)
+/* chmod of a pty slave (devpts, majors 136 to 143): the kernel refuses setattr on it for the app (SELinux). fchmod and fchmodat give
+   EACCES on the slave and on the master, by path and by fd, also to the same mode; fchmodat2 is not in kernel 6.1. sshd chmods its new
+   pty to 0620 and stops at the error. The fake root gets 0 and the mode stays (0600). n: the result of the kernel; p = 0: dfd is the fd. */
+static long pty_chmod(long n, long dfd, const char *p) {
+  if (n != -13 || fid[0][1]) return n;
+  kst st;
+  if ((p ? sc(79, dfd, (long)p, (long)&st, 0, 0, 0) : sc(80, dfd, (long)&st, 0, 0, 0, 0)) < 0) return n;
+  uint64_t rd = *(uint64_t *)st.rest; /* st_rdev */
+  uint32_t maj = (uint32_t)(((rd >> 8) & 0xfff) | ((rd >> 32) & ~0xfffUL));
+  return (st.mode & 0170000) == 0020000 && maj >= 136 && maj <= 143 ? 0 : n;
+}
 static long run_root(long nr, long *r, char *b1, char *b2) {
   long n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
   if (n != -13 || fid[0][1] != 0) return n;
@@ -1550,7 +1565,9 @@ static const char *absp(long dfd, const char *p, char *b) {
    chown, rename or unlink of this process empties it; a change by another process is seen at the next folder. */
 static char walk_ok[PATHMAX]; static volatile long walk_ok_len;
 static void walk_forget(void) { walk_ok_len = 0; }
-/* x on each folder of the path inside the root, the root itself too. Not the last name. */
+/* x on each folder of the path inside the root, the root itself too. Not the last name. The store /.l2s (mode 0700) is not a folder of
+   the path: a hard link is a second name on Linux. Was: a fake user could not run a program with a hard link (uutils id: su nobody
+   -c id said "Permission denied" on a fresh install). */
 static long walk(const char *a, char *t, char *buf) {
   if (!underroot(a)) return 0;
   size_t n = slen(a); if (n >= PATHMAX || n <= fr_rootlen) return 0;
@@ -1564,6 +1581,7 @@ static long walk(const char *a, char *t, char *buf) {
   if (e) return e;
   for (size_t i = fr_rootlen + 1; i < last; i++) {
     if (t[i] != '/' || t[i - 1] == '/') continue;
+    if (i == fr_rootlen + 5 && pre(t + fr_rootlen, "/.l2s/")) continue;
     t[i] = 0; e = check(AT_FDCWD, t, 1, 1, buf);
     if (e == -13) { kst st; if (sc(79, AT_FDCWD, (long)t, (long)&st, 0, 0, 0) == 0 && (st.mode & 0170000) != 0040000) e = -20; } /* a file in the path: ENOTDIR, as Linux (LTP truncate03) */
     t[i] = '/';
@@ -2335,8 +2353,10 @@ static int hook(long *r, char *scr) {
     if (n == 0) new_owner(r[0], (const char *)r[1], out2);
     r[0] = n; return 1;
   }
-  case 53: TR(1, r[0], 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(53, r, rest, lnk); return 1; /* fchmodat */
-  case 52: if (fid[0][1] && (e = dac_fd_owner(r[0])) < 0) { r[0] = e; return 1; } return 0; /* fchmod: the owner only */
+  case 53: TR(1, r[0], 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } e = run_root(53, r, rest, lnk); r[0] = pty_chmod(e, r[0], (const char *)r[1]); return 1; /* fchmodat */
+  case 52: if (fid[0][1] && (e = dac_fd_owner(r[0])) < 0) { r[0] = e; return 1; } /* fchmod: the owner only */
+    if (fid[0][1]) return 0;
+    e = sc(52, r[0], r[1], 0, 0, 0, 0); r[0] = pty_chmod(e, r[0], 0); return 1;
   case 452: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* fchmodat2 (kernel 6.6): glibc uses it for AT_SYMLINK_NOFOLLOW; was not translated */
   case 88: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(88, r, rest, lnk); return 1; /* utimensat */
   case 36: TR(2, r[1], 0, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(36, r, rest, lnk); return 1; /* symlinkat: the target text stays */
