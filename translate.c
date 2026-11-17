@@ -706,7 +706,11 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     long fd = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
     if (fd < 0) { ret = fd; break; }
     { kst st; uint32_t ou = 0, og = 0;
-      if (sc(80, fd, (long)&st, 0, 0, 0, 0) == 0 && (st.mode & 06000) && (st.mode & 0111)) {
+      /* The kernel (may_open, bprm_execve): no regular file, or no x bit at all, gives EACCES, also to root. Was: the launcher ran a
+         file of mode 0644 (git t0061 "run_command reports EACCES"). */
+      long sr = sc(80, fd, (long)&st, 0, 0, 0, 0);
+      if (sr == 0 && ((st.mode & 0170000) != 0100000 || !(st.mode & 0111))) { sc(57, fd, 0, 0, 0, 0, 0); ret = -13; break; }
+      if (sr == 0 && (st.mode & 06000)) {
         if (owner_get(fd, 0, 1, &ou, &og, out2) < 0) ou = og = 0;
         if (st.mode & 04000) nid[0][1] = nid[0][2] = ou;
         if (st.mode & 02000) nid[1][1] = nid[1][2] = og;

@@ -225,6 +225,11 @@ check pgrep-f pgrep 'sleep 7.5 & p=$!; sleep 0.3; pgrep -f "sleep 7.5"; kill $p'
 check fexecve python3 'python3 -c "import os; fd=os.open(\"/usr/bin/git\", os.O_RDONLY); os.execve(fd, [\"git\", \"--version\"], {})"' 'git version'
 # execve of a bare name runs the file in the working folder, as on Linux (a relative path). Was: the loader of the old path searched
 # it as a library ("cannot open shared object file"; LTP creat07).
+check exec-no-x python3 'printf "#!/bin/sh\necho ran\n" > nx.sh; chmod 644 nx.sh; python3 -c "
+import os
+for p in (\"./nx.sh\", \".\"):
+    try: os.execv(p, [p])
+    except OSError as e: print(e.errno)"' '^13 13'
 check exec-bare-name gcc 'printf "#include <stdio.h>\nint main(void) { puts(\"bare-ok\"); return 0; }\n" > yb.c && gcc -o yb yb.c && python3 -c "import os; os.execv(\"yb\", [\"yb\"])"' '^bare-ok'
 check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
 check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' '[Nn]ot supported.*a'

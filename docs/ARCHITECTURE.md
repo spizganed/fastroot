@@ -30,7 +30,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 3. At load time the shim patches libc, ld.so and the main program.
 4. A path call jumps to the stub, then to `fr_hook`. The hook makes the real call with the real path. A call that the app filter blocks gets ENOSYS, as with proot.
 With kexec (the default), steps 2 and 3 change: the launcher maps the program and the loader and patches both; the hook patches each library that the loader maps (`dlopen` too), at the `mmap`.
-5. An `execve` of a program in the root goes through the launcher and loader again, so the child is patched too. The loader runs before the shim, so `execve` puts the `RUNPATH` folders of the program (inside the root) in front of `--library-path`. A set-user-ID or set-group-ID file gives its owner as the effective id in `FR_IDS` (`sudo`).
+5. An `execve` of a program in the root goes through the launcher and loader again, so the child is patched too. The loader runs before the shim, so `execve` puts the `RUNPATH` folders of the program (inside the root) in front of `--library-path`. A file with no x bit, or a folder, gives EACCES before the launcher runs, as the kernel does. A set-user-ID or set-group-ID file gives its owner as the effective id in `FR_IDS` (`sudo`).
 
 ## Why it is built this way
 
