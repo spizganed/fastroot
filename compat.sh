@@ -97,6 +97,11 @@ check ltp-chown-chmod - 'echo x > ltc; chmod 6770 ltc; chown 1:1 ltc; mkdir lt0;
 check ltp-root-noexec-dir python3 'mkdir lta; echo a > lta/f; echo b > lta/g; chmod 0444 lta; python3 -c "import os
 fd = os.open(\"lta\", os.O_RDONLY | os.O_DIRECTORY)
 print(os.access(\"lta/f\", os.W_OK), end=\" \"); os.unlink(\"g\", dir_fd=fd); print(\"unlinked\")"; chmod 755 lta' '^True unlinked'
+# A fake user with no x on a folder of the path: chown gives EACCES, not EPERM (LTP chown04).
+check ltp-chown-order python3 'mkdir ltx; echo a > ltx/f; chmod 0700 ltx; python3 -c "import os
+os.setgid(65534); os.setuid(65534)
+try: os.chown(\"ltx/f\", 65534, 65534); print(\"ok\")
+except OSError as e: print(e.errno)"; chmod 755 ltx' '^13'
 check root-only-calls python3 'python3 -c "
 import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)

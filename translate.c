@@ -1539,7 +1539,11 @@ static long dac_chown(long dfd, const char *p, int follow, uint32_t nu, uint32_t
   if (!fid[0][1] || !fr_dac) return 0;
   char b[PATHMAX]; uint32_t u = 0, g = 0, mode = 0; long q;
   if (!p) { kst st; if (sc(80, dfd, (long)&st, 0, 0, 0, 0) < 0 || st.uid != (uint32_t)fr_uid) return 0; long m = mark(); if (m < 0 || st.gid == (uint32_t)m) owner_get(dfd, 0, 1, &u, &g, b); q = 1; }
-  else q = fowner(dfd, p, follow, &u, &g, &mode, b);
+  else {
+    char b2[PATHMAX], b3[PATHMAX]; /* x on the folders first: EACCES comes before EPERM, as Linux (LTP chown04, fchownat03) */
+    long e = p[0] ? path_ok(dfd, p, follow, 0, b, b2, b3) : 0; if (e) return e;
+    q = fowner(dfd, p, follow, &u, &g, &mode, b);
+  }
   if (q <= 0) return 0;
   if (nu != 0xffffffff && nu != u) return -1;
   if (ng != 0xffffffff && ng != g && (u != fid[0][1] || !in_groups(ng))) return -1;
