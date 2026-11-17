@@ -65,6 +65,9 @@ import os
 e = {x.name: x for x in os.scandir() if x.name in (\"pa\", \"pb\")}
 print(all(x.is_file() and not x.is_symlink() and x.inode() == os.lstat(x.name).st_ino for x in e.values()), os.lstat(\"pa\").st_nlink, open(\"pb\").read().strip())"' '^True 2 x'
 check hardlink-first-gone - 'echo a > g1; ln g1 g2; ln g1 g3; rm g1; ls -la g2 | awk "{print \$2}"; cat g3' '^2 a'
+# A new hard link after the second name is gone keeps the file (count 1 to 2). Was: the count stayed 1, and rm of the new name
+# deleted the file (data loss; LTP linkat01).
+check hardlink-relink - 'rm -f r1 r2 r3; echo a > r1; ln r1 r2; rm r2; ln r1 r3; rm r3; cat r1; stat -c %h r1' '^a 1'
 check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
 check setuid-rules python3 'python3 -c "
 import os
@@ -133,6 +136,10 @@ check symlink-owner-opath python3 'rm -f so sl2; echo a > so; ln -s so sl2; pyth
 import ctypes,os
 l=ctypes.CDLL(None,use_errno=True); fd=os.open(\"sl2\",os.O_PATH|os.O_NOFOLLOW)
 r=l.syscall(54,fd,b\"\",7,8,0x1000); print(r,os.lstat(\"sl2\").st_uid,os.lstat(\"sl2\").st_gid,os.stat(\"so\").st_uid)"' '^0 7 8 0'
+# A FIFO keeps its owner too (the store of sym_set). A new name in a setgid folder gets the group of the folder; a new folder gets
+# S_ISGID (Linux). Was: root (LTP open10, creat08, mkdir02, mknod03 to mknod05, mknod08).
+check fifo-owner mkfifo 'rm -f pf; mkfifo pf; chown 5:6 pf; stat -c %u:%g pf' '^5:6'
+check setgid-dir-group mkfifo 'rm -rf sg; mkdir sg; chown 0:11 sg; chmod 2775 sg; touch sg/f; mkdir sg/d; mkfifo sg/p; ln -s x sg/l; echo $(stat -c %g sg/f sg/d sg/p sg/l) $(stat -c %A sg/d | cut -c7)' '^11 11 11 11 [sS]'
 # Old bugs that LTP found (2026-11-17). A file with no read for the owner shows its stored owner (stat01); a folder 0400 of nobody is
 # owned by nobody (fchdir03); a file in the middle of a path gives ENOTDIR, not EACCES (truncate03). Was: root, EACCES, EACCES.
 check ltp-owner-modes python3 'm=$(stat -c %a .); chmod 1777 .; python3 -c "
@@ -227,6 +234,16 @@ check root-override - 'echo a > rw; chmod 444 rw; echo b > rw; cat rw; mkdir rd;
 check fake-user runuser 'runuser -u nobody -- sh -c "id -u; touch /tmp/compat-fu.$$; stat -c %u /tmp/compat-fu.$$"; rm -f /tmp/compat-fu.$$' '65534 65534'
 # With FR_DAC=1 (a system that keeps its modes): the rights of a fake user. Without it the kernel allows all: SKIP.
 if [ "${FR_DAC:-}" = 1 ]; then
+# A fake user: chmod of a file whose group it is not in drops S_ISGID; chown of a file of the phone (/dev/null) and lchown of a link of
+# root give EPERM (Linux). Was: S_ISGID stayed, both chowns gave 0 (LTP chmod05, fchmod05, fchownat03, lchown02).
+check user-chmod-sgid runuser 'rm -rf /tmp/cs.$$; mkdir /tmp/cs.$$; chown nobody:11 /tmp/cs.$$; runuser -u nobody -- chmod 2777 /tmp/cs.$$; stat -c %a /tmp/cs.$$; rm -rf /tmp/cs.$$' '^777'
+check user-chown-foreign runuser 'rm -f /tmp/lo.$$; ln -s x /tmp/lo.$$; runuser -u nobody -- sh -c "chown nobody /dev/null 2>/dev/null; echo \$?; chown -h nobody /tmp/lo.$$ 2>/dev/null; echo \$?"; rm -f /tmp/lo.$$' '^1 1'
+# A fake user: mknod of a device is EPERM, O_NOATIME on a file of root is EPERM (Linux). Was: an empty file, and 0 (LTP mknod07, open02).
+check user-mknod-noatime python3 'runuser -u nobody -- python3 -c "
+import os
+for f in (lambda: os.mknod(\"/tmp/un.%d\" % os.getpid(), 0o20600, os.makedev(1, 3)), lambda: os.open(\"/etc/hostname\", os.O_RDONLY | os.O_NOATIME)):
+  try: f(); print(\"ok\", end=\" \")
+  except OSError as e: print(e.errno, end=\" \")"' '^1 1'
 check user-rights runuser 'runuser -u nobody -- sh -c "(echo x > /etc/compat-no-$$) 2>/dev/null || echo w-no; cat /etc/shadow >/dev/null 2>&1 || echo r-no; ls /root >/dev/null 2>&1 || echo x-no; head -c4 /etc/passwd; echo; touch /tmp/compat-ur.$$ && rm /tmp/compat-ur.$$ && echo own-ok" | tr "\n" " "' 'w-no r-no x-no root own-ok'
 fi
 check tcp-loopback python3 'python3 -c "
@@ -469,6 +486,16 @@ check gdb-crash gdb 'printf "int main(void) { int *p = 0; *p = 1; return 0; }\n"
 # A path pointer that cannot be read gives EFAULT, as on Linux. Was: SIGSEGV in the hook (LTP: 14 tests with tst_get_bad_addr).
 printf "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(void) { char *b = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); struct stat st; int e[6];\nerrno = 0; open(b, O_RDONLY); e[0] = errno; errno = 0; stat(b, &st); e[1] = errno; errno = 0; mkdir(b, 0755); e[2] = errno;\nerrno = 0; rename(\"/nonexist\", b); e[3] = errno; errno = 0; symlink(\"x\", (char *)-1); e[4] = errno; errno = 0; access(b, F_OK); e[5] = errno;\nprintf(\"%%d %%d %%d %%d %%d %%d\", e[0], e[1], e[2], e[3], e[4], e[5]); return 0; }\n" > ef.c
 check efault-path gcc 'gcc -o ef ef.c && ./ef' '^14 14 14 14 14 14'
+# Bad arguments give the error of the kernel before the path (LTP access04, faccessat202, fchownat03, rmdir02, readlink03, mknod06).
+# Was: EACCES or 0, ENOTEMPTY for rmdir of "d/.", EACCES for a file fd as the folder, SIGSEGV for a bad readlink buffer and for a
+# path with no NUL before a guard page.
+printf "#define _GNU_SOURCE\n#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n#define E(x) (errno = 0, (x), errno)\nint main(void) { mkdir(\"ad\", 0755); mkdir(\"ad/x\", 0); close(open(\"ad/f\", O_CREAT | O_WRONLY, 0644)); symlink(\"f\", \"ad/l\"); int fd = open(\"ad/f\", O_RDONLY);\nchar *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(m + 4096, 4096, PROT_NONE); memset(m, 97, 4096);\nchar *g = mmap(0, 12288, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); memset(g, 97, 8192); mprotect(g + 8192, 4096, PROT_NONE);\nprintf(\"%%d %%d %%d %%d %%d %%d %%d %%d\", E(access(\"ad\", 0x10)), E(syscall(SYS_faccessat2, AT_FDCWD, \"ad\", 4, 0x8000)), E(fchownat(AT_FDCWD, \"ad/f\", -1, -1, 9999)),\nE(rmdir(\"ad/x/.\")), E(faccessat(fd, \"x/f\", 4, 0)), E(readlink(\"ad/l\", (char *)-1, 10)), E(mkdir(m + 100, 0755)), E(mkdir(g, 0755))); return 0; }\n" > ea.c
+check errno-args gcc 'gcc -o ea ea.c && ./ea' '^22 22 22 22 20 14 14 36'
+# The root line of /proc/self/mountinfo has the mount id and the device of the root, as statx gives them (findmnt -T, LTP statx01).
+check mountinfo-root python3 'python3 -c "
+import os
+d = os.stat(\"/tmp\").st_dev; l = open(\"/proc/self/mountinfo\").readline().split()
+print(l[4], l[2] == \"%d:%d\" % (os.major(d), os.minor(d)))"' '^/ True'
 # A traced exec (PTRACE_O_TRACEEXEC) stops after the launcher mapped the program, as on Linux: a breakpoint in the new program hits
 # (gdb follow-exec), and strace -f shows no call of the launcher (Linux maps ld.so in the kernel: no openat of it). Was: the exec event
 # came when only the launcher was mapped; kexec ran past the breakpoint, the old path stopped at SIGSYS.
@@ -491,6 +518,3 @@ check syncthing-gui syncthing 'syncthing --no-browser --home "$W/st" --gui-addre
 
 cd / && rm -rf "$W"
 printf '%s passed, %s failed\n' "$pass" "$fail"
-# A new hard link after the second name is gone keeps the file (count 1 to 2). Was: the count stayed 1, and rm of the new name
-# deleted the file (data loss; LTP linkat01).
-check hardlink-relink - 'rm -f r1 r2 r3; echo a > r1; ln r1 r2; rm r2; ln r1 r3; rm r3; cat r1; stat -c %h r1' '^a 1'
