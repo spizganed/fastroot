@@ -441,8 +441,9 @@ for k in range(30):
     if c==1: break
     time.sleep(0.1)
 os.kill(p,9); os.waitpid(p,0); l.shmctl(i,0,None); print(\"fork\",a,\"exec\",c)"' 'fork 2 exec 1'
-# kexec: every svc site of agy (text 164 MB, 103 MB of data above it) gets a stub. Was: 123 sites out of reach. The old path (FR_KEXEC=0) still leaves 90.
-check agy-sites agy 'FR_DEBUG=1 timeout 60 agy --version 2>&1 | grep -c "out of reach"' '^0'
+# every svc site of agy (text 164 MB, 103 MB of data above it) gets a stub. Was: 123 sites out of reach on kexec (launch: "out of
+# reach") and 90 on the old path (the shim: "out of branch range").
+check agy-sites agy 'FR_DEBUG=1 timeout 60 agy --version 2>&1 | grep -cE "out of reach|out of branch range"' '^0'
 # gdb: /proc/<pid>/auxv of another process is the auxv of its program, not that of the launcher (AT_ENTRY lies in the program file)
 check proc-auxv-other python3 'python3 -c "import time; time.sleep(3)" & p=$!; sleep 0.5; python3 -c "
 import struct, sys, os

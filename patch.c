@@ -299,46 +299,70 @@ static void patch_obj_(struct dl_phdr_info *info) {
   if (!area) { fprintf(stderr, "fastroot: %s: no free memory in branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program"); return; }
   // The veneer: ldr x16, #8; br x16; the address of fr_common.
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: stubs at %p\n", (void *)area);
-  // A branch reaches 128 MB. A site out of range stays as it is (its call is not translated) and never gets a cut branch.
-  int m = 0, far = 0;
+  /* A branch reaches 128 MB. The sites that the first area does not reach get a second area near them (alloc_near of their range).
+     agy has a text of 164 MB with 103 MB of data right above it: with one area, 90 sites kept native path calls. A site that no area
+     reaches stays as it is (its call is not translated) and never gets a cut branch. */
+  static uintptr_t so[MAXSITES]; /* the stub of each site, 0: none */
+  uint8_t *ar[2] = {area, NULL}; size_t al[2] = {len, 0}; int used[2] = {0, 0}, far = 0;
+  uintptr_t flo = ~0UL, fhi = 0;
   for (int i = 0; i < n; i++) {
-    intptr_t d = (intptr_t)(area + 32 + (size_t)m * STUB_SIZE) - (intptr_t)sites[i];
-    if (d >= (1L << 27) - 64 || d <= -(1L << 27) + 64) far++; else sites[m++] = sites[i];
+    uintptr_t st = (uintptr_t)area + 32 + (size_t)used[0] * STUB_SIZE; intptr_t d = (intptr_t)st - (intptr_t)sites[i];
+    if (d >= (1L << 27) - 64 || d <= -(1L << 27) + 64) { so[i] = 0; far++; if ((uintptr_t)sites[i] < flo) flo = (uintptr_t)sites[i]; if ((uintptr_t)sites[i] + 4 > fhi) fhi = (uintptr_t)sites[i] + 4; }
+    else { so[i] = st; used[0]++; }
+  }
+  if (far) {
+    al[1] = (32 + (size_t)far * STUB_SIZE + fr_pg - 1) & ~(fr_pg - 1);
+    ar[1] = alloc_near(flo, fhi, al[1]);
+    if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %d sites far, second area at %p\n", far, (void *)ar[1]);
+    if (ar[1]) for (int i = 0; i < n; i++) {
+      if (so[i]) continue;
+      uintptr_t st = (uintptr_t)ar[1] + 32 + (size_t)used[1] * STUB_SIZE; intptr_t d = (intptr_t)st - (intptr_t)sites[i];
+      if (d < (1L << 27) - 64 && d > -(1L << 27) + 64) { so[i] = st; used[1]++; far--; }
+    }
+    if (ar[1] && !used[1]) { munmap(ar[1], al[1]); ar[1] = NULL; }
   }
   if (far) fprintf(stderr, "fastroot: %s: %d sites out of branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", far);
-  n = m;
-  uint32_t *v = (uint32_t *)area;
-  v[0] = 0x58000051; v[1] = 0xd61f0220; /* ldr x17, #8; br x17 */
-  *(uintptr_t *)(area + 8) = (uintptr_t)fr_common;
+  for (int w = 0; w < 2; w++) {
+    if (!ar[w]) continue;
+    uint32_t *v = (uint32_t *)ar[w];
+    v[0] = 0x58000051; v[1] = 0xd61f0220; /* ldr x17, #8; br x17 */
+    *(uintptr_t *)(ar[w] + 8) = (uintptr_t)fr_common;
+  }
   for (int i = 0; i < n; i++) {
-    uint32_t *st = (uint32_t *)(area + 32 + (size_t)i * STUB_SIZE);
+    if (!so[i]) continue;
+    uint32_t *st = (uint32_t *)so[i], *v = (uint32_t *)(ar[1] && so[i] >= (uintptr_t)ar[1] && so[i] < (uintptr_t)ar[1] + al[1] ? ar[1] : ar[0]);
     memcpy(st, fr_stub_tmpl, STUB_SIZE);
     st[2] = br(0x94000000, &st[2], v);
     st[5] = br(0x14000000, &st[5], sites[i] + 1);
     st[7] = br(0x14000000, &st[7], sites[i] + 1);
   }
   dbg("A stubs written\n");
-  { int rr = mprotect(area, len, PROT_READ | PROT_EXEC); if (rr) dbg("area rx failed\n"); }
-  __builtin___clear_cache((char *)area, (char *)area + len);
+  for (int w = 0; w < 2; w++) {
+    if (!ar[w]) continue;
+    { int rr = mprotect(ar[w], al[w], PROT_READ | PROT_EXEC); if (rr) dbg("area rx failed\n"); }
+    __builtin___clear_cache((char *)ar[w], (char *)ar[w] + al[w]);
+  }
   // SELinux of an app does not allow a modified page of a file mapping to become executable again. So the patch goes into an
   // anonymous copy of the text, and mremap puts the copy over the original. All raw svc: libc is not usable in between.
   // Only the pages that hold a site are copied: Bun (claude) has a text of 337 MB and a few thousand sites, so copying all of it cost
   // about 200 ms and 337 MB of memory for each start. Neighbour pages go into one run, and the copy of a run goes over the original.
+  int done = 0;
   for (int i = 0; i < n;) {
+    if (!so[i]) { i++; continue; }
     uintptr_t a = (uintptr_t)sites[i] & ~(fr_pg - 1), e = a + fr_pg;
     int j = i + 1;
-    while (j < n && ((uintptr_t)sites[j] & ~(fr_pg - 1)) <= e) { e = ((uintptr_t)sites[j] & ~(fr_pg - 1)) + fr_pg; j++; }
+    while (j < n && ((uintptr_t)sites[j] & ~(fr_pg - 1)) <= e) { if (so[j]) e = ((uintptr_t)sites[j] & ~(fr_pg - 1)) + fr_pg; j++; }
     size_t tl = e - a;
     long t = raw_sc(222, 0, tl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (t < 0 && t > -4096) { dbg("no memory for the text copy\n"); return; }
     memcpy((void *)t, (void *)a, tl);
-    for (int k = i; k < j; k++) *(uint32_t *)(t + ((uintptr_t)sites[k] - a)) = br(0x14000000, sites[k], area + 32 + (size_t)k * STUB_SIZE);
+    for (int k = i; k < j; k++) if (so[k] && (uintptr_t)sites[k] < e) { *(uint32_t *)(t + ((uintptr_t)sites[k] - a)) = br(0x14000000, sites[k], (void *)so[k]); done++; }
     if (raw_mprotect((void *)t, tl, PROT_READ | PROT_EXEC)) { dbg("copy rx failed\n"); return; }
     __builtin___clear_cache((char *)t, (char *)t + tl);
     if (raw_sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) { dbg("mremap failed\n"); return; }
     i = j;
   }
-  patched += n;
+  patched += done;
 }
 
 static int cb(struct dl_phdr_info *info, size_t size, void *u) {
