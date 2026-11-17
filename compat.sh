@@ -89,6 +89,25 @@ s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(\"/tmp/sk/s\")
 c = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); c.bind(\"/tmp/sk/c\"); c.sendto(b\"x\", \"/tmp/sk/s\")
 print(s.recvfrom(10)[1])
 "' '^/tmp/sk/c'
+# SCM_CREDENTIALS: a process sends its fake ids (uid 0) over a unix socket. The kernel refuses the fake uid (EPERM); the hook
+# sends the real ids, and shows the fake ids to the peer. D-Bus auth EXTERNAL needs this (GDBus, xfconf; a black XFCE desktop).
+check scm-credentials python3 'python3 -c "
+import socket, struct, os
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+cred = struct.pack(\"iII\", os.getpid(), os.geteuid(), os.getegid())
+a.sendmsg([b\"x\"], [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, cred)])
+m, anc, fl, ad = b.recvmsg(1, socket.CMSG_SPACE(struct.calcsize(\"iII\")))
+pid, uid, gid = struct.unpack(\"iII\", anc[0][2][:struct.calcsize(\"iII\")])
+print(uid, gid)
+"' '^0 0'
+# SO_PEERCRED: the peer of a unix socket shows its fake ids (uid 0), as on Linux (D-Bus can read the peer uid this way too).
+check so-peercred python3 'python3 -c "
+import socket, struct
+a, b = socket.socketpair()
+pid, uid, gid = struct.unpack(\"iII\", a.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize(\"iII\")))
+print(uid, gid)
+"' '^0 0'
 # The readlink waits for the exec of sleep: right after the fork it shows the shell (a race, also on Linux).
 check proc-exe - 'sleep 30 & P=$!; for i in 1 2 3 4 5 6 7 8 9 10; do x=$(readlink /proc/$P/exe); case $x in */sleep) break;; esac; sleep 0.2; done; echo $x; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
 check trailing-slash - 'echo a > tf; test -f tf/ && echo wrong; test -d tf/ && echo wrong2; cat tf/ 2>&1 | head -1; mkdir td; test -d td/ && echo dir-ok' 'Not a directory.*dir-ok|ot a directory dir-ok'

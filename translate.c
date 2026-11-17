@@ -1856,6 +1856,30 @@ static void peer_fix(char *sa, int *lp) {
     if (l != pl) { sa[2 + l] = 0; *lp = 2 + l + 1; }
   }
 }
+/* A SCM_CREDENTIALS control message in a msghdr [mh] holds a ucred {pid, uid, gid}. [recv]: fix the ids the kernel showed.
+   Send: the fake uid 0 is not the real uid of the app, so the kernel refuses the message (EPERM). Put the real pid, uid and
+   gid in, so the kernel accepts it. Receive: the kernel showed the real ids of the peer; show the fake ids, so D-Bus auth
+   EXTERNAL reads the fake uid of the peer (GDBus passes credentials for the session bus; xfconf fails without this). */
+static void cred_fix(const long *mh, int recv) {
+  unsigned char *c = (unsigned char *)mh[4];
+  long clen = (long)mh[5];                                 /* msg_controllen; the kernel sets it on receive */
+  if (!c || clen < 16) return;
+  for (long off = 0; off + 16 <= clen; ) {
+    unsigned long len = *(unsigned long *)(c + off);
+    int level = *(int *)(c + off + 8), type = *(int *)(c + off + 12);
+    if (len < 16 || off + (long)len > clen) break;
+    if (level == 1 && type == 2 && len >= 16 + 12) {       /* SOL_SOCKET, SCM_CREDENTIALS */
+      uint32_t *u = (uint32_t *)(c + off + 16);            /* pid, uid, gid */
+      if (recv) fake_owner(u + 1);
+      else if (u[1] != (uint32_t)fr_uid) {                 /* a fake uid: the kernel would refuse it */
+        u[0] = (uint32_t)sc(172, 0, 0, 0, 0, 0, 0);        /* getpid */
+        u[1] = (uint32_t)fr_uid;
+        u[2] = (uint32_t)sc(176, 0, 0, 0, 0, 0, 0);        /* getgid */
+      }
+    }
+    off += (len + 7) & ~7UL;                               /* CMSG_ALIGN */
+  }
+}
 /* A path that ends with a slash names a folder. The walk drops that slash, so a call on a file would succeed (test -f file/ was true). */
 static int tslash(const char *p) { size_t n = slen(p); return n > 1 && p[n - 1] == '/'; }
 /* FR_KEXEC: the file mappings with no PROT_EXEC, so that an mprotect with PROT_EXEC on anonymous memory (a JIT: V8 changes the rights of its
@@ -2497,7 +2521,7 @@ static int hook(long *r, char *scr) {
     long n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
     if (n >= 0) {
       if (nr == 207) peer_fix((char *)r[4], (int *)r[5]);
-      else { long *mh = (long *)r[1]; peer_fix((char *)mh[0], (int *)((char *)mh + 8)); }
+      else { long *mh = (long *)r[1]; peer_fix((char *)mh[0], (int *)((char *)mh + 8)); cred_fix(mh, 1); }
     }
     r[0] = n; return 1;
   }
@@ -2551,7 +2575,7 @@ static int hook(long *r, char *scr) {
     r[0] = fake_request(is_fake(r[0] & 0xffffffff) - 1, (const unsigned char *)r[1], r[2], (unsigned char *)out2); return 1;
   }
   case 204: case 208: case 207: case 212: case 206: case 211: case 209: {
-    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; if (nr == 206 || nr == 211) return send_xlate(nr, r, out, out2, rest, lnk); if (nr == 207 || nr == 212) goto recvfix; return 0; }
+    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; if (nr == 211) cred_fix((long *)r[1], 0); if (nr == 206 || nr == 211) return send_xlate(nr, r, out, out2, rest, lnk); if (nr == 207 || nr == 212) goto recvfix; return 0; }
     int i = is_fake(r[0] & 0xffffffff) - 1;
     if (nr == 204) { /* getsockname: nl_family, pad, nl_pid, nl_groups */
       unsigned char *sa = (unsigned char *)r[1]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, (unsigned)sc(172, 0, 0, 0, 0, 0, 0)); put32(sa + 8, 0);
