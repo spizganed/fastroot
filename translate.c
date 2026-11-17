@@ -646,7 +646,11 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   size_t s = 40, na = argc;
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
-  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=") && !pre(envp[i], "FR_TRAP=")) e[ne++] = envp[i];
+  /* FR_VIA (tests only) under a launcher of the app that has kexec: that launcher reads "<via> --exec ..." as the loader form. With
+     FR_KEXEC=0v it maps the via launcher as a plain program; the new hook (static.c, patch.c) reads 0v as kexec on. */
+  int via0v = fr_kexec && fr_via[0];
+  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=") && !pre(envp[i], "FR_TRAP=") && !(via0v && pre(envp[i], "FR_KEXEC="))) e[ne++] = envp[i];
+  if (via0v) e[ne++] = (char *)"FR_KEXEC=0v";
   /* The ids of the new program. A set-user-ID or set-group-ID file gives its owner as the effective and saved id, as the kernel
      does (sudo, su, passwd): the owner from the xattr, else root. Was: no setuid exec, so sudo said "must be owned by uid 0". */
   uint32_t nid[2][3]; for (int i = 0; i < 6; i++) nid[i / 3][i % 3] = fid[i / 3][i % 3];

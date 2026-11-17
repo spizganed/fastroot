@@ -50,7 +50,7 @@ With kexec (the default), steps 2 and 3 change: the launcher maps the program an
 
 ## Details
 
-- **`FR_VIA` (tests only).** The app cannot `execve` a file of its data folder, so a new launcher cannot run with no APK. `make fastroot-launch-pie` builds the same launcher as a static-PIE that relocates itself. With `FR_VIA=<it>`, `execve` runs `<launcher of the app> <FR_VIA> --exec …` (or `--static`): the old launcher maps the new one as its "loader".
+- **`FR_VIA` (tests only).** The app cannot `execve` a file of its data folder, so a new launcher cannot run with no APK. `make fastroot-launch-pie` builds the same launcher as a static-PIE that relocates itself. With `FR_VIA=<it>`, `execve` runs `<launcher of the app> <FR_VIA> --exec …` (or `--static`): the old launcher maps the new one as its "loader". A launcher of the app that has kexec reads `<FR_VIA> --exec …` as the loader form. So with `FR_VIA`, `execve` gives the child `FR_KEXEC=0v`: that launcher maps the new one as a plain program, and the new hook reads `0v` as kexec on. A test shell sets `FR_KEXEC=0v` with `FR_VIA` and `FR_SHIM`: the hook of the app then runs its children on the old path with the new shim, and their children through `FR_VIA`.
 - **Launcher address.** python and gcc are not PIE and want 0x400000, so the launcher links at 0x1000000000.
 - **`accept`.** The app filter answers ENOSYS for `accept` (202); the hook turns it into `accept4`.
 - **O_TMPFILE.** `openat` answers EOPNOTSUPP, so Qt (KConfig, QSaveFile) uses a named temp file. Was: a dangling link from `linkat("/proc/self/fd/N")`, and Plasma lost its config.
