@@ -1034,6 +1034,7 @@ static long owner_set(long dfd, const char *p, int follow, uint32_t u, uint32_t 
   if (n == 0 && m >= 0) { if (!p) sc(55, dfd, -1, m, 0, 0, 0); else sc(54, AT_FDCWD, (long)q, -1, m, follow ? 0 : 0x100, 0); }
   return n;
 }
+static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *old);
 /* The owner that stat shows. ug: uid and gid in the stat buffer; mode: its file type. */
 static void stat_owner(long dfd, const char *p, int follow, uint32_t mode, uint32_t *ug, char *buf) {
   long m = mark();
@@ -1044,13 +1045,20 @@ static void stat_owner(long dfd, const char *p, int follow, uint32_t mode, uint3
   if (app_g) ug[1] = 0;
   if ((mode & 0170000) == 0120000 || (m >= 0 && !marked)) return;
   uint32_t u, g;
-  if (owner_get(dfd, p, follow, &u, &g, buf) == 0) { if (app_u) ug[0] = u; if (app_g) ug[1] = g; }
+  long e = owner_get(dfd, p, follow, &u, &g, buf);
+  if (e == -13 && !(mode & 0400) && p) { /* a user xattr needs read: lend it. Was: a file with mode 0222 showed root (LTP stat01) */
+    uint32_t old; if (lend(dfd, p, follow, 0400, &old)) { e = owner_get(dfd, p, follow, &u, &g, buf); sc(53, dfd, (long)p, old, 0, 0, 0); }
+  }
+  if (e == 0) { if (app_u) ug[0] = u; if (app_g) ug[1] = g; }
 }
-/* A new file of a fake user other than root: the owner is that user. */
-static void new_owner(long dfd, const char *p, char *buf) { if (fid[0][1] || fid[1][1]) owner_set(dfd, p, 1, fid[0][1], fid[1][1], buf); }
-static void new_owner_fd(long fd, char *buf) { if (fid[0][1] || fid[1][1]) owner_set(fd, 0, 1, fid[0][1], fid[1][1], buf); }
-/* chown: -1 keeps the old id. */
-static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g, char *buf) {
+static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g, char *buf, int kill);
+/* A new file of a fake user other than root: the owner is that user. A mode with no read or write for the owner gets them for a moment
+   (do_chown). Was: mkdir 0400 by nobody kept root as owner, and nobody could not open the folder (LTP fchdir03). */
+static void new_owner(long dfd, const char *p, char *buf) { if (fid[0][1] || fid[1][1]) do_chown(dfd, p, 1, fid[0][1], fid[1][1], buf, 0); }
+static void new_owner_fd(long fd, char *buf) { if (fid[0][1] || fid[1][1]) do_chown(fd, 0, 1, fid[0][1], fid[1][1], buf, 0); }
+/* chown: -1 keeps the old id. kill: a chown of a file that is no folder clears S_ISUID, and S_ISGID when the group has x, also for root
+   (the kernel does this in chown_common). Was: the bits stayed (LTP chown02, fchown02). */
+static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g, char *buf, int kill) {
   struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } st;
   long n = !p ? sc(80, dfd, (long)&st, 0, 0, 0, 0) : sc(79, dfd, (long)p, (long)&st, follow ? 0 : 0x100, 0, 0);
   if (n < 0) return n;
@@ -1061,7 +1069,9 @@ static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g
   uint32_t ou = 0, og = 0;
   if (u == 0xffffffff || g == 0xffffffff) owner_get(dfd, p, follow, &ou, &og, buf);
   n = owner_set(dfd, p, follow, u == 0xffffffff ? ou : u, g == 0xffffffff ? og : g, buf);
-  if (lend) { if (!p) sc(52, dfd, st.mode & 07777, 0, 0, 0, 0); else sc(53, dfd, (long)p, st.mode & 07777, 0, 0, 0); }
+  uint32_t md = st.mode & 07777;
+  if (kill && (n == 0 || n == -95) && (st.mode & 0170000) != 0040000) { if (md & 04000) md &= ~04000u; if ((md & 02000) && (md & 010)) md &= ~02000u; }
+  if (lend || md != (st.mode & 07777)) { if (!p) sc(52, dfd, md, 0, 0, 0, 0); else sc(53, dfd, (long)p, md, 0, 0, 0); }
   return n == -95 ? 0 : n; /* no xattrs in this file system: as before, no change */
 }
 
@@ -1356,7 +1366,13 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
   }
   case 33: case 34: case 35: d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1); break;
   case 36: d1 = r[1]; p1 = (const char *)r[2]; l1 = lend_parent(d1, p1, b1, &o1); break;
-  case 79: case 291: d1 = r[0]; p1 = (const char *)r[1]; if (p1 && p1[0]) l1 = lend_dir(d1, p1, b1, 0100, &o1); break; /* stat of a name in a folder with mode 0 */
+  case 53: case 79: case 291: { /* chmod, stat of a name in a folder with mode 0. Not "dir/." or "dir/..": the chmod would be undone */
+    d1 = r[0]; p1 = (const char *)r[1];
+    if (!p1 || !p1[0]) break;
+    size_t k = slen(p1); while (k > 1 && p1[k - 1] == '/') k--; size_t b = k; while (b && p1[b - 1] != '/') b--;
+    if ((k - b == 1 && p1[b] == '.') || (k - b == 2 && p1[b] == '.' && p1[b + 1] == '.')) break;
+    l1 = lend_dir(d1, p1, b1, 0100, &o1); break;
+  }
   case 38: case 276:
     d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1);
     d2 = r[2]; p2 = (const char *)r[3]; l2 = lend_parent(d2, p2, b2, &o2); break;
@@ -1422,7 +1438,9 @@ static long walk(const char *a, char *t, char *buf) {
   if (e) return e;
   for (size_t i = fr_rootlen + 1; i < last; i++) {
     if (t[i] != '/' || t[i - 1] == '/') continue;
-    t[i] = 0; e = check(AT_FDCWD, t, 1, 1, buf); t[i] = '/';
+    t[i] = 0; e = check(AT_FDCWD, t, 1, 1, buf);
+    if (e == -13) { kst st; if (sc(79, AT_FDCWD, (long)t, (long)&st, 0, 0, 0) == 0 && (st.mode & 0170000) != 0040000) e = -20; } /* a file in the path: ENOTDIR, as Linux (LTP truncate03) */
+    t[i] = '/';
     if (e) return e;
   }
   if (last < PATHMAX) { walk_ok_len = 0; mcopy(walk_ok, t, last); walk_ok[last] = 0; walk_ok_len = last; }
@@ -1950,16 +1968,16 @@ static int hook(long *r, char *scr) {
       if (sc(25, r[0], 3, 0, 0, 0, 0) & 0x200000) { /* fcntl F_GETFL: O_PATH */
         fdlink(out, r[0]);
         if ((e = dac_chown(AT_FDCWD, out, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
-        r[0] = do_chown(AT_FDCWD, out, 1, r[2], r[3], out2); return 1;
+        r[0] = do_chown(AT_FDCWD, out, 1, r[2], r[3], out2, 1); return 1;
       }
       if ((e = dac_chown(r[0], 0, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
-      r[0] = do_chown(r[0], 0, 1, r[2], r[3], out2); return 1;
+      r[0] = do_chown(r[0], 0, 1, r[2], r[3], out2, 1); return 1;
     }
     TR(1, r[0], !(r[4] & 0x100), out);
     if ((e = dac_chown(r[0], (const char *)r[1], !(r[4] & 0x100), r[2], r[3])) < 0) { r[0] = e; return 1; }
-    r[0] = do_chown(r[0], (const char *)r[1], !(r[4] & 0x100), r[2], r[3], out2); return 1;
+    r[0] = do_chown(r[0], (const char *)r[1], !(r[4] & 0x100), r[2], r[3], out2, 1); return 1;
   }
-  case 55: if ((e = dac_chown(r[0], 0, 1, r[1], r[2])) < 0) { r[0] = e; return 1; } r[0] = do_chown(r[0], 0, 1, r[1], r[2], out2); return 1; /* fchown */
+  case 55: if ((e = dac_chown(r[0], 0, 1, r[1], r[2])) < 0) { r[0] = e; return 1; } r[0] = do_chown(r[0], 0, 1, r[1], r[2], out2, 1); return 1; /* fchown */
   case 61: {                                                      /* getdents64 */
     /* A bind whose folder is not in the root (/system, /data/app) is not in the listing of its parent. proot shows it, so
        does fastroot: at the end of a listing, one entry for each such bind. dents_done keeps "added" for each fd until the
@@ -2171,7 +2189,7 @@ static int hook(long *r, char *scr) {
     if (n == 0) new_owner(r[0], (const char *)r[1], out2);
     r[0] = n; return 1;
   }
-  case 53: TR(1, r[0], 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;                          /* fchmodat */
+  case 53: TR(1, r[0], 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(53, r, rest, lnk); return 1; /* fchmodat */
   case 52: if (fid[0][1] && (e = dac_fd_owner(r[0])) < 0) { r[0] = e; return 1; } return 0; /* fchmod: the owner only */
   case 452: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* fchmodat2 (kernel 6.6): glibc uses it for AT_SYMLINK_NOFOLLOW; was not translated */
   case 88: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* utimensat */

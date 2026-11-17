@@ -81,6 +81,18 @@ for p, f in ((\"tn/\", os.O_CREAT | os.O_WRONLY), (\"tq/x/\", os.O_CREAT | os.O_
     except OSError as e: print(e.errno, end=\" \")"; ls tn 2>&1 | grep -c "No such"; cat tk' '^21 2 20 1 keep'
 # The fake root reads a name in a folder with mode 0, as Linux root does. Was: EACCES (Python test_pathlib test_glob_inaccessible).
 check root-mode0-dir - 'mkdir m0; echo abc > m0/f; chmod 0 m0; echo $(stat -c %s m0/f) $(test -e m0/f && echo e-ok) $(ls m0); chmod 755 m0; rm -r m0 && echo rm-ok' '^4 e-ok f rm-ok'
+# Old bugs that LTP found (2026-11-17). A file with no read for the owner shows its stored owner (stat01); a folder 0400 of nobody is
+# owned by nobody (fchdir03); a file in the middle of a path gives ENOTDIR, not EACCES (truncate03). Was: root, EACCES, EACCES.
+check ltp-owner-modes python3 'm=$(stat -c %a .); chmod 1777 .; python3 -c "
+import os
+os.setgid(65534); os.setuid(65534)
+open(\"ltr\", \"w\").write(\"x\"); os.chmod(\"ltr\", 0o222); os.mkdir(\"ltd\", 0o400)
+fd = os.open(\"ltd\", os.O_RDONLY); open(\"ltf\", \"w\").close()
+try: os.truncate(\"ltf/x\", 0); e = 0
+except OSError as x: e = x.errno
+print(os.stat(\"ltr\").st_uid, os.stat(\"ltd\").st_uid, e)"; chmod $m .' '^65534 65534 20'
+# chown clears S_ISUID, and S_ISGID when the group has x, also for root (chown02). Root chmods a name in a folder with mode 0. Was: 6770; EACCES.
+check ltp-chown-chmod - 'echo x > ltc; chmod 6770 ltc; chown 1:1 ltc; stat -c %a ltc; mkdir lt0; echo x > lt0/f; chmod 0 lt0; chmod 640 lt0/f && echo chmod-ok; chmod 700 lt0/.; stat -c %a lt0; chmod 755 lt0' '^770 chmod-ok 700'
 check root-only-calls python3 'python3 -c "
 import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)

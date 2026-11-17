@@ -60,3 +60,7 @@ How to read it:
   `MOZ_DISABLE_*_SANDBOX` variables, the headless screenshot works: proot 3.6 s, fastroot 1.6 s. The benchmark sets them; the desktop does too.
 - `c-lua`, `c-sqlite` and all other build tasks failed under fastroot before `6539f6d`: `cp -a folder/.` printed an error
   (the xattr calls of the `l` family were not hooked). The benchmark found it.
+
+## Borrowed tests
+
+- `ltp-paths.sh`: builds the LTP tests of 43 path calls in the Linux system and runs them (about 200 tests, 20 min on the phone). Run it with the shim under test (`FR_SHIM`, `FR_VIA`). docs/GAPS.md item 2 lists the results that stay.
