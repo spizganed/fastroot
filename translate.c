@@ -876,7 +876,7 @@ static void l2s_count(const char *p, long d) {
   if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0); /* no lock when the file cannot be opened: as before */
   char v[2]; long c = l2s_get(p);
   if (c >= 1 && sc(8, (long)cp, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
-    if (d > 0) { if (c >= 2) l2s_set(p, c + d); }
+    if (d > 0) l2s_set(p, c + d); /* also from 1: ln a b; rm b; ln a c. Was: the count stayed 1, and rm c deleted the file (LTP linkat01) */
     else if (c <= 1) { sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0); if (cp != p) sc(35, AT_FDCWD, (long)cp, 0, 0, 0, 0); }
     else l2s_set(p, c - 1);
   }

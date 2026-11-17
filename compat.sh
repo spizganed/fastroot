@@ -488,3 +488,6 @@ check syncthing-gui syncthing 'syncthing --no-browser --home "$W/st" --gui-addre
 
 cd / && rm -rf "$W"
 printf '%s passed, %s failed\n' "$pass" "$fail"
+# A new hard link after the second name is gone keeps the file (count 1 to 2). Was: the count stayed 1, and rm of the new name
+# deleted the file (data loss; LTP linkat01).
+check hardlink-relink - 'rm -f r1 r2 r3; echo a > r1; ln r1 r2; rm r2; ln r1 r3; rm r3; cat r1; stat -c %h r1' '^a 1'
