@@ -207,7 +207,8 @@ check gh gh 'gh --version | head -1' 'gh version'
 # FR_KEXEC=1: the launcher maps the program and its loader, the hook patches each new text. A new thread of gh started an unpatched
 # set_robust_list (the text copy merged with the hook stack, and SELinux refused R|X)
 check kexec-thread-start gh 'FR_KEXEC=1 sh -c "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do gh --version >/dev/null || exit 1; done; echo ok"' '^ok'
-check kexec-gdb gdb 'FR_KEXEC=1 sh -c "gdb -q -batch -ex run --args /bin/true" 2>&1' 'exited normally'
+# gdb finds libc now and prints 2 lines about libthread_db, as on Linux: the last line holds the result
+check kexec-gdb gdb 'FR_KEXEC=1 sh -c "gdb -q -batch -ex run --args /bin/true" 2>&1 | tail -1' 'exited normally'
 check ffmpeg ffmpeg 'ffmpeg -loglevel error -f lavfi -i testsrc=d=1:s=64x64 -y o.mp4 && ls -s o.mp4' 'o.mp4'
 check vlc vlc 'vlc --version | head -1' 'VLC'
 check firefox firefox 'firefox --version' 'Firefox'
@@ -390,6 +391,15 @@ for k in range(30):
 os.kill(p,9); os.waitpid(p,0); l.shmctl(i,0,None); print(\"fork\",a,\"exec\",c)"' 'fork 2 exec 1'
 # kexec: every svc site of agy (text 164 MB, 103 MB of data above it) gets a stub. Was: 123 sites out of reach. The old path (FR_KEXEC=0) still leaves 90.
 check agy-sites agy 'FR_DEBUG=1 timeout 60 agy --version 2>&1 | grep -c "out of reach"' '^0'
+# gdb: /proc/<pid>/auxv of another process is the auxv of its program, not that of the launcher (AT_ENTRY lies in the program file)
+check proc-auxv-other python3 'python3 -c "import time; time.sleep(3)" & p=$!; sleep 0.5; python3 -c "
+import struct, sys, os
+p = sys.argv[1]; v = dict(struct.iter_unpack(\"QQ\", open(\"/proc/%s/auxv\" % p, \"rb\").read())); e = v[9]
+m = [l.split()[-1] for l in open(\"/proc/%s/maps\" % p) if int(l.split(\"-\")[0], 16) <= e < int(l.split()[0].split(\"-\")[1], 16)]
+print(\"entry-in-exe\" if m and m[0] == os.readlink(\"/proc/%s/exe\" % p) else \"entry-in \" + str(m))" $p; kill $p' '^entry-in-exe'
+# gdb: a breakpoint in the program hits (the SIGTRAP of the exec comes after the launcher maps the program). Was: the program ran to the end.
+check gdb-break gdb 'printf "int sq(int x) { return x * x; }\nint main(void) { int b = sq(3); return b - 9; }\n" > g.c && gcc -g -O0 -o g g.c && gdb -q -batch -ex "break sq" -ex run -ex bt -ex finish -ex next -ex continue ./g 2>&1 | awk "/^#1 .* main /{a=1} /Value returned is .* = 9/{b=1} /exited normally/{c=1} END{print a b c}"' '^111'
+check gdb-crash gdb 'printf "int main(void) { int *p = 0; *p = 1; return 0; }\n" > gc.c && gcc -g -O0 -o gc gc.c && gdb -q -batch -ex run -ex bt ./gc 2>&1 | grep -c "^#0 .*main .*gc.c:1"' '^1'
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'

@@ -220,6 +220,9 @@ void start_c(u64 *sp) {
   *w++ = 31; *w++ = (u64)(execfn ? execfn : prog); /* AT_EXECFN: the path in the root (FR_EXE), not the loader on the phone. Was: the phone path */
   *w++ = 0; *w++ = 0;
   if (engine) fr_auxv = nauxv; /* /proc/self/auxv shows this one */
+  /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (translate.c do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now,
+     with the program and its loader mapped and the auxv of the program in fr_auxv. On the old path the shim unblocks it. */
+  if (engine && genv(envp, "FR_TRAP=")) { u64 t = 1UL << 4; sc(135, 1 /* SIG_UNBLOCK */, (long)&t, 0, 8, 0, 0); }
   u64 entry = loader ? lm.entry : pm.entry;
   __asm__ volatile("mov sp, %0\n\tmov x0, xzr\n\tbr %1" : : "r"(nsp), "r"(entry) : "memory");
   for (;;) { }

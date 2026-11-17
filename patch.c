@@ -448,4 +448,7 @@ __attribute__((constructor)) static void fr_init(void) {
      return on another stack. Not exit and exit_group: no return. */
   if (fr_errs && !fr_switch) for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) fr_tab[i] = 1;
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %d sites patched\n", patched);
+  /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now: the loader
+     mapped the program and its libraries, and fr_auxv holds the auxv of the program. */
+  if (getenv("FR_TRAP")) { sigset_t t; sigemptyset(&t); sigaddset(&t, SIGTRAP); sigprocmask(SIG_UNBLOCK, &t, NULL); }
 }

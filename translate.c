@@ -630,7 +630,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   size_t s = 40, na = argc;
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
-  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=")) e[ne++] = envp[i];
+  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=") && !pre(envp[i], "FR_TRAP=")) e[ne++] = envp[i];
   /* The ids of the new program. A set-user-ID or set-group-ID file gives its owner as the effective and saved id, as the kernel
      does (sudo, su, passwd): the owner from the xattr, else root. Was: no setuid exec, so sudo said "must be owned by uid 0". */
   uint32_t nid[2][3]; for (int i = 0; i < 6; i++) nid[i / 3][i % 3] = fid[i / 3][i % 3];
@@ -808,7 +808,13 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   }
   if (path) {
     a[s + na] = 0;
+    /* gdb starts a program with PTRACE_TRACEME: the kernel sends a SIGTRAP after the exec, and gdb reads the auxv and sets its
+       breakpoints at that stop. Then only the launcher is mapped. With SIGTRAP blocked, the signal waits until the launcher (or the
+       shim on the old path) unblocks it, after the program is mapped (FR_TRAP=1). The mask goes through the exec, as on Linux. */
+    unsigned long tset = 1UL << 4, told = 0; int trap = 0; /* SIGTRAP is 5 */
+    if (path == fr_launch && sc(135, 0 /* SIG_BLOCK */, (long)&tset, (long)&told, 8, 0, 0) == 0 && !(told & tset)) { trap = 1; e[ne++] = (char *)"FR_TRAP=1"; e[ne] = 0; }
     ret = sc(221, (long)path, (long)(a + s), (long)e, 0, 0, 0);
+    if (trap) sc(135, 1 /* SIG_UNBLOCK */, (long)&tset, 0, 8, 0, 0);
   }
   exec_area_put(ea, area, len); /* only reached when the exec failed */
   return ret;
@@ -1217,16 +1223,86 @@ static void put_dec(char *m, long *k, uint32_t v) { char d[12]; int n = 0; do { 
    launcher path, and uutils coreutils 0.7 takes its tool name from it: "unknown program 'libfastroot-launch'"). An open of one
    gets a memfd with what Linux would show. Returns the fd, or NOFAKE when the file is none of them (the open runs as it is).
    The memfd can be fd 0 (a closed stdin). Was: 0 meant "none": the memfd stayed open on fd 0 and the open ran again. */
+/* /proc/<pid>/auxv of another process. The kernel shows the auxv of the launcher, and gdb then takes the launcher as the program
+   (a breakpoint in the program never hits). A process of fastroot keeps the auxv of its program in fr_auxv. The hook of this
+   process is the same file, so fr_auxv of the other process is at the same distance from the mapping of that file at the same
+   offset. /proc/<pid>/mem reads it (the tracer may). Returns the bytes in out, 0 when the other process has no such auxv. */
+typedef struct { unsigned long lo, off, ino; char dev[16]; } mapent;
+static const char *hexn(const char *p, unsigned long *v) {
+  *v = 0;
+  for (;; p++) { int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : -1; if (d < 0) return p; *v = *v * 16 + d; }
+}
+/* The line of /proc/<pid>/maps (pid 0: this process) that holds addr, or (addr 0) the line of the file m->dev, m->ino at m->off. */
+static int maps_find(long pid, unsigned long addr, mapent *m, char *buf, long bl) {
+  char pth[40]; long k = 6; mcopy(pth, "/proc/", 6);
+  if (pid) put_dec(pth, &k, (uint32_t)pid); else { mcopy(pth + k, "self", 4); k += 4; }
+  mcopy(pth + k, "/maps", 6);
+  long fd = sc(56, AT_FDCWD, (long)pth, O_RDONLY_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  long have = 0; int found = 0;
+  while (!found) {
+    long r = sc(63, fd, (long)buf + have, bl - 1 - have, 0, 0, 0);
+    if (r <= 0) break;
+    have += r;
+    long ls = 0;
+    for (long i = 0; i < have && !found; i++) {
+      if (buf[i] != '\n') continue;
+      buf[i] = 0;
+      unsigned long lo, hi, off, ino = 0; char dev[16]; int dl = 0;
+      const char *q = hexn(buf + ls, &lo); ls = i + 1;
+      if (*q != '-') continue;
+      q = hexn(q + 1, &hi);
+      while (*q == ' ') q++;
+      while (*q && *q != ' ') q++;
+      while (*q == ' ') q++;
+      q = hexn(q, &off);
+      while (*q == ' ') q++;
+      while (*q && *q != ' ' && dl < 15) dev[dl++] = *q++;
+      dev[dl] = 0;
+      while (*q == ' ') q++;
+      while (*q >= '0' && *q <= '9') ino = ino * 10 + (*q++ - '0');
+      if (addr ? (addr >= lo && addr < hi) : (ino == m->ino && off == m->off && streq(dev, m->dev))) {
+        if (addr) { m->off = off; m->ino = ino; mcopy(m->dev, dev, dl + 1); }
+        m->lo = lo; found = 1;
+      }
+    }
+    if (ls < have) for (long j = ls; j < have; j++) buf[j - ls] = buf[j];
+    have -= ls;
+    if (have >= bl - 1) have = 0; /* a line longer than the buffer: not one of ours */
+  }
+  sc(57, fd, 0, 0, 0, 0, 0);
+  return found;
+}
+static long peer_auxv(long pid, char *out, char *buf, long bl) {
+  mapent me, it;
+  if (!maps_find(0, (unsigned long)&peer_auxv, &me, buf, bl) || !me.ino) return 0;
+  it = me;
+  if (!maps_find(pid, 0, &it, buf, bl)) return 0;
+  char pth[40]; long k = 6; mcopy(pth, "/proc/", 6); put_dec(pth, &k, (uint32_t)pid); mcopy(pth + k, "/mem", 5);
+  long fd = sc(56, AT_FDCWD, (long)pth, O_RDONLY_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  unsigned long at = (unsigned long)&fr_auxv - me.lo + it.lo, p = 0, w = 0;
+  if (sc(67, fd, (long)&p, 8, (long)at, 0, 0) == 8 && p)
+    for (int i = 0; i < 64; i++) { /* AT_NULL ends it */
+      if (sc(67, fd, (long)out + w, 16, (long)(p + w), 0, 0) != 16) { w = 0; break; }
+      w += 16;
+      if (!*(unsigned long *)(out + w - 16)) break;
+      if (i == 63) w = 0;
+    }
+  sc(57, fd, 0, 0, 0, 0, 0);
+  return (long)w;
+}
 #define NOFAKE (1L << 40)
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status, 5 auxv */
+  long pid = 0;
   const char *q;
   if (pre(p, "/proc/")) {
     q = p + 6;
     if (streq(q, "mounts") || streq(q, "mountinfo")) self = 1;
     else if (pre(q, "self/")) { q += 5; self = 1; } else if (pre(q, "thread-self/")) { q += 12; self = 1; }
     else { const char *d = q; long v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (q == d || *q++ != '/') return NOFAKE;
-           self = v == sc(172, 0, 0, 0, 0, 0, 0);
+           self = v == sc(172, 0, 0, 0, 0, 0, 0); pid = v;
            if (pre(q, "task/")) { q += 5; d = q; while (*q >= '0' && *q <= '9') q++; if (q == d || *q++ != '/') return NOFAKE; } }
   } else {
     if (dfd == AT_FDCWD) return NOFAKE;
@@ -1234,11 +1310,11 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     long m = sc(78, AT_FDCWD, (long)ln, (long)lnk, 64, 0, 0);
     if (m < 7 || !pre(lnk, "/proc/")) return NOFAKE;
     lnk[m] = 0; const char *t = lnk + 6; long v = 0; while (*t >= '0' && *t <= '9') v = v * 10 + (*t++ - '0');
-    self = v == sc(172, 0, 0, 0, 0, 0, 0);
+    self = v == sc(172, 0, 0, 0, 0, 0, 0); pid = v;
     q = p;
   }
   if (streq(q, "cmdline")) kind = 1; else if (streq(q, "maps")) kind = 2; else if (streq(q, "environ")) kind = 3; else if (streq(q, "status") && self) kind = 4;
-  else if (streq(q, "auxv") && self && (fr_auxv || fr_exe[0])) kind = 5;
+  else if (streq(q, "auxv") && (self ? fr_auxv || fr_exe[0] : pid > 0)) kind = 5;
   else if (streq(q, "mounts")) kind = 6; else if (streq(q, "mountinfo")) kind = 7;
   if (!kind) return NOFAKE;
   if (kind >= 6) { /* the mount table of the phone (177 lines) means nothing here: the Linux system has its own small one */
@@ -1302,7 +1378,8 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     long w = 0;
     if (kind == 5) {                                               /* auxv: the one on the stack, else the kernel one with AT_EXECFN */
       unsigned long *a = (unsigned long *)b;
-      if (fr_auxv) { long na = 0; while (fr_auxv[2 * na] && (na + 1) * 16 < (long)cap) na++; mcopy(b, (const char *)fr_auxv, (na + 1) * 16); w = (na + 1) * 16; }
+      if (!self) { w = n > 2048 ? 0 : peer_auxv(pid, b + 2048, b + 4096, (long)cap - 4096); if (w) mcopy(b, b + 2048, w); else w = n; } /* else the kernel one */
+      else if (fr_auxv) { long na = 0; while (fr_auxv[2 * na] && (na + 1) * 16 < (long)cap) na++; mcopy(b, (const char *)fr_auxv, (na + 1) * 16); w = (na + 1) * 16; }
       else { w = n & ~15L; for (long i = 0; i + 1 < w / 8; i += 2) if (a[i] == 31) a[i + 1] = (unsigned long)fr_exe; }
     } else if (kind == 2) {                                        /* maps: " <root>/" becomes " /" */
       for (long i = 0; i < n;) {
