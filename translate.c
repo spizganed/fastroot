@@ -1510,6 +1510,12 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
     long f = r[2]; uint32_t bits = ((f & 3) != 1 ? 0400 : 0) | ((f & 3) || (f & 01000) ? 0200 : 0) | ((f & 040000) ? 0100 : 0);
     d1 = r[0]; p1 = (const char *)r[1]; l1 = lend(d1, p1, !(f & 0100000), bits, &o1); kind1 = 1;
     if (!l1 && (f & 0100)) { kind1 = 0; l1 = lend_parent(d1, p1, b1, &o1); }
+    /* A name in a folder with no x (opendir of mydir1/mydir2 after chmod 0 mydir1, the cleanup of Python regrtest): x on the
+       folder, then the bits on the file (a copy of the name in b2). The file goes back first, then the folder. Was: EACCES. */
+    else if (!l1 && (l1 = lend_dir(d1, p1, b1, 0100, &o1))) {
+      kind1 = 0; size_t k = slen(p1);
+      if (k < PATHMAX) { mcopy(b2, p1, k + 1); d2 = d1; p2 = b2; l2 = lend(d2, b2, !(f & 0100000), bits, &o2); }
+    }
     break;
   }
   case 33: case 34: case 35: d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1); break;
