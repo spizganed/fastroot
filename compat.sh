@@ -125,6 +125,14 @@ for p, f in ((\"tn/\", os.O_CREAT | os.O_WRONLY), (\"tq/x/\", os.O_CREAT | os.O_
 check root-mode0-dir - 'mkdir m0; echo abc > m0/f; chmod 0 m0; echo $(stat -c %s m0/f) $(test -e m0/f && echo e-ok) $(ls m0); chmod 755 m0; rm -r m0 && echo rm-ok' '^4 e-ok f rm-ok'
 # Root opens a folder in a folder with mode 0 (opendir: the cleanup of Python regrtest after test_glob_inaccessible). Was: EACCES.
 check root-mode0-opendir - 'rm -rf m1; mkdir -p m1/m2; touch m1/m2/f; chmod 0 m1; echo $(ls m1/m2) $(stat -c %a m1); chmod 755 m1; rm -r m1 && echo rm-ok' '^f 0 rm-ok'
+# The owner of a symbolic link (lchown; /.l2s/own.<inode>), and a link of a fake user belongs to that user. Was: root always
+# (Python test_pathlib test_owner_no_follow_symlinks, tar and cp -a of the files of a user).
+check symlink-owner - 'rm -f sl; ln -s nowhere sl; chown -h 1:2 sl; a=$(stat -c %u:%g sl); chown -h 3 sl; b=$(stat -c %u:%g sl); chown -h 0:0 sl; echo $a $b $(stat -c %u:%g sl)' '^1:2 3:2 0:0'
+check symlink-owner-user su 'rm -f /tmp/sln; su nobody -s /bin/sh -c "ln -s x /tmp/sln"; stat -c %U /tmp/sln; rm -f /tmp/sln' '^nobody'
+check symlink-owner-opath python3 'rm -f so sl2; echo a > so; ln -s so sl2; python3 -c "
+import ctypes,os
+l=ctypes.CDLL(None,use_errno=True); fd=os.open(\"sl2\",os.O_PATH|os.O_NOFOLLOW)
+r=l.syscall(54,fd,b\"\",7,8,0x1000); print(r,os.lstat(\"sl2\").st_uid,os.lstat(\"sl2\").st_gid,os.stat(\"so\").st_uid)"' '^0 7 8 0'
 # Old bugs that LTP found (2026-11-17). A file with no read for the owner shows its stored owner (stat01); a folder 0400 of nobody is
 # owned by nobody (fchdir03); a file in the middle of a path gives ENOTDIR, not EACCES (truncate03). Was: root, EACCES, EACCES.
 check ltp-owner-modes python3 'm=$(stat -c %a .); chmod 1777 .; python3 -c "

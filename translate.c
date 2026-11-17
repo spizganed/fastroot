@@ -1034,7 +1034,7 @@ static void fake_owner(uint32_t *ug) { if (ug[0] == (uint32_t)fr_uid) ug[0] = fi
 
 /* Stored owners. chown keeps the owner in the xattr user.fr.owner ("uid:gid"); a file that a fake user other than root
    makes gets one too, as on Linux. stat shows it; a file of the app with no xattr belongs to root. A symbolic link can have no
-   user xattr: it belongs to root. Was: no store; stat showed the effective fake ids for each file, and programs that check
+   user xattr: its owner goes to a file of the store (sym_set). Was: no store; stat showed the effective fake ids for each file, and programs that check
    owners as root failed (pg_ctlcluster: "must not be owned by root"; the SSL key of PostgreSQL). */
 #define OWNX "user.fr.owner"
 /* The mark: a file with a stored owner gets the shared group of the app (all_aNNN, 50000 + the app id) as its real group, so a
@@ -1080,6 +1080,51 @@ static long owner_set(long dfd, const char *p, int follow, uint32_t u, uint32_t 
   if (n == 0 && m >= 0) { if (!p) sc(55, dfd, -1, m, 0, 0, 0); else sc(54, AT_FDCWD, (long)q, -1, m, follow ? 0 : 0x100, 0); }
   return n;
 }
+/* The owner of a symbolic link. A link can have no user xattr, but the app can change its group: a link with a stored owner gets
+   the mark as its group, and the owner goes to the file /.l2s/own.<inode> ("uid:gid"). A stat reads the file only for a marked
+   link. A new link has the group of the app, so a file of an old inode is never read. Was: each link belonged to root (lchown did
+   nothing; Python test_pathlib test_owner_no_follow_symlinks, tar and cp -a of the files of a user). */
+static int sym_path(char *b, uint64_t ino) {
+  if (!fr_rootlen) return 0;
+  mcopy(b, fr_root, fr_rootlen); mcopy(b + fr_rootlen, "/.l2s/own.", 10); size_t k = fr_rootlen + 10;
+  char d[20]; int dn = 0; do { d[dn++] = "0123456789abcdef"[ino & 15]; ino >>= 4; } while (ino);
+  while (dn) b[k++] = d[--dn];
+  b[k] = 0; return 1;
+}
+/* The inode of the link: dfd and p, or the fd (an O_PATH fd) with p = 0. */
+static uint64_t sym_ino(long dfd, const char *p) {
+  kst st; long n = p ? sc(79, dfd, (long)p, (long)&st, 0x100, 0, 0) : sc(79, dfd, (long)"", (long)&st, 0x1000, 0, 0);
+  return n == 0 && (st.mode & 0170000) == 0120000 ? st.ino : 0;
+}
+static long sym_get(uint64_t ino, uint32_t *u, uint32_t *g, char *buf) {
+  if (!ino || !sym_path(buf, ino)) return -61;
+  long fd = sc(56, AT_FDCWD, (long)buf, 0x80000 /* O_RDONLY|O_CLOEXEC */, 0, 0, 0);
+  if (fd < 0) return fd;
+  char v[32]; long n = sc(63, fd, (long)v, sizeof v - 1, 0, 0, 0); sc(57, fd, 0, 0, 0, 0, 0);
+  if (n <= 0) return -61;
+  v[n] = 0; uint32_t a = 0, b = 0; int i = 0;
+  while (v[i] >= '0' && v[i] <= '9') a = a * 10 + (v[i++] - '0');
+  if (v[i++] != ':') return -61;
+  while (v[i] >= '0' && v[i] <= '9') b = b * 10 + (v[i++] - '0');
+  *u = a; *g = b; return 0;
+}
+/* Root (0:0) deletes the file and gives the link the group of the app again. */
+static long sym_set(long dfd, const char *p, uint64_t ino, uint32_t u, uint32_t g, char *buf) {
+  long m = mark();
+  if (m < 0 || !ino || !sym_path(buf, ino)) return 0; /* no mark: the link stays root, as before */
+  long gid = (!u && !g) ? real_gid : m;
+  if (!u && !g) sc(35, AT_FDCWD, (long)buf, 0, 0, 0, 0);
+  else {
+    size_t k = fr_rootlen + 5; buf[k] = 0; sc(34, AT_FDCWD, (long)buf, 0700, 0, 0, 0); buf[k] = '/'; /* mkdir /.l2s: EEXIST after the first */
+    long fd = sc(56, AT_FDCWD, (long)buf, 01 | 0100 | 01000 | 0x80000 /* O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC */, 0600, 0, 0);
+    if (fd < 0) return fd;
+    char v[32]; size_t n = 0; uint32_t x[2] = {u, g};
+    for (int j = 0; j < 2; j++) { char d[12]; int dn = 0; uint32_t t = x[j]; do { d[dn++] = '0' + t % 10; t /= 10; } while (t); while (dn) v[n++] = d[--dn]; if (!j) v[n++] = ':'; }
+    long w = sc(64, fd, (long)v, n, 0, 0, 0); sc(57, fd, 0, 0, 0, 0, 0);
+    if (w != (long)n) return w < 0 ? w : -5;
+  }
+  return p ? sc(54, dfd, (long)p, -1, gid, 0x100, 0) : sc(54, dfd, (long)"", -1, gid, 0x1000, 0);
+}
 static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *old);
 /* The owner that stat shows. ug: uid and gid in the stat buffer; mode: its file type. */
 static void stat_owner(long dfd, const char *p, int follow, uint32_t mode, uint32_t *ug, char *buf) {
@@ -1089,8 +1134,12 @@ static void stat_owner(long dfd, const char *p, int follow, uint32_t mode, uint3
   if (!app_u && !app_g) return;
   if (app_u) ug[0] = 0;
   if (app_g) ug[1] = 0;
-  if ((mode & 0170000) == 0120000 || (m >= 0 && !marked)) return;
+  if (m >= 0 && !marked) return;
   uint32_t u, g;
+  if ((mode & 0170000) == 0120000) { /* a link: only a marked one has a stored owner (sym_set) */
+    if (marked && sym_get(sym_ino(dfd, p), &u, &g, buf) == 0) { if (app_u) ug[0] = u; if (app_g) ug[1] = g; }
+    return;
+  }
   long e = owner_get(dfd, p, follow, &u, &g, buf);
   if (e == -13 && !(mode & 0400) && p) { /* a user xattr needs read: lend it. Was: a file with mode 0222 showed root (LTP stat01) */
     uint32_t old; if (lend(dfd, p, follow, 0400, &old)) { e = owner_get(dfd, p, follow, &u, &g, buf); sc(53, dfd, (long)p, old, 0, 0, 0); }
@@ -1108,7 +1157,12 @@ static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g
   struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } st;
   long n = !p ? sc(80, dfd, (long)&st, 0, 0, 0, 0) : sc(79, dfd, (long)p, (long)&st, follow ? 0 : 0x100, 0, 0);
   if (n < 0) return n;
-  if ((st.mode & 0170000) == 0120000) return 0; /* a symbolic link: no xattr; it stays root */
+  if ((st.mode & 0170000) == 0120000) { /* a symbolic link: no xattr; the store of sym_set */
+    uint32_t ou = 0, og = 0;
+    long m = mark();
+    if ((u == 0xffffffff || g == 0xffffffff) && m >= 0 && st.gid == (uint32_t)m) sym_get(st.ino, &ou, &og, buf);
+    return sym_set(dfd, p, st.ino, u == 0xffffffff ? ou : u, g == 0xffffffff ? og : g, buf);
+  }
   /* A user xattr needs read and write rights, also for the owner: dpkg makes a folder with mode 0, then chowns it. */
   int lend = (st.mode & 0600) != 0600;
   if (lend) { if (!p) sc(52, dfd, (st.mode & 07777) | 0600, 0, 0, 0, 0); else sc(53, dfd, (long)p, (st.mode & 07777) | 0600, 0, 0, 0); }
@@ -2216,8 +2270,9 @@ static int hook(long *r, char *scr) {
       /* An O_PATH fd has no fsetxattr and no fchmod (EBADF): its name in /proc/self/fd leads to the file. Was: EBADF; Linux changes the owner. */
       if (sc(25, r[0], 3, 0, 0, 0, 0) & 0x200000) { /* fcntl F_GETFL: O_PATH */
         fdlink(out, r[0]);
-        if ((e = dac_chown(AT_FDCWD, out, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
-        r[0] = do_chown(AT_FDCWD, out, 1, r[2], r[3], out2, 1); return 1;
+        kst ls; int lk = sc(80, r[0], (long)&ls, 0, 0, 0, 0) == 0 && (ls.mode & 0170000) == 0120000; /* an O_PATH fd of a link: the link */
+        if ((e = lk ? dac_chown(r[0], 0, 1, r[2], r[3]) : dac_chown(AT_FDCWD, out, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
+        r[0] = lk ? do_chown(r[0], 0, 0, r[2], r[3], out2, 1) : do_chown(AT_FDCWD, out, 1, r[2], r[3], out2, 1); return 1;
       }
       if ((e = dac_chown(r[0], 0, 1, r[2], r[3])) < 0) { r[0] = e; return 1; }
       r[0] = do_chown(r[0], 0, 1, r[2], r[3], out2, 1); return 1;
@@ -2453,7 +2508,9 @@ static int hook(long *r, char *scr) {
     e = sc(52, r[0], r[1], 0, 0, 0, 0); r[0] = pty_chmod(e, r[0], 0); return 1;
   case 452: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break;           /* fchmodat2 (kernel 6.6): glibc uses it for AT_SYMLINK_NOFOLLOW; was not translated */
   case 88: TR(1, r[0], !(r[3] & 0x100), out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(88, r, rest, lnk); return 1; /* utimensat */
-  case 36: TR(2, r[1], 0, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(36, r, rest, lnk); return 1; /* symlinkat: the target text stays */
+  case 36: TR(2, r[1], 0, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(36, r, rest, lnk);
+    if (r[0] == 0 && (fid[0][1] || fid[1][1])) do_chown(r[1], (const char *)r[2], 0, fid[0][1], fid[1][1], out2, 0); /* a link of a fake user: its owner */
+    return 1; /* symlinkat: the target text stays */
   case 37: {                                                    /* linkat */
     TR(1, r[0], (!!(r[4] & 0x400)) | FORCE_ABS | KEEP_L2S, out);
     TR(3, r[2], FORCE_ABS, out2);
