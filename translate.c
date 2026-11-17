@@ -1856,6 +1856,11 @@ static long dac_chown(long dfd, const char *p, int follow, uint32_t nu, uint32_t
 static long fake_access(long dfd, const char *p, long mode, long flags) {
   char b1[PATHMAX], b2[PATHMAX], b3[PATHMAX];
   uint32_t id = (flags & 0x200) ? fid[0][1] : fid[0][0];
+  if (p && !p[0] && (flags & 0x1000)) { /* AT_EMPTY_PATH: the file of the fd, by its real path, with no follow. Was: fstatat with no
+                                           AT_EMPTY_PATH gave ENOENT (systemd-analyze verify: "Command ... is not executable"; git t7900) */
+    char ln[32]; fdlink(ln, dfd); long k = sc(78, AT_FDCWD, (long)ln, (long)b1, PATHMAX - 1, 0, 0);
+    if (k > 0 && b1[0] == '/') { b1[k] = 0; p = b1; dfd = AT_FDCWD; flags |= 0x100; }
+  }
   kst st; long n = sc(79, dfd, (long)p, (long)&st, (flags & 0x100) ? 0x100 : 0, 0, 0), res;
   /* Root and a name in a folder with no x: x on the folder for a moment (the root override; b2 is free, root needs no walk).
      Was: EACCES (LTP access01). */

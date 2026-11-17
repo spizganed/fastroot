@@ -241,6 +241,7 @@ import os
 for p in (\"./nx.sh\", \".\"):
     try: os.execv(p, [p])
     except OSError as e: print(e.errno)"' '^13 13'
+check access-empty-path gcc 'printf "#define _GNU_SOURCE\n#include <stdio.h>\n#include <fcntl.h>\n#include <unistd.h>\n#include <sys/syscall.h>\nint main(void) { int a = open(\"/bin/sh\", O_PATH), b = open(\"ae.c\", O_PATH); printf(\"%%ld %%ld\\\\n\", syscall(SYS_faccessat2, a, \"\", X_OK, AT_EMPTY_PATH), syscall(SYS_faccessat2, b, \"\", X_OK, AT_EMPTY_PATH)); return 0; }\n" > ae.c && gcc -o ae ae.c && ./ae' '^0 -1'
 check exec-bare-name gcc 'printf "#include <stdio.h>\nint main(void) { puts(\"bare-ok\"); return 0; }\n" > yb.c && gcc -o yb yb.c && python3 -c "import os; os.execv(\"yb\", [\"yb\"])"' '^bare-ok'
 check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
 check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' '[Nn]ot supported.*a'
