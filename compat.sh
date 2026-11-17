@@ -456,6 +456,13 @@ check gdb-crash gdb 'printf "int main(void) { int *p = 0; *p = 1; return 0; }\n"
 # A path pointer that cannot be read gives EFAULT, as on Linux. Was: SIGSEGV in the hook (LTP: 14 tests with tst_get_bad_addr).
 printf "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(void) { char *b = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); struct stat st; int e[6];\nerrno = 0; open(b, O_RDONLY); e[0] = errno; errno = 0; stat(b, &st); e[1] = errno; errno = 0; mkdir(b, 0755); e[2] = errno;\nerrno = 0; rename(\"/nonexist\", b); e[3] = errno; errno = 0; symlink(\"x\", (char *)-1); e[4] = errno; errno = 0; access(b, F_OK); e[5] = errno;\nprintf(\"%%d %%d %%d %%d %%d %%d\", e[0], e[1], e[2], e[3], e[4], e[5]); return 0; }\n" > ef.c
 check efault-path gcc 'gcc -o ef ef.c && ./ef' '^14 14 14 14 14 14'
+# A traced exec (PTRACE_O_TRACEEXEC) stops after the launcher mapped the program, as on Linux: a breakpoint in the new program hits
+# (gdb follow-exec), and strace -f shows no call of the launcher (Linux maps ld.so in the kernel: no openat of it). Was: the exec event
+# came when only the launcher was mapped; kexec ran past the breakpoint, the old path stopped at SIGSYS.
+printf "#include <unistd.h>\nint main(void) { execl(\"./fb\", \"fb\", (char *)0); return 1; }\n" > fa.c
+printf "int sq(int x) { return x * x; }\nint main(void) { return sq(7) - 49; }\n" > fb.c
+check gdb-follow-exec gdb 'gcc -g -O0 -o fa fa.c && gcc -g -O0 -o fb fb.c && gdb -q -batch -ex "set breakpoint pending on" -ex "break sq" -ex run -ex bt ./fa 2>&1 | grep -c "^#1 .* main () at fb.c"' '^1'
+check strace-exec strace 'gcc -O0 -o fa fa.c && gcc -O0 -o fb fb.c && strace -f -e trace=execve,openat -o st ./fa; echo $(grep -c "execve(.*= 0" st) $(grep -c "ld-linux" st)' '^2 0'
 # gdb: a thread that waits in a system call has its pc in the stub code of fastroot; gdb/fastroot-gdb.py (a missing auto-load script
 # that the hook gives) unwinds it back to the program. Was: the backtrace stopped after frame 0 (gdb -p of a program in sleep).
 check gdb-attach gdb 'printf "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n" > ga.c && gcc -g -O0 -o ga ga.c && ./ga & sleep 1; p=$(pgrep -n -x ga); gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at ga.c"; kill $p' '^1'

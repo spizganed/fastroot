@@ -24,6 +24,7 @@ extern int fr_patch_map(u64 addr, u64 len, long fd, u64 off);
 extern char fr_switch, fr_errs;
 extern unsigned char fr_tab[512];
 extern unsigned long *fr_auxv;
+extern void fr_exec_mark(void);
 
 typedef struct { unsigned char ident[16]; u16 type, machine; u32 version; u64 entry, phoff, shoff; u32 flags; u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx; } Ehdr;
 typedef struct { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align; } Phdr;
@@ -223,6 +224,7 @@ void start_c(u64 *sp) {
   /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (translate.c do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now,
      with the program and its loader mapped and the auxv of the program in fr_auxv. On the old path the shim unblocks it. */
   if (engine && genv(envp, "FR_TRAP=")) { u64 t = 1UL << 4; sc(135, 1 /* SIG_UNBLOCK */, (long)&t, 0, 8, 0, 0); }
+  if (engine) fr_exec_mark(); /* a tracer with PTRACE_O_TRACEEXEC gets the exec event here (translate.c trace_exec) */
   u64 entry = loader ? lm.entry : pm.entry;
   __asm__ volatile("mov sp, %0\n\tmov x0, xzr\n\tbr %1" : : "r"(nsp), "r"(entry) : "memory");
   for (;;) { }

@@ -1979,6 +1979,40 @@ long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int k
    return to the hook, or return on a new stack. */
 static int hook_errs(long *r, char *scr);
 /* r is the copy of x0..x15 in the stub frame; r[18 + i] is xi as the program gave it (stub.S). */
+/* A traced exec (PTRACE_O_TRACEEXEC: strace -f, gdb after the start) as on Linux. The kernel stops the tracee at its exec event at once,
+   when only the launcher is mapped: gdb then reads the auxv of the launcher, and strace shows the calls of the launcher. The launcher
+   (or the shim on the old path) marks the point where the program is mapped and fr_auxv is set: getcpu(0, 0, 0) with FR_MARK in x3
+   and ~FR_MARK in x4 (fr_exec_mark). The hook of the tracer sees the exec event in wait4, runs the tracee to the entry of that call
+   (PTRACE_SYSCALL), and only then gives the exec event to the tracer. The next syscall stop is the exit of the mark, which returns 0
+   like the execve. PTRACE_GETEVENTMSG then gives the message of the exec event (the old thread id), not that of the syscall stop. */
+#define FR_MARK 0x6672657865632121L
+void fr_exec_mark(void) { sc(168, 0, 0, 0, FR_MARK, ~FR_MARK, 0); }
+static struct { long pid; unsigned long msg; } exec_msg[8];
+static void trace_exec(long pid, int *st) {
+  char pth[40], lnk[300]; long k = 6; mcopy(pth, "/proc/", 6); put_dec(pth, &k, (uint32_t)pid); mcopy(pth + k, "/exe", 5);
+  long n = sc(78, AT_FDCWD, (long)pth, (long)lnk, sizeof lnk - 1, 0, 0);
+  if (n <= 0 || !fr_launch[0]) return;
+  lnk[n] = 0;
+  if (!streq(lnk, fr_launch)) return; /* the kernel ran the program itself */
+  unsigned long msg = 0; sc(117, 0x4201 /* PTRACE_GETEVENTMSG */, pid, 0, (long)&msg, 0, 0);
+  long sig = 0;
+  for (int i = 0; i < 100000; i++) {
+    if (sc(117, 24 /* PTRACE_SYSCALL */, pid, 0, sig, 0, 0)) return;
+    int s2 = 0;
+    long w = sc(260, pid, (long)&s2, 0x40000000 /* __WALL */, 0, 0, 0);
+    if (w != pid) return;
+    if ((s2 & 0xff) != 0x7f) { *st = s2; return; } /* the tracee ended before the mark: the tracer gets that */
+    int sg = (s2 >> 8) & 0xff; sig = 0;
+    if (s2 >> 16) continue; /* an event stop */
+    if (sg == 5 || sg == (5 | 0x80)) { /* a syscall stop, or a SIGTRAP: is it the mark? */
+      unsigned long rg[34]; struct { void *b; unsigned long l; } io = {rg, sizeof rg};
+      if (sc(117, 0x4204 /* PTRACE_GETREGSET */, pid, 1 /* NT_PRSTATUS */, (long)&io, 0, 0) == 0 && rg[8] == 168 && rg[3] == (unsigned long)FR_MARK && rg[4] == ~(unsigned long)FR_MARK) break;
+      continue;
+    }
+    sig = sg; /* a signal for the tracee (SIGSYS of the loader on the old path): give it on */
+  }
+  for (int i = 0; i < 8; i++) if (!exec_msg[i].pid || exec_msg[i].pid == pid || i == 7) { exec_msg[i].pid = pid; exec_msg[i].msg = msg; break; }
+}
 int fr_hook(long *r, char *scr) {
   if (prog_sys[0] <= 1) return hook_errs(r, scr);
   int n = prog_traps, done = hook_errs(r, scr);
@@ -2684,6 +2718,18 @@ static int hook(long *r, char *scr) {
   /* The app filter kills a blocked call (SIGSYS); fastroot answers it with ENOSYS in a handler. A program must not replace that handler
    * or block the signal: bash -i installs its own handler for SIGSYS (it counts as a terminating signal) and then dies. The action of the
    * program is kept (prog_sys) and gets the SIGSYS of its own seccomp filter (fr_sys_chain). */
+  case 260: { /* wait4(pid, status, options, rusage): the exec event of a traced exec comes after the map (trace_exec) */
+    int ls = 0, *st = r[1] ? (int *)r[1] : &ls;
+    long w = sc(260, r[0], (long)st, r[2], r[3], 0, 0);
+    if (w > 0) {
+      for (int i = 0; i < 8; i++) if (exec_msg[i].pid == w) exec_msg[i].pid = 0;
+      if (*st == 0x4057f /* stopped, SIGTRAP | PTRACE_EVENT_EXEC << 8 */) trace_exec(w, st);
+    }
+    r[0] = w; return 1;
+  }
+  case 117: /* ptrace: PTRACE_GETEVENTMSG after a traced exec gives the message of the exec event */
+    if (r[0] == 0x4201 && r[3]) for (int i = 0; i < 8; i++) if (exec_msg[i].pid == r[1] && r[1]) { *(unsigned long *)r[3] = exec_msg[i].msg; r[0] = 0; return 1; }
+    return 0;
   case 134: /* rt_sigaction(sig, act, oact, size) */
     if ((r[0] & 0xffffffff) == 31 && (r[1] || r[2])) { /* the action of the program goes to prog_sys; fr_sys_chain calls it */
       unsigned long old[4] = {prog_sys[0], prog_sys[1], prog_sys[2], prog_sys[3]};

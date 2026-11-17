@@ -28,7 +28,7 @@ static int patched;
 extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256]; extern int fr_nbind; extern long fr_uid;
 extern char fr_errs, fr_errs_file[300], fr_env_errs[320]; void fr_errlog(long nr, long res, long a0, const char *path);
 extern char fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
-extern size_t fr_rootlen;
+extern size_t fr_rootlen; void fr_exec_mark(void);
 
 // A site is patched when its number is a path call, or unknown (a generic wrapper; fr_common checks x8).
 static int is_path(long nr) {
@@ -475,4 +475,5 @@ __attribute__((constructor)) static void fr_init(void) {
   /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now: the loader
      mapped the program and its libraries, and fr_auxv holds the auxv of the program. */
   if (getenv("FR_TRAP")) { sigset_t t; sigemptyset(&t); sigaddset(&t, SIGTRAP); sigprocmask(SIG_UNBLOCK, &t, NULL); }
+  fr_exec_mark(); /* a tracer with PTRACE_O_TRACEEXEC gets the exec event here (translate.c trace_exec) */
 }
