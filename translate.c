@@ -1472,10 +1472,26 @@ static long gdb_script(const char *p, long flags, long err) {
   return mf;
 }
 #define NOFAKE (1L << 40)
+/* The uname files of /proc/sys/kernel: SELinux refuses them to an app (EACCES); Linux lets each user read them (Node test-fs-read-file-
+   sync-hostname). An open for reading gets a memfd with the field of uname and a new line, as the kernel gives it. NOFAKE: no such file. */
+static long sys_uname(const char *p, long flags, char *lnk) {
+  static const char *const un[] = {"ostype", "hostname", "osrelease", "version", "", "domainname"}; /* the order of struct utsname */
+  if (!pre(p, "/proc/sys/kernel/")) return NOFAKE;
+  const char *q = p + 17; int f = -1;
+  for (int i = 0; i < 6; i++) if (un[i][0] && streq(q, un[i])) f = i;
+  if (f < 0 || sc(160, (long)lnk, 0, 0, 0, 0, 0) < 0) return NOFAKE;
+  char *v = lnk + f * 65; size_t vl = 0; while (vl < 64 && v[vl]) vl++;
+  v[vl++] = '\n';
+  long mf = sc(279, (long)q, (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
+  if (mf < 0) return NOFAKE;
+  sc(64, mf, (long)v, vl, 0, 0, 0); sc(62, mf, 0, 0, 0, 0, 0);
+  return mf;
+}
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status, 5 auxv */
   long pid = 0;
   const char *q;
+  if (pre(p, "/proc/sys/kernel/") && !(flags & 3)) return sys_uname(p, flags, lnk);
   if (pre(p, "/proc/")) {
     q = p + 6;
     if (streq(q, "mounts") || streq(q, "mountinfo")) self = 1;
@@ -2567,6 +2583,15 @@ static int hook(long *r, char *scr) {
       long n = nr == 79 ? sc(79, fd, (long)"", r[2], 0x1000, 0, 0) : sc(291, fd, (long)"", 0x1000, r[3], r[4], 0);
       sc(57, fd, 0, 0, 0, 0, 0);
       if (n == 0) { if (nr == 79) *(uint32_t *)((char *)r[2] + 16) = 0100444; else *(uint16_t *)((char *)r[4] + 28) = 0100444; }
+      r[0] = n; return 1;
+    }
+    if (r[1] && pre((const char *)r[1], "/proc/sys/kernel/") && (e = sys_uname((const char *)r[1], 0x80000, lnk)) != NOFAKE) {
+      /* stat and access of a uname file: the made file, mode 0644 of root (uutils cat stats first) */
+      if (nr == 48 || nr == 439) { sc(57, e, 0, 0, 0, 0, 0); r[0] = (r[2] & 1) || ((r[2] & 2) && fid[0][1]) ? -13 : 0; return 1; }
+      long n = nr == 79 ? sc(79, e, (long)"", r[2], 0x1000, 0, 0) : sc(291, e, (long)"", 0x1000, r[3], r[4], 0);
+      sc(57, e, 0, 0, 0, 0, 0);
+      if (n == 0) { if (nr == 79) { *(uint32_t *)((char *)r[2] + 16) = 0100644; *(uint64_t *)((char *)r[2] + 24) = 0; } /* uid, gid: root */
+                    else { *(uint16_t *)((char *)r[4] + 28) = 0100644; *(uint64_t *)((char *)r[4] + 20) = 0; } }
       r[0] = n; return 1;
     }
     if (nr == 291) goto statx_;

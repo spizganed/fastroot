@@ -184,6 +184,7 @@ p = os.posix_spawn(\"/bin/true\", [\"true\"], os.environ, resetids=True); os.wai
 print(os.geteuid())
 "' '^1000'
 check dev-listing - 'ls /dev | grep -cx -e null -e zero -e shm -e fd' '^4'
+check proc-sys-uname - '[ "$(cat /proc/sys/kernel/hostname)" = "$(uname -n)" ] && [ "$(cat /proc/sys/kernel/osrelease)" = "$(uname -r)" ] && [ "$(cat /proc/sys/kernel/ostype)" = Linux ] && test -r /proc/sys/kernel/hostname && stat -c "same %a %U" /proc/sys/kernel/hostname' '^same 644 root'
 check mounts-small - 'wc -l < /proc/self/mountinfo; wc -l < /proc/mounts; df / 2>&1 | tail -1 | cut -c1-20' '^6 6'
 check mounts-root-type - 'head -1 /proc/mounts | cut -d" " -f1,3; df / | tail -1 | cut -d" " -f1' '^/dev/root (f2fs|ext4|btrfs|xfs) /dev/root'
 # A fake /proc file (maps, status) of a process with a closed stdin is fd 0. Was: the memfd stayed on fd 0 and the real file opened.
