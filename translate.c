@@ -280,6 +280,19 @@ static size_t fold(char *q) {
   q[w] = 0;
   return w;
 }
+/* A relative text that ends in ".l2s/.l2s.i<inode>" names a file of the store /.l2s: one place, at any depth of the name. [lnk] (n bytes)
+   gets the real path of that file: the new length, else n. Was: the text only; a move of a folder to another depth (mv .git sub/)
+   cut each hard link in it from its file (git t2050). The text stays relative, so a move of the whole root keeps it right. */
+static long l2s_store(char *lnk, long n) {
+  if (n <= 0 || lnk[0] == '/') return n;
+  long b = n; while (b && lnk[b - 1] != '/') b--;
+  if (b < 5 || n - b < 7 || n - b > 64 || !pre(lnk + b, ".l2s.i") || !pre(lnk + b - 5, ".l2s/") || (b > 5 && lnk[b - 6] != '/')) return n;
+  if (fr_rootlen + 6 + (size_t)(n - b) >= PATHMAX) return n;
+  char t[72]; mcopy(t, lnk + b, (size_t)(n - b));
+  mcopy(lnk, fr_root, fr_rootlen); mcopy(lnk + fr_rootlen, "/.l2s/", 6); mcopy(lnk + fr_rootlen + 6, t, (size_t)(n - b));
+  n = (long)fr_rootlen + 6 + (n - b); lnk[n] = 0;
+  return n;
+}
 /* The path has a ".." part. */
 static int has_dotdot(const char *p) {
   while (*p) {
@@ -452,6 +465,7 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
       if (n > 0) {
         long b = n; while (b > 0 && lnk[b - 1] != '/') b--;
         l2s = n - b > 5 && pre(lnk + b, ".l2s.");
+        if (l2s) n = l2s_store(lnk, n);
       }
       if (l2s && (!last || follow || slash) && prev + (size_t)n + 64 < PATHMAX) {
         /* The hard link of a symbolic link: the hidden file is a symbolic link. A walk through the name follows its text from the folder
@@ -865,9 +879,15 @@ static long l2s_get(const char *p) {
   for (size_t i = d; i < l; i++) c = c * 10 + p[i] - '0';
   return c;
 }
+static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *old);
 static void l2s_set(const char *p, long c) {
   char v[16]; int k = 0; char d[12]; int dn = 0; do { d[dn++] = '0' + c % 10; c /= 10; } while (c); while (dn) v[k++] = d[--dn];
-  if (sc(6, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0) != -1) return; /* lsetxattr; EPERM: a symbolic link */
+  long e = sc(6, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); /* lsetxattr; EPERM: a symbolic link */
+  if (e == -13) { /* EACCES: a user xattr needs w on the file. Was: no count on a file of mode 0444 (git objects), so st_nlink 1 */
+    uint32_t md; if (lend(AT_FDCWD, p, 0, 0200, &md)) { sc(6, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); sc(53, AT_FDCWD, (long)p, md, 0, 0, 0); }
+    return;
+  }
+  if (e != -1) return;
   char t, cb[512];
   if (sc(78, AT_FDCWD, (long)p, (long)&t, 1, 0, 0) <= 0 || !l2s_cpath(p, cb, sizeof cb)) return;
   long fd = sc(56, AT_FDCWD, (long)cb, 0x80000 | 0100 | 1 /* O_CLOEXEC|O_CREAT|O_WRONLY */, 0600, 0, 0);
@@ -935,9 +955,12 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   if (n > 0) { /* old is a symlink */
     lnk[n] = 0;
     if (is_l2s(lnk)) { /* a link of --link2symlink: the new name links to the same hidden file, with a relative path */
+      n = l2s_store(lnk, n);
       size_t ol = slen(oldp), d = ol; while (d && oldp[d - 1] != '/') d--;
       if (lnk[0] == '/') mcopy(rest, lnk, (size_t)n + 1);
       else { if (d + (size_t)n + 1 >= PATHMAX) return -ENAMETOOLONG_; mcopy(rest, oldp, d); mcopy(rest + d, lnk, (size_t)n + 1); }
+      fold(rest); /* one plain path. Was: "q/../../.l2s/x" kept the folder of the old name in the new text, and rmdir of that folder
+                     cut the new name from its file (git receive-pack: the move of the objects from the quarantine folder). */
       relpath(newp, rest, lnk);
       long r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
       if (r == 0) l2s_count(rest, 1);
@@ -1023,9 +1046,11 @@ static void l2s_moved(long od, const char *op, long nd, const char *np, char *ou
   if (lnk[0] == '/' || !is_l2s(lnk)) return;
   size_t k = absdir(od, op, rest);
   if (!k || k + (size_t)m + 1 >= PATHMAX) return;
-  mcopy(rest + k, lnk, (size_t)m + 1);       /* the hidden file: the old folder, then the link text */
   size_t j = absdir(nd, np, out), b = slen(np); while (b && np[b - 1] != '/') b--;
   if (k == j) { size_t i = 0; while (i < k && out[i] == rest[i]) i++; if (i == k) return; } /* the same folder: the text stays right */
+  long ms = l2s_store(lnk, m);
+  if (lnk[0] == '/') mcopy(rest, lnk, (size_t)ms + 1); /* a file of the store */
+  else mcopy(rest + k, lnk, (size_t)m + 1);  /* the hidden file: the old folder, then the link text */
   size_t tl = slen(np + b);
   if (!j || j + tl + 1 >= PATHMAX) return;
   mcopy(out + j, np + b, tl + 1);            /* the new name, absolute */
@@ -1134,7 +1159,6 @@ static long sym_set(long dfd, const char *p, int follow, uint64_t ino, uint32_t 
   }
   return p ? sc(54, dfd, (long)p, -1, gid, follow ? 0 : 0x100, 0) : sc(54, dfd, (long)"", -1, gid, 0x1000, 0);
 }
-static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *old);
 /* The owner that stat shows. ug: uid and gid in the stat buffer; mode: its file type. */
 static void stat_owner(long dfd, const char *p, int follow, uint32_t mode, uint32_t *ug, char *buf) {
   long m = mark();
@@ -2378,7 +2402,7 @@ static int hook(long *r, char *scr) {
         }
         if (d[18] == 10 /* DT_LNK */) {
           long m = sc(78, fd, (long)(d + 19), (long)lnk, PATHMAX - 1, 0, 0);
-          if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) { d[18] = 8; /* DT_REG */ /* d_type and d_ino of the hidden file, as lstat shows them (Python scandir) */
+          if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) { m = l2s_store(lnk, m); d[18] = 8; /* DT_REG */ /* d_type and d_ino of the hidden file, as lstat shows them (Python scandir) */
             uint64_t ls[16];
             if (sc(79, fd, (long)lnk, (long)ls, 0x100 /* AT_SYMLINK_NOFOLLOW */, 0, 0) == 0) {
               int hl = (((uint32_t *)ls)[4] & 0170000) == 0120000; /* a hidden symbolic link: DT_LNK */
@@ -2553,6 +2577,7 @@ static int hook(long *r, char *scr) {
     long m = (r[2] & 0x200) ? 0 : sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0); /* not for AT_REMOVEDIR */
     if (m > 0) lnk[m] = 0;
     if (m <= 0 || !is_l2s(lnk)) { r[0] = run_root(35, r, rest, out2); return 1; }
+    m = l2s_store(lnk, m);
     if (lnk[0] != '/') { /* a relative path (see relpath): make it the path of the hidden file, from the folder of the name that goes */
       const char *nm = (const char *)r[1]; size_t d = slen(nm), t = (size_t)m; while (d && nm[d - 1] != '/') d--;
       if (nm[0] == '/' && d + t + 1 < PATHMAX) { mcopy(out2, nm, d); mcopy(out2 + d, lnk, t + 1); mcopy(lnk, out2, d + t + 1); }
@@ -2617,6 +2642,7 @@ static int hook(long *r, char *scr) {
       long m = sc(78, r[2], r[3], (long)lnk, PATHMAX - 1, 0, 0);
       if (m > 0) lnk[m] = 0;
       hid = m > 0 && is_l2s(lnk) && !same_path((const char *)r[1], (const char *)r[3]);
+      if (hid) m = l2s_store(lnk, m);
       if (hid && lnk[0] != '/') { /* a relative text (see relpath): from the folder of the name */
         const char *nm = (const char *)r[3]; size_t d = slen(nm), t = (size_t)m; while (d && nm[d - 1] != '/') d--;
         if (nm[0] == '/' && d + t + 1 < PATHMAX) { mcopy(rest, nm, d); mcopy(rest + d, lnk, t + 1); mcopy(lnk, rest, d + t + 1); } else hid = 0;

@@ -68,6 +68,9 @@ check hardlink-first-gone - 'echo a > g1; ln g1 g2; ln g1 g3; rm g1; ls -la g2 |
 # A new hard link after the second name is gone keeps the file (count 1 to 2). Was: the count stayed 1, and rm of the new name
 # deleted the file (data loss; LTP linkat01).
 check hardlink-relink - 'rm -f r1 r2 r3; echo a > r1; ln r1 r2; rm r2; ln r1 r3; rm r3; cat r1; stat -c %h r1' '^a 1'
+check hardlink-move-rmdir - 'rm -rf hq ho; mkdir -p hq/d ho/d; echo a > hq/d/t; ln hq/d/t hq/d/x; rm hq/d/t; ln hq/d/x ho/d/x; rm hq/d/x; rm -r hq; cat ho/d/x' '^a *$'
+check hardlink-move-deeper - 'rm -rf hd hs; mkdir -p hd/o hs; echo a > hd/o/f; ln hd/o/f hd/o/g; mv hd hs/; cat hs/hd/o/f hs/hd/o/g | tr -d "\\n"; echo; stat -c %h hs/hd/o/f; rm hs/hd/o/g; stat -c %h hs/hd/o/f' '^aa 2 1'
+check hardlink-ro - 'rm -f ro1 ro2; echo a > ro1; chmod 444 ro1; ln ro1 ro2; stat -c %h ro1; rm ro2; stat -c "%h %a" ro1' '^2 1 444'
 check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
 check setuid-rules python3 'python3 -c "
 import os
