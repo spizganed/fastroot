@@ -2006,6 +2006,28 @@ static long sysvipc_kind(const long *r) {
   if (!r[1] || !pre((const char *)r[1], "/proc/sysvipc/")) return -1;
   const char *k = (const char *)r[1] + 14; return streq(k, "shm") ? 0 : streq(k, "sem") ? 1 : streq(k, "msg") ? 2 : -1;
 }
+/* A path pointer that the program cannot read gives EFAULT, as the kernel does. Was: the hook read it and the program died with SIGSEGV
+   (LTP: 14 tests with tst_get_bad_addr, a PROT_NONE page). rt_sigprocmask with a bad "how" reads 8 bytes of the set and changes
+   nothing: EFAULT when the page cannot be read, else EINVAL. The 8 bytes are aligned, so they never cross into the next page. A page
+   that was readable goes into a small cache: a path on the stack or the heap costs no call the next time. */
+static unsigned long ok_page[8]; static unsigned ok_next;
+static int bad_ptr(long p) {
+  if (!p) return 0;
+  unsigned long pg = (unsigned long)p & ~4095UL;
+  for (int i = 0; i < 8; i++) if (ok_page[i] == pg) return 0;
+  if (sc(135, 99, (long)p & ~7L, 0, 8, 0, 0) == -14) return 1;
+  ok_page[ok_next++ & 7] = pg;
+  return 0;
+}
+static int bad_path_args(long nr, const long *r) {
+  switch (nr) {
+  case 33: case 34: case 35: case 48: case 53: case 54: case 56: case 78: case 79: case 88: case 291: case 437: case 439: case 452: return bad_ptr(r[1]);
+  case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43: case 45: case 49: case 51: case 221: return bad_ptr(r[0]);
+  case 36: return bad_ptr(r[0]) || bad_ptr(r[2]);
+  case 37: case 38: case 276: return bad_ptr(r[1]) || bad_ptr(r[3]);
+  }
+  return 0;
+}
 static int hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
   long nr = r[8], e;
@@ -2022,6 +2044,7 @@ static int hook(long *r, char *scr) {
     m[k++] = '\n';
     tw(m, k);
   }
+  if (bad_path_args(nr, r)) { r[0] = -14; return 1; } /* EFAULT */
 #define TR(pi, dfd, follow, buf) do { if (r[pi]) { e = resolve(dfd, (const char *)r[pi], follow, buf, rest, lnk); \
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
   /* AT_FDCWD (-100) can come as a 32-bit value (0xffffff9c): cp -a and others pass the dirfd as an unsigned int. The code compares with the long
