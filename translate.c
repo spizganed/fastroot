@@ -1493,13 +1493,18 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   else if (streq(q, "mounts")) kind = 6; else if (streq(q, "mountinfo")) kind = 7;
   if (!kind) return NOFAKE;
   if (kind >= 6) { /* the mount table of the phone (177 lines) means nothing here: the Linux system has its own small one */
-    static const char *const mt[] = {"rootfs / rootfs rw 0 0", "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0", "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0",
+    static const char *const mt[] = {"/dev/root / # rw 0 0", "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0", "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0",
       "tmpfs /dev tmpfs rw,nosuid,relatime,mode=755 0 0", "devpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620,ptmxmode=000 0 0", "tmpfs /dev/shm tmpfs rw,nosuid,nodev,relatime 0 0", 0};
     /* mountinfo: the root line has the real mount id and device of the root (statx), and lines 2 to 4 have it as parent. A tool that
        finds the mount of a file by its device (findmnt -T, LTP statx01) finds the root. Was: id 1 and 0:1, which no file has. */
-    static const char *const mi[] = {" / / rw - rootfs rootfs rw", "2 * 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw", "3 * 0:3 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw",
+    static const char *const mi[] = {" / / rw - # /dev/root rw", "2 * 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw", "3 * 0:3 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw",
       "4 * 0:4 / /dev rw,nosuid,relatime - tmpfs tmpfs rw,mode=755", "5 4 0:5 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,mode=620,ptmxmode=000", "6 4 0:6 / /dev/shm rw,nosuid,nodev,relatime - tmpfs tmpfs rw", 0};
     const char *const *L = kind == 7 ? mi : mt; long t = 0;
+    /* "#": the type of the file system of the root, as Linux shows it. Was: "rootfs", the type of the first initramfs, which df leaves
+       out when no other line has "/" (coreutils df/skip-rootfs). */
+    const char *fst = "rootfs"; { uint64_t sf[15];
+      if (fr_rootlen && sc(43, (long)fr_root, (long)sf, 0, 0, 0, 0) == 0) { uint64_t ty = sf[0];
+        fst = ty == 0xF2F52010 ? "f2fs" : ty == 0xEF53 ? "ext4" : ty == 0x9123683E ? "btrfs" : ty == 0x58465342 ? "xfs" : ty == 0x01021994 ? "tmpfs" : ty == 0x65735546 ? "fuse" : "rootfs"; } }
     uint32_t rid = 1, rmj = 0, rmn = 1; unsigned char sx[256];
     if (kind == 7 && fr_rootlen && sc(291, AT_FDCWD, (long)fr_root, 0, 0x1000 /* STATX_MNT_ID */, (long)sx, 0) == 0 && (*(uint32_t *)sx & 0x1000)) {
       rid = (uint32_t)*(uint64_t *)(sx + 144); rmj = *(uint32_t *)(sx + 136); rmn = *(uint32_t *)(sx + 140); /* stx_mnt_id, stx_dev_major, stx_dev_minor */
@@ -1507,7 +1512,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     if (kind == 7) { put_dec(lnk, &t, rid); mcopy(lnk + t, " 0 ", 3); t += 3; put_dec(lnk, &t, rmj); lnk[t++] = ':'; put_dec(lnk, &t, rmn); }
     for (int i = 0; L[i]; i++) for (const char *c = L[i]; ; c++) {
       if (!*c) { lnk[t++] = '\n'; break; }
-      if (*c == '*' && kind == 7) put_dec(lnk, &t, rid); else lnk[t++] = *c;
+      if (*c == '*' && kind == 7) put_dec(lnk, &t, rid); else if (*c == '#') { for (const char *f = fst; *f; f++) lnk[t++] = *f; } else lnk[t++] = *c;
     }
     long mf2 = sc(279, (long)"mounts", (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
     if (mf2 < 0) return NOFAKE;

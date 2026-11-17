@@ -181,6 +181,7 @@ print(os.geteuid())
 "' '^1000'
 check dev-listing - 'ls /dev | grep -cx -e null -e zero -e shm -e fd' '^4'
 check mounts-small - 'wc -l < /proc/self/mountinfo; wc -l < /proc/mounts; df / 2>&1 | tail -1 | cut -c1-20' '^6 6'
+check mounts-root-type - 'head -1 /proc/mounts | cut -d" " -f1,3; df / | tail -1 | cut -d" " -f1' '^/dev/root (f2fs|ext4|btrfs|xfs) /dev/root'
 # A fake /proc file (maps, status) of a process with a closed stdin is fd 0. Was: the memfd stayed on fd 0 and the real file opened.
 check proc-fake-fd0 python3 'exec 0<&-; python3 -c "import os
 try: os.fstat(0); print(\"open\")
