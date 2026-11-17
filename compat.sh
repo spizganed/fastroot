@@ -41,6 +41,24 @@ try: termios.tcgetattr(1)
 except termios.error as e: sys.stderr.write(str(e.args[0]) + chr(10))" > tz; true' '^25 25'
 # 8 parallel ln of one file, 10 rounds: no ENOENT and the right count. Was: about 1 ln of 40 failed (the move to the store had no lock).
 # ls -la of a name after the first name of the hard link is gone. Was: EINVAL (the hidden file was next to the first name).
+# link of a symbolic link with no follow (link(2), linkat without AT_SYMLINK_FOLLOW): a second name of the same inode, as on Linux.
+# Was: a second symbolic link with the same text (Python test_os test_link_follow_symlinks)
+check hardlink-symlink python3 'echo a > hs; ln -s hs y1; python3 -c "
+import os
+n0 = len(os.listdir(\"/.l2s\"))
+os.link(\"y1\", \"y2\", follow_symlinks=False); os.link(\"y1\", \"y3\", follow_symlinks=False); os.link(\"y2\", \"y4\", follow_symlinks=True)
+a, b, c = os.lstat(\"y1\"), os.lstat(\"y2\"), os.lstat(\"y3\")
+e = [x for x in os.scandir() if x.name == \"y2\"][0]
+print(a == b == c, b.st_nlink, os.readlink(\"y2\"), open(\"y3\").read().strip(), e.is_symlink(), e.inode() == a.st_ino, os.lstat(\"y4\") == os.lstat(\"hs\"), end=\" \")
+os.unlink(\"y1\"); print(os.lstat(\"y2\").st_nlink, os.readlink(\"y3\"), end=\" \")
+os.unlink(\"y2\"); os.unlink(\"y3\"); os.unlink(\"y4\"); os.unlink(\"hs\"); print(\"leak\", len(os.listdir(\"/.l2s\")) - n0)"' '^True 3 hs a True True True 2 hs leak 0'
+# the text of a hard-linked symbolic link is followed from the folder of each name, as on Linux
+check hardlink-symlink-rel - '(mkdir -p q1/q2 && echo top > q1/t && echo deep > q1/q2/t && ln -s t q1/q2/s && ln -P q1/q2/s q1/s2 && cat q1/s2 q1/q2/s && readlink q1/s2 && rm q1/q2/s && cat q1/s2) | tr "\n" " "' '^top deep t top'
+# the links of proot (--link2symlink): a name, a hidden link ".l2s.X0001", the file ".l2s.X0001.0002" (the count in the name)
+check hardlink-proot-chain python3 'echo x > .l2s.pf0001.0002 && ln -s .l2s.pf0001.0002 .l2s.pf0001 && ln -s .l2s.pf0001 pa && ln -s .l2s.pf0001 pb && python3 -c "
+import os
+e = {x.name: x for x in os.scandir() if x.name in (\"pa\", \"pb\")}
+print(all(x.is_file() and not x.is_symlink() and x.inode() == os.lstat(x.name).st_ino for x in e.values()), os.lstat(\"pa\").st_nlink, open(\"pb\").read().strip())"' '^True 2 x'
 check hardlink-first-gone - 'echo a > g1; ln g1 g2; ln g1 g3; rm g1; ls -la g2 | awk "{print \$2}"; cat g3' '^2 a'
 check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
 check setuid-rules python3 'python3 -c "

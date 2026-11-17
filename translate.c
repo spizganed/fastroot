@@ -450,6 +450,22 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
         long b = n; while (b > 0 && lnk[b - 1] != '/') b--;
         l2s = n - b > 5 && pre(lnk + b, ".l2s.");
       }
+      if (l2s && (!last || follow || slash) && prev + (size_t)n + 64 < PATHMAX) {
+        /* The hard link of a symbolic link: the hidden file is a symbolic link. A walk through the name follows its text from the folder
+           of the name, as Linux does (not from the store). lstat and readlink of the name stop at the hidden link. A hidden link whose
+           text is a hidden name again is the chain of proot (".l2s.X0001" to ".l2s.X0001.0116"): no hard link of a symbolic link. */
+        lnk[n] = 0;
+        char *hp = out + prev + 1, *tb = out + prev + n + 2; /* the hidden path, then its text */
+        long cap = PATHMAX - (long)(prev + n + 3);
+        mcopy(hp, lnk, (size_t)n + 1);
+        if (lnk[0] != '/') { out[prev] = '/'; hp = out; } /* the folder of the name, then the text */
+        long t = sc(78, AT_FDCWD, (long)hp, (long)tb, cap, 0, 0);
+        if (t > 0 && t < cap) {
+          tb[t] = 0; long b = t; while (b > 0 && tb[b - 1] != '/') b--;
+          if (!(t - b > 5 && pre(tb + b, ".l2s."))) { mcopy(lnk, tb, (size_t)t + 1); n = t; l2s = 0; }
+        }
+        out[prev] = '/'; mcopy(out + prev + 1, c, cl); out[len] = 0; /* the name again: the code below can keep it (KEEP_L2S) */
+      }
       if (n > 0 && (!last || follow || slash || l2s) && !(keep_l2s && last && l2s)) {
         if (++links > 40) return -ELOOP_;
         lnk[n] = 0;
@@ -825,10 +841,14 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
    (".l2s.NAME0001.0116": 116 names). -1: no count known. Was: st_nlink 1 always; shadow-utils checks for 2 after its lock link
    ("lock file already used"), so groupadd and useradd failed and dpkg could not configure packages that add a group. */
 static int is_l2s(const char *p) { size_t n = slen(p), b = n; while (b && p[b - 1] != '/') b--; return n - b > 5 && pre(p + b, ".l2s."); }
+/* A hidden symbolic link (the hard link of a symbolic link) can hold no user xattr: its count is in the file "<p>.n" next to it. */
+static int l2s_cpath(const char *p, char *cb, size_t cap) { size_t l = slen(p); if (l + 3 > cap) return 0; mcopy(cb, p, l); mcopy(cb + l, ".n", 3); return 1; }
+static long l2s_parse(const char *v, long n) { long c = 0; for (long i = 0; i < n && v[i] >= '0' && v[i] <= '9'; i++) c = c * 10 + v[i] - '0'; return c; }
 static long l2s_get(const char *p) {
-  char v[16]; long n = sc(8, (long)p, (long)"user.fr.nlink", (long)v, sizeof v - 1, 0, 0); /* getxattr */
+  char v[16]; long n = sc(9, (long)p, (long)"user.fr.nlink", (long)v, sizeof v - 1, 0, 0); /* lgetxattr: a hidden symbolic link is not followed */
+  if (n <= 0) { char cb[512]; if (l2s_cpath(p, cb, sizeof cb)) n = sc(8, (long)cb, (long)"user.fr.nlink", (long)v, sizeof v - 1, 0, 0); }
   long c = 0;
-  if (n > 0) { for (long i = 0; i < n && v[i] >= '0' && v[i] <= '9'; i++) c = c * 10 + v[i] - '0'; return c; }
+  if (n > 0) return l2s_parse(v, n);
   size_t l = slen(p), d = l; while (d && p[d - 1] >= '0' && p[d - 1] <= '9') d--;
   if (l - d < 4 || !d || p[d - 1] != '.') return -1;
   for (size_t i = d; i < l; i++) c = c * 10 + p[i] - '0';
@@ -836,17 +856,24 @@ static long l2s_get(const char *p) {
 }
 static void l2s_set(const char *p, long c) {
   char v[16]; int k = 0; char d[12]; int dn = 0; do { d[dn++] = '0' + c % 10; c /= 10; } while (c); while (dn) v[k++] = d[--dn];
-  sc(5, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); /* setxattr */
+  if (sc(6, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0) != -1) return; /* lsetxattr; EPERM: a symbolic link */
+  char t, cb[512];
+  if (sc(78, AT_FDCWD, (long)p, (long)&t, 1, 0, 0) <= 0 || !l2s_cpath(p, cb, sizeof cb)) return;
+  long fd = sc(56, AT_FDCWD, (long)cb, 0x80000 | 0100 | 1 /* O_CLOEXEC|O_CREAT|O_WRONLY */, 0600, 0, 0);
+  if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
+  sc(5, (long)cb, (long)"user.fr.nlink", (long)v, k, 0, 0); /* setxattr */
 }
 /* Change the link count of the hidden file [p] by [d] while holding flock of that file: parallel ln and rm (npm, uv, dpkg) lose no update.
    d > 0: add, only when a count is kept. d < 0: subtract; the last name removes the file. */
 static void l2s_count(const char *p, long d) {
-  long fd = sc(56, AT_FDCWD, (long)p, 0x80000 /* O_RDONLY|O_CLOEXEC */, 0, 0, 0);
+  char t, cb[512]; const char *cp = p; /* a hidden symbolic link: the file "<p>.n" holds the count and the lock */
+  if (sc(78, AT_FDCWD, (long)p, (long)&t, 1, 0, 0) > 0 && l2s_cpath(p, cb, sizeof cb)) cp = cb;
+  long fd = sc(56, AT_FDCWD, (long)cp, 0x80000 /* O_RDONLY|O_CLOEXEC */, 0, 0, 0);
   if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0); /* no lock when the file cannot be opened: as before */
   char v[2]; long c = l2s_get(p);
-  if (c >= 1 && sc(8, (long)p, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
+  if (c >= 1 && sc(8, (long)cp, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
     if (d > 0) { if (c >= 2) l2s_set(p, c + d); }
-    else if (c <= 1) sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0);
+    else if (c <= 1) { sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0); if (cp != p) sc(35, AT_FDCWD, (long)cp, 0, 0, 0, 0); }
     else l2s_set(p, c - 1);
   }
   if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
@@ -859,8 +886,8 @@ static void l2s_nlink_fd(long fd, uint32_t mode, uint32_t *nl) {
   do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
   while (dn) p[k++] = d[--dn];
   p[k] = 0;
-  char v2[16]; if (sc(8, (long)p, (long)"user.fr.nlink", (long)v2, sizeof v2 - 1, 0, 0) <= 0) return; /* only a count that fastroot keeps */
-  long c = l2s_get(p);
+  char v2[16]; long n = sc(8, (long)p, (long)"user.fr.nlink", (long)v2, sizeof v2 - 1, 0, 0); /* only a count that fastroot keeps */
+  long c = n > 0 ? l2s_parse(v2, n) : 0; /* getxattr: /proc/self/fd/N must be followed */
   if (c > 1) *nl = (uint32_t)c;
 }
 static void l2s_nlink(const char *p, uint32_t *nl) { if (p && *nl == 1 && is_l2s(p)) { long c = l2s_get(p); if (c > 1) *nl = (uint32_t)c; } }
@@ -898,7 +925,9 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
       if (r == 0) l2s_count(rest, 1);
       return r;
     }
-    return sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0); /* an ordinary symlink: the new name gets the same text */
+    /* An ordinary symbolic link (link and linkat with no AT_SYMLINK_FOLLOW): as on Linux, a second name of the same inode. The link
+       itself moves to the store like a file. Was: the new name got a symbolic link of its own with the same text (Python test_os
+       test_link_follow_symlinks). */
   }
   size_t ol = slen(oldp), b = ol;
   while (b > 0 && oldp[b - 1] != '/') b--;
@@ -2111,8 +2140,15 @@ static int hook(long *r, char *scr) {
         }
         if (d[18] == 10 /* DT_LNK */) {
           long m = sc(78, fd, (long)(d + 19), (long)lnk, PATHMAX - 1, 0, 0);
-          if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) { d[18] = 8; /* DT_REG */
-            uint64_t ls[16]; if (sc(79, fd, (long)(d + 19), (long)ls, 0, 0, 0) == 0) *(uint64_t *)d = ls[1]; } } /* d_ino as lstat shows it (Python scandir) */
+          if (m > 0) { lnk[m] = 0; if (is_l2s(lnk)) { d[18] = 8; /* DT_REG */ /* d_type and d_ino of the hidden file, as lstat shows them (Python scandir) */
+            uint64_t ls[16];
+            if (sc(79, fd, (long)lnk, (long)ls, 0x100 /* AT_SYMLINK_NOFOLLOW */, 0, 0) == 0) {
+              int hl = (((uint32_t *)ls)[4] & 0170000) == 0120000; /* a hidden symbolic link: DT_LNK */
+              if (hl) { long t = sc(78, fd, (long)lnk, (long)rest, PATHMAX - 1, 0, 0); if (t > 0) { rest[t] = 0; if (is_l2s(rest)) hl = 0; } }
+              if (hl) { *(uint64_t *)d = ls[1]; d[18] = 10; }
+              else if ((((uint32_t *)ls)[4] & 0170000) != 0120000) *(uint64_t *)d = ls[1];
+              else if (sc(79, fd, (long)(d + 19), (long)ls, 0, 0, 0) == 0) *(uint64_t *)d = ls[1]; /* the chain of proot: the file at its end */
+            } } }
         }
         off += rl;
       }
