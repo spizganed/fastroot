@@ -753,7 +753,11 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
             if (rl && end - pool > (long)(rl + fl + 2)) { libs = pool; mcopy(pool, rpd, rl); pool[rl] = ':'; mcopy(pool + rl + 1, fr_libpath, fl + 1); pool += rl + fl + 2; }
           }
         }
-        char *prog = put(&pool, end, real, slen(real));
+        /* A bare name ("prog" in the working folder: execve takes it as a relative path) gets "./": the loader would search a name with
+           no slash as a library. Was: "cannot open shared object file" on the old path (LTP creat07, a copy of its child in the cwd). */
+        int bare = 1; for (const char *q = real; *q; q++) if (*q == '/') bare = 0;
+        char *prog = bare ? put(&pool, end, "./", 2) : put(&pool, end, real, slen(real));
+        if (bare && prog) { pool--; if (!put(&pool, end, real, slen(real))) prog = 0; }
         char *iv = put(&pool, end, interp, slen(interp));
         if (!prog || !iv || s < 8) { ret = -E2BIG_; break; }
         long r2 = resolve(AT_FDCWD, iv, 1, out2, rest, lnk);
