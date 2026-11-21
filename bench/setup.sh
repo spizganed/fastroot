@@ -61,7 +61,7 @@ fi
 
 step "Kotlin/Android: mtty at a fixed commit, Gradle caches warm"
 if [ ! -d "$S/mtty" ]; then
-  git clone -q /root/projects/MeowTTY "$S/mtty"
+  git clone -q /root/projects/mtty "$S/mtty"
   git -C "$S/mtty" checkout -q de4116b
 fi
 (cd "$S/mtty" && sh gradlew -q --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx1g -Dkotlin.daemon.jvm.options=-Xmx768m assembleRelease >/dev/null)
