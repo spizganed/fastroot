@@ -40,7 +40,7 @@ Run, on a real phone:
 ### Level 3: a release
 
 1. Level 2 on **two phones** with different chips or Android versions (for example a Snapdragon phone on Android 15 and a MediaTek or Tensor phone on Android 16).
-2. Both ways to run it: the MeowTTY app, and Termux with proot-distro (`termux/install.sh` from the release files).
+2. Both ways to run it: the mtty app, and Termux with proot-distro (`termux/install.sh` from the release files).
 3. The full benchmark, compared with the last release.
 4. One long session: an agent works for at least one hour (builds, tests, git) with no crash.
 

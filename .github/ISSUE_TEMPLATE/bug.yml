@@ -10,7 +10,7 @@ body:
     validations: {required: true}
   - type: input
     id: host
-    attributes: {label: How you run fastroot, placeholder: "MeowTTY 0.9 / Termux 0.118.3 + proot-distro 5.10.3"}
+    attributes: {label: How you run fastroot, placeholder: "mtty 0.9 / Termux 0.118.3 + proot-distro 5.10.3"}
     validations: {required: true}
   - type: input
     id: distro

@@ -52,7 +52,7 @@ t_ts-vite() { cd $W && npm run build; }
 t_python-pyyaml() { python3 -m venv $W/venv && $W/venv/bin/pip install -q --no-index --find-links $B/wheels --no-binary pyyaml pyyaml; }
 p_csharp-dotnet() { cp -a $S/dotnet-app/. $W/; rm -rf $W/bin $W/obj; }
 t_csharp-dotnet() { cd $W && dotnet build -nologo; }
-t_kotlin-android() { cd $S/meowtty && sh gradlew -q --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx1g -Dkotlin.daemon.jvm.options=-Xmx768m --offline --rerun-tasks assembleRelease; }
+t_kotlin-android() { cd $S/mtty && sh gradlew -q --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx1g -Dkotlin.daemon.jvm.options=-Xmx768m --offline --rerun-tasks assembleRelease; }
 
 case ${1:-} in
   list) printf '%s\n' "${TASKS[@]}" ;;

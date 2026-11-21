@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Runs one command in a Linux system of a MeowTTY app, under proot or fastroot. The command lines follow Userland.kt.
+# Runs one command in a Linux system of a mtty app, under proot or fastroot. The command lines follow Userland.kt.
 # Run it as the app user: adb shell run-as <app id> sh cache/run-in.sh proot|fastroot <distro> <nativeLibraryDir> 'command'
 MODE=$1 DISTRO=$2 N=$3; shift 3
 SHIM=${SHIM:-$N/libfastroot.so}  # SHIM=<path>: test a new build of the shim; ld.so maps it from the app folder

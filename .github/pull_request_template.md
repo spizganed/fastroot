@@ -20,7 +20,7 @@ Level:
 
 <!-- Real arm64 phone only. Paste the whole output, not a summary. -->
 - Phone and Android version:
-- Runs in: MeowTTY app / Termux with proot-distro
+- Runs in: mtty app / Termux with proot-distro
 - Distribution(s):
 - fastroot commit:
 

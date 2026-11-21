@@ -1,6 +1,6 @@
 # Benchmarks
 
-fastroot against proot, on the same Linux system of the MeowTTY Dev app, through `adb run-as`. 28 tasks: file work (tree, find,
+fastroot against proot, on the same Linux system of the mtty Dev app, through `adb run-as`. 28 tasks: file work (tree, find,
 du, unpack, rm, rg), packages (dpkg, npm ci), program starts (true, python3, node, agent CLIs), git, Firefox, ffmpeg (control),
 and builds in C, C++, Rust, Go, Java, TypeScript, Python, C# and Kotlin/Android. No task uses the network.
 
@@ -13,7 +13,7 @@ Run it only when the phone is free: the builds use all cores, and Gradle uses up
 
 ## Results (clean run, 2026-11-07)
 
-Nothing Phone 3a, MeowTTY Dev app, Ubuntu 26.04, fastroot at the commit `e3e0f0b`. The median of 5 runs for each task, run in 2 hours with the
+Nothing Phone 3a, mtty Dev app, Ubuntu 26.04, fastroot at the commit `e3e0f0b`. The median of 5 runs for each task, run in 2 hours with the
 screen off and no other work on the phone. Raw runs and conditions: `bench/data/2026-11-07-clean.tsv`.
 The Gradle build (`kotlin-android`) did not finish: the phone got hot and the run stopped after 2 proot runs (419 s and 470 s).
 The earlier preliminary run (2026-11-06, a video played) had it at 487 s for proot and 471 s for fastroot, about 1.0x.

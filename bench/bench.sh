@@ -1,19 +1,19 @@
 #!/bin/bash
-# fastroot against proot: runs the tasks of tasks.sh in a Linux system of a MeowTTY debug app, through adb run-as.
-# Run it on a machine with adb to the phone (the MeowTTY Linux system of the phone works too).
+# fastroot against proot: runs the tasks of tasks.sh in a Linux system of a mtty debug app, through adb run-as.
+# Run it on a machine with adb to the phone (the mtty Linux system of the phone works too).
 #
 #   bash bench.sh setup                      install the tools and sources in the guest (network, once)
 #   bash bench.sh [options] [task...]        run the tasks (default: all) and print a Markdown table
 #     -n N        runs of each task in each mode (default 3); the table shows the median
 #     -m MODES    proot,fastroot (default) or one of them
-#     -a APP      the app id (default com.spizganed.meowtty.dev)
+#     -a APP      the app id (default com.spizganed.mtty.dev)
 #     -d DISTRO   the Linux system (default ubuntu)
 #     -s FILE     a new build of libfastroot.so to test in place of the one in the app (setup uses it too)
 #
 # Each run appends "task<TAB>mode<TAB>ms" to results/<date>.tsv, so a stopped run keeps its numbers.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-APP=com.spizganed.meowtty.dev DISTRO=ubuntu N=3 MODES=proot,fastroot TEST_SHIM=
+APP=com.spizganed.mtty.dev DISTRO=ubuntu N=3 MODES=proot,fastroot TEST_SHIM=
 while getopts n:m:a:d:s: o; do case $o in
   n) N=$OPTARG ;; m) MODES=$OPTARG ;; a) APP=$OPTARG ;; d) DISTRO=$OPTARG ;; s) TEST_SHIM=$OPTARG ;; *) exit 2 ;;
 esac; done

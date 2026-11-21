@@ -39,7 +39,7 @@ test:
 clean:
 	rm -f libfastroot.so fastroot-launch fastroot-launch-pie translate.o sysv.o $(PROBES) debug/static
 
-# The MeowTTY app ships the shim and the launcher as native libraries (Android runs files only from there).
+# The mtty app ships the shim and the launcher as native libraries (Android runs files only from there).
 JNI ?= ../../app/src/main/jniLibs/arm64-v8a
 install-app: libfastroot.so fastroot-launch
 	mkdir -p $(JNI) && cp libfastroot.so $(JNI)/libfastroot.so && cp fastroot-launch $(JNI)/libfastroot-launch.so && chmod 755 $(JNI)/libfastroot*.so

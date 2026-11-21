@@ -36,7 +36,7 @@ We do not merge:
 
 A bug report must have:
 - the phone model and the Android version;
-- how you run fastroot: the MeowTTY app (its version) or Termux with proot-distro (both versions);
+- how you run fastroot: the mtty app (its version) or Termux with proot-distro (both versions);
 - the distribution and its version, and the fastroot commit or release;
 - the exact command, what you expected and what happened;
 - the same command under proot: does it fail there too?

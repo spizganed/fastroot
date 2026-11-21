@@ -59,12 +59,12 @@ if [ ! -d "$S/dotnet-app" ]; then
   (cd "$S/dotnet-app" && dotnet restore >/dev/null)
 fi
 
-step "Kotlin/Android: MeowTTY at a fixed commit, Gradle caches warm"
-if [ ! -d "$S/meowtty" ]; then
-  git clone -q /root/projects/MeowTTY "$S/meowtty"
-  git -C "$S/meowtty" checkout -q de4116b
+step "Kotlin/Android: mtty at a fixed commit, Gradle caches warm"
+if [ ! -d "$S/mtty" ]; then
+  git clone -q /root/projects/MeowTTY "$S/mtty"
+  git -C "$S/mtty" checkout -q de4116b
 fi
-(cd "$S/meowtty" && sh gradlew -q --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx1g -Dkotlin.daemon.jvm.options=-Xmx768m assembleRelease >/dev/null)
+(cd "$S/mtty" && sh gradlew -q --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx1g -Dkotlin.daemon.jvm.options=-Xmx768m assembleRelease >/dev/null)
 
 step "Firefox: a local page"
 echo '<!doctype html><title>fr-bench</title><h1>fastroot bench</h1>' > "$B/page.html"

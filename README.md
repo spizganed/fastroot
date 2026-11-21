@@ -39,9 +39,9 @@ PD_PROOT_BIN=$PREFIX/bin/fastroot-proot proot-distro login ubuntu
 - Alpine (musl) has no glibc loader: fastroot passes it to the real proot by itself.
 - At most 48 binds. proot-distro passes about 30.
 
-## Use it in MeowTTY
+## Use it in mtty
 
-The [MeowTTY](https://github.com/spizganed/MeowTTY) app uses fastroot as its engine for the Linux system. It is on by default.
+The [mtty](https://github.com/spizganed/mtty) app uses fastroot as its engine for the Linux system. It is on by default.
 The switch is Settings, Linux systems, "Fast files (fastroot)". The app keeps this repo as the submodule `tools/fastroot`.
 
 ## How it works
@@ -76,7 +76,7 @@ Debug variables:
 
 ## Build and test
 
-- `make` builds `libfastroot.so` and `fastroot-launch` (on a PC it needs `aarch64-linux-gnu-gcc`; on an arm64 machine run `make CC=gcc`). `make debug` builds the probes in `debug/`. `make install-app` puts the libraries into the MeowTTY app.
+- `make` builds `libfastroot.so` and `fastroot-launch` (on a PC it needs `aarch64-linux-gnu-gcc`; on an arm64 machine run `make CC=gcc`). `make debug` builds the probes in `debug/`. `make install-app` puts the libraries into the mtty app.
 - `sh compat.sh` runs the checks inside a system under fastroot: files, links, sockets, git, compilers, agents, sudo.
   Each line says PASS, FAIL or SKIP. Run it after each change of the hook.
 - `bench/` compares fastroot with proot ([bench/README.md](bench/README.md)).
