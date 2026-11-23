@@ -68,6 +68,9 @@ as real paths). Then run the loader of the system:
 $FR_ROOT/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 --library-path $FR_LIBPATH --preload $FR_SHIM $FR_ROOT/usr/bin/bash
 ```
 
+Log variable (always cheap, mtty sets it):
+- `FR_LOG=<file>`: one line for each call that the app filter blocked (ENOSYS) and each failed launch, at most 20 for each process: `<UTC time> E fastroot: <program> <pid> <text>`.
+
 Debug variables:
 - `FR_DEBUG=1`: patch counts and blocked calls.
 - `FR_TRACE=<file>`: each hooked call and its result.

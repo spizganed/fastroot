@@ -424,6 +424,7 @@ __attribute__((constructor)) static void fr_init(void) {
   fr_trace = getenv("FR_TRACE") != NULL;
   if (fr_trace) { const char *tv = getenv("FR_TRACE"); snprintf(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof fr_trace_file) strcpy(fr_trace_file, tv); }
   sys_debug = getenv("FR_DEBUG") != NULL;
+  { void fr_log_init(const char *v); fr_log_init(getenv("FR_LOG")); }
   const char *ev = getenv("FR_ERRS");
   if (ev) { fr_errs = 1; snprintf(fr_env_errs, sizeof fr_env_errs, "FR_ERRS=%s", ev); if (ev[0] == '/' && strlen(ev) < sizeof fr_errs_file) strcpy(fr_errs_file, ev); }
   struct sigaction sa; memset(&sa, 0, sizeof sa);

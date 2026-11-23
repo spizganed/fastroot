@@ -14,7 +14,9 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
   __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
   return x0;
 }
+void fr_log(const char *text); void fr_log_init(const char *v); /* translate.c: FR_LOG */
 static void die(const char *m) {
+  fr_log(m);
   u64 n = 0; while (m[n]) n++;
   sc(64, 2, (long)m, n, 0, 0, 0); sc(94, 127, 0, 0, 0, 0, 0);
 }
@@ -149,6 +151,7 @@ void start_c(u64 *sp) {
   for (u64 *a = aux; a[0]; a += 2) if (a[0] == 6 /* AT_PAGESZ */ && a[1] >= 4096) fr_pg = a[1];
   if (argc < 2) die("usage: launch <ld.so> <args>\n");
   if (genv(envp, "FR_DE")) dbg_on = 1;
+  fr_log_init(genv(envp, "FR_LOG"));
   if (genv(envp, "FR_NOV")) novdso = 1; /* FR_NOVDSO */
   { u64 act[4] = {(u64)on_sys, 4 | 0x40000000, 0, 0}; sc(134, 31, (long)act, 0, 8, 0, 0); } /* rt_sigaction(SIGSYS) */
   if (dbg_on) { u64 ss[3] = {(u64)altstack, 0, sizeof altstack}; sc(132, (long)ss, 0, 0, 0, 0, 0); /* sigaltstack: a stack overflow can still be reported */

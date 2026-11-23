@@ -20,6 +20,7 @@ const char *(*fr_where)(unsigned long, char *, int); /* trace only: the module a
 unsigned long fr_libc_lo; /* trace only: the start of the text of libc */
 char fr_env_trace[320];
 char fr_errs, fr_errs_file[300], fr_env_errs[320];
+char fr_log_file[300], fr_env_log[320]; /* FR_LOG=<file>: see fr_log */
 char fr_dac; /* FR_DAC=1: the rights of fake users are checked (the system keeps the modes of its files; dac) */ /* FR_ERRS=<file>: log each call that gets ENOSYS, EPERM or EACCES */
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
 char fr_kexec; /* on unless FR_KEXEC=0: execve runs "launch --exec <ld.so> <program>": the launcher maps both, and the hook patches each new text */
@@ -709,8 +710,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     char *ev = pool; mcopy(ev, "FR_COMM=", 8); size_t k = 8; while (b[k - 8] && b[k - 8] != '/' && k < 8 + 15) { ev[k] = b[k - 8]; k++; }
     ev[k] = 0; pool += k + 1; e[ne++] = ev;
   }
-  const char *want[10] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "" : "FR_KEXEC=0", fr_env_via};
-  for (int k = 0; k < 10; k++) {
+  const char *want[11] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "" : "FR_KEXEC=0", fr_env_via, fr_env_log};
+  for (int k = 0; k < 11; k++) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
@@ -1960,13 +1961,56 @@ static void put_num(char *m, size_t *k, long v) {
 }
 /* FR_ERRS: one line for each call that gets ENOSYS, EPERM or EACCES: "E <program> <pid> <nr> <errno> <a0> <path>".
    bench/errs.py counts the lines. A program that is not a path call shows its first argument (a socket family, an ioctl number). */
-void fr_errlog(long nr, long res, long a0, const char *path) {
-  if (!fr_errs || (res != -1 && res != -13 && res != -38)) return;
-  char m[700]; size_t k = 0; m[k++] = 'E'; m[k++] = ' ';
-  if (fr_exe[0]) { size_t n = slen(fr_exe); const char *b = fr_exe; for (size_t i = 0; i < n; i++) if (fr_exe[i] == '/') b = fr_exe + i + 1; while (*b && k < 200) m[k++] = *b++; }
+/* The name of this program into m at k: the file name of FR_EXE, else /proc/self/comm. */
+static void put_prog(char *m, size_t *kp) {
+  size_t k = *kp;
+  if (fr_exe[0]) { size_t n = slen(fr_exe); const char *b = fr_exe; for (size_t i = 0; i < n; i++) if (fr_exe[i] == '/') b = fr_exe + i + 1; while (*b && k < *kp + 200) m[k++] = *b++; }
   else { char c[17]; long fd = sc(56, -100, (long)"/proc/self/comm", 0, 0, 0, 0); long n = fd >= 0 ? sc(63, fd, (long)c, 16, 0, 0, 0) : 0; if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
          for (long i = 0; i < n && c[i] != '\n'; i++) m[k++] = c[i] == ' ' ? '_' : c[i];
          if (!n) m[k++] = '?'; }
+  *kp = k;
+}
+/* FR_LOG=<file>: the log of the app (docs/LOGS.md of mtty). One line for each blocked call (ENOSYS) and each failed launch:
+   "<UTC time> E fastroot: <program> <pid> <text>". At most 20 lines for each process: a program in a loop cannot fill the disk. */
+static int fr_log_n;
+void fr_log_init(const char *v) {
+  if (!v || v[0] != '/' || slen(v) >= sizeof fr_log_file) return;
+  size_t n = slen(v); mcopy(fr_log_file, v, n + 1);
+  mcopy(fr_env_log, "FR_LOG=", 7); mcopy(fr_env_log + 7, v, n + 1);
+}
+static void put_2(char *m, size_t *k, long v) { m[(*k)++] = '0' + v / 10 % 10; m[(*k)++] = '0' + v % 10; }
+void fr_log(const char *text) {
+  if (!fr_log_file[0] || fr_log_n >= 20) return;
+  fr_log_n++;
+  char m[600]; size_t k = 0;
+  long ts[2] = {0, 0}; sc(113, 0, (long)ts, 0, 0, 0, 0); /* clock_gettime(CLOCK_REALTIME) */
+  long t = ts[0], days = t / 86400, sec = t % 86400;
+  /* days since 1970 to a civil date (H. Hinnant) */
+  long z = days + 719468, era = z / 146097, doe = z - era * 146097, yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  long y = yoe + era * 400, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, mo = mp < 10 ? mp + 3 : mp - 9;
+  if (mo <= 2) y++;
+  put_num(m, &k, y); m[k++] = '-'; put_2(m, &k, mo); m[k++] = '-'; put_2(m, &k, d); m[k++] = 'T';
+  put_2(m, &k, sec / 3600); m[k++] = ':'; put_2(m, &k, sec / 60 % 60); m[k++] = ':'; put_2(m, &k, sec % 60);
+  m[k++] = '.'; put_2(m, &k, ts[1] / 10000000); put_num(m, &k, ts[1] / 1000000 % 10); m[k++] = 'Z';
+  const char *h = " E fastroot: "; while (*h) m[k++] = *h++;
+  put_prog(m, &k);
+  m[k++] = ' '; put_num(m, &k, sc(172, 0, 0, 0, 0, 0, 0)); m[k++] = ' ';
+  for (int i = 0; text[i] && k < sizeof m - 2; i++) if (text[i] != '\n') m[k++] = text[i];
+  m[k++] = '\n';
+  long fd = sc(56, -100, (long)fr_log_file, 0x80441, 0644, 0, 0); /* O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC */
+  if (fd < 0) return;
+  long st[16]; /* struct stat of aarch64: st_size at byte 48. Over 4 MB the file waits for the app to rotate it at its next start. */
+  if (sc(80, fd, (long)st, 0, 0, 0, 0) == 0 && st[6] > 4000000) { sc(57, fd, 0, 0, 0, 0, 0); return; }
+  sc(64, fd, (long)m, k, 0, 0, 0);
+  sc(57, fd, 0, 0, 0, 0, 0);
+}
+void fr_errlog(long nr, long res, long a0, const char *path) {
+  if (res == -38 && !path) { /* a call that the app filter blocked (SIGSYS): always in FR_LOG */
+    char t[48] = "ENOSYS for syscall "; size_t tk = 19; put_num(t, &tk, nr); t[tk] = 0; fr_log(t);
+  }
+  if (!fr_errs || (res != -1 && res != -13 && res != -38)) return;
+  char m[700]; size_t k = 0; m[k++] = 'E'; m[k++] = ' ';
+  put_prog(m, &k);
   m[k++] = ' '; put_num(m, &k, sc(172, 0, 0, 0, 0, 0, 0));
   m[k++] = ' '; put_num(m, &k, nr); m[k++] = ' '; put_num(m, &k, -res); m[k++] = ' '; put_num(m, &k, a0);
   m[k++] = ' ';
