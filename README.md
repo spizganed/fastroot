@@ -36,13 +36,13 @@ PD_PROOT_BIN=$PREFIX/bin/fastroot-proot proot-distro login ubuntu
 
 **Limits:**
 - An arm64 phone (aarch64) and a glibc system: Ubuntu, Debian, Arch or Fedora.
-- Alpine (musl) has no glibc loader: fastroot passes it to the real proot by itself.
+- Alpine (musl) has no glibc loader: it does not run. Log it in with `PD_PROOT_BIN=$PREFIX/bin/proot`.
 - At most 48 binds. proot-distro passes about 30.
 
 ## Use it in mtty
 
-The [mtty](https://github.com/spizganed/mtty) app uses fastroot as its engine for the Linux system. It is on by default.
-The switch is Settings, Linux systems, "Fast files (fastroot)". The app keeps this repo as the submodule `tools/fastroot`.
+The [mtty](https://github.com/spizganed/mtty) app uses fastroot as its only engine for the Linux system.
+The app keeps this repo as the submodule `tools/fastroot`.
 
 ## How it works
 

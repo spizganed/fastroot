@@ -30,4 +30,4 @@ for f in $RCS; do
 done
 if command -v fish >/dev/null; then mkdir -p "${FISH%/*}"; echo 'set -gx PD_PROOT_BIN $PREFIX/bin/fastroot-proot' > "$FISH"; fi
 echo "fastroot installed. Open a new shell, then: proot-distro login ubuntu"
-echo "Ubuntu, Debian, Arch and Fedora run under fastroot. Alpine (musl) runs under proot, as before."
+echo "Ubuntu, Debian, Arch and Fedora run under fastroot. Alpine (musl) does not run."

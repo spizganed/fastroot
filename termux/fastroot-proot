@@ -5,10 +5,6 @@
 # Options that fastroot does not need are ignored: --kill-on-exit, --link2symlink (fastroot does it always), --sysvipc,
 # -L, -0, --change-id, --root-id, --kernel-release, -p.
 FR=${FASTROOT_DIR:-/data/data/com.termux/files/usr/lib/fastroot}
-# A system with no glibc loader (Alpine: musl) runs under the real proot, with the same options.
-for a in "$@"; do case $a in --rootfs=*) r=${a#*=} ;; esac; done
-prev=; for a in "$@"; do [ "$prev" = -r ] && r=$a; prev=$a; done
-if [ -n "${r:-}" ] && [ ! -e "$r/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" ]; then exec "${PREFIX:-/data/data/com.termux/files/usr}/bin/proot" "$@"; fi
 ROOT= CWD=/root BINDS=
 add_bind() { # proot: "host[:guest]"; fastroot: "guest=host"
   host=${1%%:*}; guest=${1#*:}; [ "$guest" = "$1" ] && guest=$host
@@ -32,10 +28,13 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$ROOT" ] || { echo "fastroot-proot: no root (-r or --rootfs)" >&2; exit 2; }
 ROOT=$(cd "$ROOT" && pwd -P) || exit 1
-LD=$ROOT/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
-[ -e "$LD" ] || { echo "fastroot-proot: $ROOT has no glibc loader; use proot" >&2; exit 2; }
-L=$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/usr/lib
-for d in "$ROOT"/usr/lib/aarch64-linux-gnu/*/; do ls "$d" 2>/dev/null | grep -q '^lib.*\.so' && L=$L:${d%/}; done
+# The glibc loader: Debian and Ubuntu, Arch and Fedora (usr/lib), or usr/lib64. A musl system (Alpine) has none.
+LD=; for l in usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 usr/lib/ld-linux-aarch64.so.1 usr/lib64/ld-linux-aarch64.so.1; do
+  [ -e "$ROOT/$l" ] && { LD=$ROOT/$l; break; }; done
+[ -n "$LD" ] || { echo "fastroot-proot: $ROOT has no glibc loader. fastroot runs only glibc systems (Ubuntu, Debian, Arch, Fedora), not Alpine." >&2; exit 2; }
+L=; for d in usr/lib/aarch64-linux-gnu usr/lib64 usr/lib; do [ -d "$ROOT/$d" ] && L=$L${L:+:}$ROOT/$d; done
+M=${L%%:*}
+for d in "$M"/*/; do ls "$d" 2>/dev/null | grep -q '^lib.*\.so' && L=$L:${d%/}; done
 [ $# -gt 0 ] || set -- /bin/sh -l
 cd "$ROOT$CWD" 2>/dev/null || cd "$ROOT"
 # The Termux LD_PRELOAD is a bionic library: glibc programs must not load it.
