@@ -7,7 +7,7 @@ Differences between fastroot and real Linux. The goal is that fastroot covers ev
 - `FR_ERRS=<file>` (or `FR_ERRS=1` for stderr): one line for each call that gets ENOSYS, EPERM or EACCES: `E <program> <pid> <nr> <errno> <a0> <path>`. For `ioctl`, `a0` is the request. The hook then runs every call itself (not `clone`, `clone3`, `rt_sigreturn`, `exit`); a program with small stacks (Go, Bun) logs only the calls that fastroot hooks anyway. A call that the app filter kills (SIGSYS) is logged too.
 - `python3 bench/errs.py <file>...`: counts the lines by call and error.
 - `bench/suspects.py`: 72 probes of known suspects (`name: answer`). Run it under fastroot and under proot (`bench/run-in.sh`) and compare. Real Linux is the reference.
-- `compat.sh`: 143 checks (`user-rights` only with `FR_DAC=1`). Add a check for each fixed gap.
+- `compat.sh`: 174 checks (`user-rights` only with `FR_DAC=1`). Add a check for each fixed gap.
 - `bench/run-in.sh` takes `SHIM=` and `LAUNCH=`: test a new build with `adb run-as` and no app build.
 
 Noise in a log: `set_robust_list` ENOSYS, `ioctl` 0x5413 and 0x802c542a EACCES on the stdin of `adb` (SELinux; ENOTTY in the app), `/proc/sys/vm/overcommit_memory` and the cgroup files (programs fall back).

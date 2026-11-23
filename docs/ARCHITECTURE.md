@@ -21,7 +21,7 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
 - `gdb/fastroot-gdb.py`, `gdbpy.S`: an unwinder for gdb. `gdbpy.S` puts the script into the hook as data (`fr_gdbpy`); see **gdb** below.
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps with `MAP_SHARED`; a futex in its header is the lock (it holds the pid of the owner), a second one the wait for a change. A key is a symbolic link to the id. `nattch` comes from the mappings of the segment file in `/proc/<pid>/maps` of each process, so fork, exec and a kill change it as on Linux. The header page also keeps the pids that attached: the fallback when `/proc` cannot be read.
 - `termux/`: `fastroot-proot` takes the proot options of proot-distro; `install.sh` sets `PD_PROOT_BIN`.
-- `compat.sh` (143 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
+- `compat.sh` (174 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
 
 ## Main flow
 
