@@ -124,6 +124,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *uc_) {
     m[k++] = '\n';
     fr_tw(m, k);
   }
+  { void fr_log_sys(long nr, char *si); fr_log_sys(si->si_syscall, (char *)si); }
   fr_errlog(si->si_syscall, -38, uc->uc_mcontext.regs[0], 0);
   uc->uc_mcontext.regs[0] = -38; /* ENOSYS */
 }

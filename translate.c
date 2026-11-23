@@ -2005,9 +2005,6 @@ void fr_log(const char *text) {
   sc(57, fd, 0, 0, 0, 0, 0);
 }
 void fr_errlog(long nr, long res, long a0, const char *path) {
-  if (res == -38 && !path) { /* a call that the app filter blocked (SIGSYS): always in FR_LOG */
-    char t[48] = "ENOSYS for syscall "; size_t tk = 19; put_num(t, &tk, nr); t[tk] = 0; fr_log(t);
-  }
   if (!fr_errs || (res != -1 && res != -13 && res != -38)) return;
   char m[700]; size_t k = 0; m[k++] = 'E'; m[k++] = ' ';
   put_prog(m, &k);
@@ -2222,6 +2219,14 @@ int fr_sys_chain(int sig, char *si, char *uc) {
   if (prog_sys[1] & 4) ((void (*)(int, char *, char *))h)(sig, si, uc); /* SA_SIGINFO */
   else ((void (*)(int))h)(sig);
   return 1;
+}
+/* FR_LOG for a SIGSYS that the handler answers with ENOSYS. Only a block of the app filter (data 0) in a program with no SIGSYS
+   handler of its own: a program filter can block openat, and the log write in the handler would then die. Not io_uring (425 to 427):
+   libuv probes it at each start of node and falls back. */
+void fr_log_sys(long nr, char *si) {
+  if (*(int *)(si + 4) || prog_sys[0] > 1 || (nr >= 425 && nr <= 427)) return;
+  char t[48] = "ENOSYS for syscall "; size_t k = 19; put_num(t, &k, nr); t[k] = 0;
+  fr_log(t);
 }
 long fr_sysv(long nr, long *r); void fr_sysv_exit(void); long fr_sysv_proc(int kind, long flags); /* sysv.c */
 /* FR_ERRS: the hook runs the call itself, so that it sees the result. Not clone, clone3, rt_sigreturn and exit: they do not
