@@ -11,7 +11,7 @@ On a phone, `find` runs 86 times faster than under proot, `du` 67 times, and git
 
 fastroot works with [proot-distro](https://github.com/termux/proot-distro): your systems and their data stay as they are.
 
-**Install** (after the first public release; the repo is private until then):
+**Install**:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/spizganed/fastroot/main/termux/install.sh | sh
