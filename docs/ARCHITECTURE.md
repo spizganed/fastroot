@@ -20,7 +20,8 @@ fastroot runs the programs of a root file system (a Linux system in an app folde
  `clone` and `clone3` can start the child on a new stack: `fr_common` drops the stub frame before the svc and returns to a second stub tail that uses no stack. With the return address in x16 and no stack, Claude Code reads no file above 256 KB.
 - `gdb/fastroot-gdb.py`, `gdbpy.S`: an unwinder for gdb. `gdbpy.S` puts the script into the hook as data (`fr_gdbpy`); see **gdb** below.
 - `sysv.c`: SysV IPC for the hook (calls 186 to 197). Each object is a file in `/dev/shm/.fr-sysv` that each process maps with `MAP_SHARED`; a futex in its header is the lock (it holds the pid of the owner), a second one the wait for a change. A key is a symbolic link to the id. `nattch` comes from the mappings of the segment file in `/proc/<pid>/maps` of each process, so fork, exec and a kill change it as on Linux. The header page also keeps the pids that attached: the fallback when `/proc` cannot be read.
-- `termux/`: `fastroot-proot` takes the proot options of proot-distro; `install.sh` sets `PD_PROOT_BIN`.
+- `termux/`: `fastroot-proot` takes the proot options of proot-distro; `install.sh` downloads the release, checks it against its `SHA256SUMS` and sets `PD_PROOT_BIN`.
+- `.github/workflows/build.yml`: CI builds the hook, the launcher and the probes on arm64 Linux. A tag `v*` makes the release that `install.sh` downloads (the 3 files and `SHA256SUMS`). The tests need a phone (`TESTING.md`).
 - `compat.sh` (174 checks), `bench/` (fastroot against proot, 28 tasks; `suspects.py` and `errs.py` for the gap hunt, `docs/GAPS.md`), `debug/` (probes, `debug/README.md`; `debug/seccomp.c` lists the calls that the app filter kills).
 
 ## Main flow

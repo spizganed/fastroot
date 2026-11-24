@@ -21,8 +21,13 @@ fi
 [ "$(uname -m)" = aarch64 ] || { echo "fastroot needs an arm64 phone (aarch64)." >&2; exit 1; }
 command -v proot-distro >/dev/null || pkg install -y proot-distro
 mkdir -p "$P/lib/fastroot"
-for f in libfastroot.so fastroot-launch; do curl -fsSL -o "$P/lib/fastroot/$f" "$URL/$f"; done
-curl -fsSL -o "$P/bin/fastroot-proot" "$URL/fastroot-proot"
+# The files of the release, checked against its SHA256SUMS before any of them is put in place.
+T=$(mktemp -d)
+for f in libfastroot.so fastroot-launch fastroot-proot SHA256SUMS; do curl -fsSL -o "$T/$f" "$URL/$f"; done
+(cd "$T" && sha256sum -c --quiet SHA256SUMS) || { echo "fastroot: a download does not match SHA256SUMS. Nothing changed." >&2; rm -rf "$T"; exit 1; }
+mv "$T/libfastroot.so" "$T/fastroot-launch" "$P/lib/fastroot/"
+mv "$T/fastroot-proot" "$P/bin/fastroot-proot"
+rm -rf "$T"
 chmod 700 "$P/lib/fastroot/fastroot-launch" "$P/bin/fastroot-proot"
 for f in $RCS; do
   [ -f "$f" ] || [ "$f" = "$HOME/.bashrc" ] || continue
