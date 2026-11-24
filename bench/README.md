@@ -54,7 +54,6 @@ How to read it:
 - **Compilers hide the gain** (C, C++, Rust, the Gradle build, about 1.0x to 1.4x): their time is the CPU, not the file calls.
 - **Starting programs is the weak point**: `/bin/true` 200 times 1.2x, an agent CLI start 1.1x, `node` 1.4x. The launcher and
   the patch of each new program cost time on every `exec`. This is the first speed target.
-  Was: an agent CLI start 0.5x in the preliminary run. Is: 1.1x (the clean run, no video).
 - **Firefox needs two settings.** Android's SELinux denies reopening a memfd through `/proc/self/fd`, so Firefox 157 and later crash their
   content processes with "Shared memory PlatformHandle is not safe to map" (proot and fastroot alike). With `MOZ_SHM_NO_SEALS=1` and the
   `MOZ_DISABLE_*_SANDBOX` variables, the headless screenshot works: proot 3.6 s, fastroot 1.6 s. The benchmark sets them; the desktop does too.

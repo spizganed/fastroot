@@ -24,7 +24,7 @@ In this code, such a mistake is very expensive. When we know the model, we know 
 4. **Run the tests of your level** on a real arm64 phone and paste the results into the pull request: the phone, the Android version, the distribution, the fastroot commit, the whole `compat.sh` output, and the output of your real work.
 5. **Say what can break.** Name the system calls and the programs that your change can reach, and why they still work.
 6. **Update the docs** in the same pull request: `docs/ARCHITECTURE.md` for a change of a part or a flow, `docs/GAPS.md` for a gap that you close or find, a `compat.sh` check for a bug that you fix.
-7. **Explain each "Was: X. Is: Y."** in the commit message for a change of behavior.
+7. **Explain each change of behavior** in the commit message: what the code did, what it does now.
 
 We do not merge:
 - a change that is tested only on a PC, in qemu or in an emulator;

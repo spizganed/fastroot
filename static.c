@@ -108,7 +108,7 @@ static u32 br(u32 op, const void *from, const void *to) { return op | ((u32)(((l
 
 // A stub area above hi or below lo. A "b" reaches 128 MiB: a text of 260 MiB (Codex) needs an area on each side.
 #define REACH (120UL << 20)
-// A stub area and a text copy are mapped R|W|X and then made R|X. Was: R|W, then mprotect to R|X. A new anonymous mapping can merge with
+// A stub area and a text copy are mapped R|W|X and then made R|X. Without it: R|W, then mprotect to R|X. A new anonymous mapping can merge with
 // the stack mapping of the thread (a hook stack, a pthread stack): SELinux then checks execstack for that mprotect and refuses it (EACCES),
 // and the text stayed unpatched (gh died 2 times in 15 with FR_KEXEC). The removal of W adds no exec right, so SELinux checks nothing.
 #define PROT_RWX 7

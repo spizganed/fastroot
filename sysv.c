@@ -52,7 +52,7 @@ typedef struct {
 /* A process is gone when kill(pid, 0) says ESRCH (EPERM: it lives, with another uid). */
 static int gone_pid(int p) { return p > 0 && sc(129, p, 0, 0, 0, 0, 0) == -3; }
 /* The lock word holds the pid of the owner, and bit 31 when a process waits. A process that dies with the lock (a kill of the app)
-   does not block the object for ever: a waiter checks the owner every second and takes the lock of a dead owner. Was: 0, 1, 2 (no
+   does not block the object for ever: a waiter checks the owner every second and takes the lock of a dead owner. Without it: 0, 1, 2 (no
    owner), and PostgreSQL hung on the old semaphores after a kill. Values 1 and 2 of an old version count as an owner that is gone. */
 #define WAITERS 0x80000000u
 static void lock(hdr *h) {
@@ -113,7 +113,7 @@ static long mapfile(long fd, size_t len, long off) {
 
 /* The objects that this process mapped: [kind][slot]. kind 0 shm (header only), 1 sem, 2 msg.
    A thread may still use a header that another thread drops (a removed object, a full table): the mapping of a dropped header
-   goes to a short list of the dead and is unmapped only when 32 others came after it. Was: unmapped at once, and a thread that woke
+   goes to a short list of the dead and is unmapped only when 32 others came after it. Without it: unmapped at once, and a thread that woke
    from semop on a removed set used the unmapped page (SIGSEGV). The table has a lock (a short spin: get is not used in handlers). */
 #define NC 64
 static struct { long id; hdr *h; size_t len; } cache[3][NC];
@@ -234,7 +234,7 @@ static struct { unsigned long addr, len; long id; int pid; } att[NATT]; /* pid: 
 static uint32_t att_lock;
 
 /* The attaches of each process, in the header page of a segment (offset 1024; the old header page has zeros there). nattch counts
-   them; prune drops the attaches of a process that is gone (a kill: no exit_group). Was: a killed process kept its attaches, and
+   them; prune drops the attaches of a process that is gone (a kill: no exit_group). Without it: a killed process kept its attaches, and
    PostgreSQL refused to start on its old segment ("pre-existing shared memory block is still in use"). [lock] is held. */
 #define NAP 64
 typedef struct { int32_t pid; uint32_t n; } apid;
@@ -250,7 +250,7 @@ static void prune(hdr *h) {
 }
 /* The attaches of segment id as the kernel counts them: the mappings of its file at offset PG in /proc/<pid>/maps of each process.
    A fork child has the mappings of its parent; exec and a kill drop them. skip: leave this process out (exit_group). -1: no scan.
-   Was: the pids in the header only; a fork child was not counted, and a process kept its count after exec. */
+   Without it: the pids in the header only; a fork child was not counted, and a process kept its count after exec. */
 static int maps_hit(const char *l, size_t n, const char *p, size_t pl, unsigned long ino) {
   if (n < pl + 1) return 0;
   for (size_t i = 0; i < pl; i++) if (l[n - pl + i] != p[i]) return 0;
@@ -266,7 +266,7 @@ static long users(long id, int skip) {
   char p[440]; name(p, "shm", id);
   uint64_t st[16]; if (sc(79, AT_FDCWD, (long)p, (long)st, 0, 0, 0) < 0) return -1;
   size_t pl = ln(p), d = pl; while (d && p[d - 1] != '/') d--; d--; /* "/shm.<id>": the kernel can show the root with another prefix */
-  long pf = sc(56, AT_FDCWD, (long)"/proc", 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC; was 0x10000, O_DIRECT on aarch64: /proc refuses it */, 0, 0, 0);
+  long pf = sc(56, AT_FDCWD, (long)"/proc", 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC; not 0x10000, that is O_DIRECT on aarch64: /proc refuses it */, 0, 0, 0);
   if (pf < 0) return -1;
   const size_t cap = 256 << 10, dl = 8192, room = cap - dl;
   long m = sc(222, 0, cap, 3, 0x22, -1, 0);
@@ -341,12 +341,12 @@ static long x_shmdt(unsigned long addr) {
   __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
   if (id < 0) return E(EINVAL_);
   sc(215, addr, len, 0, 0, 0, 0);
-  /* An attach that a fork child inherited was counted by its parent only: no change of the count. Was: the child's detach
+  /* An attach that a fork child inherited was counted by its parent only: no change of the count. Without it: the child's detach
      took one from the parent's count. */
   if (mine) shm_detach_hdr(id, 0);
   return 0;
 }
-/* At exit_group: the attaches of this process go (a program does not call shmdt before it ends). Was: the count stayed, and a removed
+/* At exit_group: the attaches of this process go (a program does not call shmdt before it ends). Without it: the count stayed, and a removed
    segment kept its file in /dev/shm/.fr-sysv for ever. */
 static void shm_exit(void) {
   int me = (int)pid();

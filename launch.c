@@ -222,7 +222,7 @@ void start_c(u64 *sp) {
   *w++ = 5; *w++ = pm.phnum;
   *w++ = 7; *w++ = lm.base; /* AT_BASE: the loader, 0 without one */
   *w++ = 9; *w++ = pm.entry;
-  *w++ = 31; *w++ = (u64)(execfn ? execfn : prog); /* AT_EXECFN: the path in the root (FR_EXE), not the loader on the phone. Was: the phone path */
+  *w++ = 31; *w++ = (u64)(execfn ? execfn : prog); /* AT_EXECFN: the path in the root (FR_EXE), not the loader on the phone. Without it: the phone path */
   *w++ = 0; *w++ = 0;
   if (engine) fr_auxv = nauxv; /* /proc/self/auxv shows this one */
   /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (translate.c do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now,

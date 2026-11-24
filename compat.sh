@@ -30,19 +30,19 @@ check hardlink-rename - 'mkdir -p hd/bin; echo a > hf; ln hf hd/t; echo s > hd/b
 check hardlink-rename-count - 'echo a > rf; ln rf rg; echo b > rh; mv rh rg; stat -c %h rf; n=$(ls -A /.l2s | wc -l); echo old > rx; ln rx ry; echo new > rz; mv rz rx; rm ry rx rf rg; test $(ls -A /.l2s | wc -l) -le $n && echo no-leak' '^1 no-leak'
 check hardlink-dtype - 'echo a > da; ln da db; find . -maxdepth 1 -name "d?" -type f | wc -l; python3 -c "import os; print(sum(e.is_symlink() for e in os.scandir(chr(46)) if e.name in [chr(100)+chr(97), chr(100)+chr(98)]))"' '^2 0'
 check hardlink-fstat - 'echo a > fa; ln fa fb; python3 -c "import os; fd=os.open(chr(102)+chr(97),os.O_RDONLY); print(os.fstat(fd).st_nlink)"' '^2'
-# scandir: d_ino of a hard link is the inode that lstat shows. Was: the inode of the symlink on disk (Python test_os TestScandir).
+# scandir: d_ino of a hard link is the inode that lstat shows. Without it: the inode of the symlink on disk (Python test_os TestScandir).
 check hardlink-dino python3 'echo a > ia; ln ia ib; python3 -c "import os; print(all(e.inode() == os.lstat(e.path).st_ino for e in os.scandir(chr(46)) if e.name in (chr(105)+chr(97), chr(105)+chr(98))))"' '^True'
-# A tty ioctl on a file gives ENOTTY. Was: EACCES (SELinux), and Python get_terminal_size raised PermissionError.
+# A tty ioctl on a file gives ENOTTY. Without it: EACCES (SELinux), and Python get_terminal_size raised PermissionError.
 check tty-ioctl-file python3 'python3 -c "import os, sys
 try: os.get_terminal_size(1)
 except OSError as e: sys.stderr.write(str(e.errno) + chr(10))
 import termios
 try: termios.tcgetattr(1)
 except termios.error as e: sys.stderr.write(str(e.args[0]) + chr(10))" > tz; true' '^25 25'
-# 8 parallel ln of one file, 10 rounds: no ENOENT and the right count. Was: about 1 ln of 40 failed (the move to the store had no lock).
-# ls -la of a name after the first name of the hard link is gone. Was: EINVAL (the hidden file was next to the first name).
+# 8 parallel ln of one file, 10 rounds: no ENOENT and the right count. Without it: about 1 ln of 40 failed (the move to the store had no lock).
+# ls -la of a name after the first name of the hard link is gone. Without it: EINVAL (the hidden file was next to the first name).
 # link of a symbolic link with no follow (link(2), linkat without AT_SYMLINK_FOLLOW): a second name of the same inode, as on Linux.
-# Was: a second symbolic link with the same text (Python test_os test_link_follow_symlinks)
+# Without it: a second symbolic link with the same text (Python test_os test_link_follow_symlinks)
 check hardlink-symlink python3 'echo a > hs; ln -s hs y1; python3 -c "
 import os
 n0 = len(os.listdir(\"/.l2s\"))
@@ -52,7 +52,7 @@ e = [x for x in os.scandir() if x.name == \"y2\"][0]
 print(a == b == c, b.st_nlink, os.readlink(\"y2\"), open(\"y3\").read().strip(), e.is_symlink(), e.inode() == a.st_ino, os.lstat(\"y4\") == os.lstat(\"hs\"), end=\" \")
 os.unlink(\"y1\"); print(os.lstat(\"y2\").st_nlink, os.readlink(\"y3\"), end=\" \")
 os.unlink(\"y2\"); os.unlink(\"y3\"); os.unlink(\"y4\"); os.unlink(\"hs\"); print(\"leak\", len(os.listdir(\"/.l2s\")) - n0)"' '^True 3 hs a True True True 2 hs leak 0'
-# fstat of an O_PATH fd of a hard-linked symbolic link shows the count. Was: 1 (only a regular file was asked).
+# fstat of an O_PATH fd of a hard-linked symbolic link shows the count. Without it: 1 (only a regular file was asked).
 check hardlink-symlink-fstat python3 'echo a > ht; ln -s ht z1; ln -P z1 z2; python3 -c "
 import os
 fd = os.open(\"z2\", os.O_PATH | os.O_NOFOLLOW); s = os.fstat(fd); l = os.lstat(\"z2\")
@@ -65,7 +65,7 @@ import os
 e = {x.name: x for x in os.scandir() if x.name in (\"pa\", \"pb\")}
 print(all(x.is_file() and not x.is_symlink() and x.inode() == os.lstat(x.name).st_ino for x in e.values()), os.lstat(\"pa\").st_nlink, open(\"pb\").read().strip())"' '^True 2 x'
 check hardlink-first-gone - 'echo a > g1; ln g1 g2; ln g1 g3; rm g1; ls -la g2 | awk "{print \$2}"; cat g3' '^2 a'
-# A new hard link after the second name is gone keeps the file (count 1 to 2). Was: the count stayed 1, and rm of the new name
+# A new hard link after the second name is gone keeps the file (count 1 to 2). Without it: the count stayed 1, and rm of the new name
 # deleted the file (data loss; LTP linkat01).
 check hardlink-relink - 'rm -f r1 r2 r3; echo a > r1; ln r1 r2; rm r2; ln r1 r3; rm r3; cat r1; stat -c %h r1' '^a 1'
 check hardlink-move-rmdir - 'rm -rf hq ho; mkdir -p hq/d ho/d; echo a > hq/d/t; ln hq/d/t hq/d/x; rm hq/d/t; ln hq/d/x ho/d/x; rm hq/d/x; rm -r hq; cat ho/d/x' '^a *$'
@@ -149,16 +149,16 @@ print(uid, gid)
 # The readlink waits for the exec of sleep: right after the fork it shows the shell (a race, also on Linux).
 check proc-exe - 'sleep 30 & P=$!; for i in 1 2 3 4 5 6 7 8 9 10; do x=$(readlink /proc/$P/exe); case $x in */sleep) break;; esac; sleep 0.2; done; echo $x; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
 check trailing-slash - 'echo a > tf; test -f tf/ && echo wrong; test -d tf/ && echo wrong2; cat tf/ 2>&1 | head -1; mkdir td; test -d td/ && echo dir-ok' 'Not a directory.*dir-ok|ot a directory dir-ok'
-# open of "name/" with O_CREAT gives EISDIR and makes no file; O_TRUNC of "file/" keeps the data. Was: a file "name"; an empty file.
+# open of "name/" with O_CREAT gives EISDIR and makes no file; O_TRUNC of "file/" keeps the data. Without it: a file "name"; an empty file.
 check trailing-slash-open python3 'echo keep > tk; python3 -c "import os
 for p, f in ((\"tn/\", os.O_CREAT | os.O_WRONLY), (\"tq/x/\", os.O_CREAT | os.O_WRONLY), (\"tk/\", os.O_WRONLY | os.O_TRUNC)):
     try: os.open(p, f, 0o644); print(\"opened\", end=\" \")
     except OSError as e: print(e.errno, end=\" \")"; ls tn 2>&1 | grep -c "No such"; cat tk' '^21 2 20 1 keep'
-# The fake root reads a name in a folder with mode 0, as Linux root does. Was: EACCES (Python test_pathlib test_glob_inaccessible).
+# The fake root reads a name in a folder with mode 0, as Linux root does. Without it: EACCES (Python test_pathlib test_glob_inaccessible).
 check root-mode0-dir - 'mkdir m0; echo abc > m0/f; chmod 0 m0; echo $(stat -c %s m0/f) $(test -e m0/f && echo e-ok) $(ls m0); chmod 755 m0; rm -r m0 && echo rm-ok' '^4 e-ok f rm-ok'
-# Root opens a folder in a folder with mode 0 (opendir: the cleanup of Python regrtest after test_glob_inaccessible). Was: EACCES.
+# Root opens a folder in a folder with mode 0 (opendir: the cleanup of Python regrtest after test_glob_inaccessible). Without it: EACCES.
 check root-mode0-opendir - 'rm -rf m1; mkdir -p m1/m2; touch m1/m2/f; chmod 0 m1; echo $(ls m1/m2) $(stat -c %a m1); chmod 755 m1; rm -r m1 && echo rm-ok' '^f 0 rm-ok'
-# The owner of a symbolic link (lchown; /.l2s/own.<inode>), and a link of a fake user belongs to that user. Was: root always
+# The owner of a symbolic link (lchown; /.l2s/own.<inode>), and a link of a fake user belongs to that user. Without it: root always
 # (Python test_pathlib test_owner_no_follow_symlinks, tar and cp -a of the files of a user).
 check symlink-owner - 'rm -f sl; ln -s nowhere sl; chown -h 1:2 sl; a=$(stat -c %u:%g sl); chown -h 3 sl; b=$(stat -c %u:%g sl); chown -h 0:0 sl; echo $a $b $(stat -c %u:%g sl)' '^1:2 3:2 0:0'
 check symlink-owner-user su 'rm -f /tmp/sln; su nobody -s /bin/sh -c "ln -s x /tmp/sln"; stat -c %U /tmp/sln; rm -f /tmp/sln' '^nobody'
@@ -167,11 +167,11 @@ import ctypes,os
 l=ctypes.CDLL(None,use_errno=True); fd=os.open(\"sl2\",os.O_PATH|os.O_NOFOLLOW)
 r=l.syscall(54,fd,b\"\",7,8,0x1000); print(r,os.lstat(\"sl2\").st_uid,os.lstat(\"sl2\").st_gid,os.stat(\"so\").st_uid)"' '^0 7 8 0'
 # A FIFO keeps its owner too (the store of sym_set). A new name in a setgid folder gets the group of the folder; a new folder gets
-# S_ISGID (Linux). Was: root (LTP open10, creat08, mkdir02, mknod03 to mknod05, mknod08).
+# S_ISGID (Linux). Without it: root (LTP open10, creat08, mkdir02, mknod03 to mknod05, mknod08).
 check fifo-owner mkfifo 'rm -f pf; mkfifo pf; chown 5:6 pf; stat -c %u:%g pf' '^5:6'
 check setgid-dir-group mkfifo 'rm -rf sg; mkdir sg; chown 0:11 sg; chmod 2775 sg; touch sg/f; mkdir sg/d; mkfifo sg/p; ln -s x sg/l; echo $(stat -c %g sg/f sg/d sg/p sg/l) $(stat -c %A sg/d | cut -c7)' '^11 11 11 11 [sS]'
 # Old bugs that LTP found (2026-11-17). A file with no read for the owner shows its stored owner (stat01); a folder 0400 of nobody is
-# owned by nobody (fchdir03); a file in the middle of a path gives ENOTDIR, not EACCES (truncate03). Was: root, EACCES, EACCES.
+# owned by nobody (fchdir03); a file in the middle of a path gives ENOTDIR, not EACCES (truncate03). Without it: root, EACCES, EACCES.
 check ltp-owner-modes python3 'm=$(stat -c %a .); chmod 1777 .; python3 -c "
 import os
 os.setgid(65534); os.setuid(65534)
@@ -180,9 +180,9 @@ fd = os.open(\"ltd\", os.O_RDONLY); open(\"ltf\", \"w\").close()
 try: os.truncate(\"ltf/x\", 0); e = 0
 except OSError as x: e = x.errno
 print(os.stat(\"ltr\").st_uid, os.stat(\"ltd\").st_uid, e)"; chmod $m .' '^65534 65534 20'
-# chown clears S_ISUID, and S_ISGID when the group has x, also for root (chown02). Root chmods and touches a name in a folder with mode 0. Was: 6770; EACCES.
+# chown clears S_ISUID, and S_ISGID when the group has x, also for root (chown02). Root chmods and touches a name in a folder with mode 0. Without it: 6770; EACCES.
 check ltp-chown-chmod - 'echo x > ltc; chmod 6770 ltc; chown 1:1 ltc; mkdir lt0; echo x > lt0/f; chmod 0 lt0; echo $(stat -c %a ltc) $(chmod 640 lt0/f && echo chmod-ok) $(touch -d @0 lt0/f && echo touch-ok); chmod 700 lt0/.; stat -c %a lt0; chmod 755 lt0' '^770 chmod-ok touch-ok 700'
-# Root: access of a name in a folder with no x, and unlinkat(dirfd, name) in a folder 0444 (LTP access01 and its cleanup). Was: EACCES.
+# Root: access of a name in a folder with no x, and unlinkat(dirfd, name) in a folder 0444 (LTP access01 and its cleanup). Without it: EACCES.
 check ltp-root-noexec-dir python3 'mkdir lta; echo a > lta/f; echo b > lta/g; chmod 0444 lta; python3 -c "import os
 fd = os.open(\"lta\", os.O_RDONLY | os.O_DIRECTORY)
 print(os.access(\"lta/f\", os.W_OK), end=\" \"); os.unlink(\"g\", dir_fd=fd); print(\"unlinked\")"; chmod 755 lta' '^True unlinked'
@@ -210,7 +210,7 @@ check dev-listing - 'ls /dev | grep -cx -e null -e zero -e shm -e fd' '^4'
 check proc-sys-uname - '[ "$(cat /proc/sys/kernel/hostname)" = "$(uname -n)" ] && [ "$(cat /proc/sys/kernel/osrelease)" = "$(uname -r)" ] && [ "$(cat /proc/sys/kernel/ostype)" = Linux ] && test -r /proc/sys/kernel/hostname && stat -c "same %a %U" /proc/sys/kernel/hostname' '^same 644 root'
 check mounts-small - 'wc -l < /proc/self/mountinfo; wc -l < /proc/mounts; df / 2>&1 | tail -1 | cut -c1-20' '^6 6'
 check mounts-root-type - 'head -1 /proc/mounts | cut -d" " -f1,3; df / | tail -1 | cut -d" " -f1' '^/dev/root (f2fs|ext4|btrfs|xfs) /dev/root'
-# A fake /proc file (maps, status) of a process with a closed stdin is fd 0. Was: the memfd stayed on fd 0 and the real file opened.
+# A fake /proc file (maps, status) of a process with a closed stdin is fd 0. Without it: the memfd stayed on fd 0 and the real file opened.
 check proc-fake-fd0 python3 'exec 0<&-; python3 -c "import os
 try: os.fstat(0); print(\"open\")
 except OSError as e: print(\"closed\", e.errno)"; grep ^Uid: /proc/self/status | cut -f2' '^closed 9 0'
@@ -252,7 +252,7 @@ check proc-comm - 'sleep 2 & p=$!; sleep 0.3; cat /proc/$p/comm; kill $p' '^slee
 check proc-cmdline - 'sleep 3 & p=$!; sleep 0.3; tr "\0" " " < /proc/$p/cmdline; kill $p' '^sleep 3'
 check pgrep-f pgrep 'sleep 7.5 & p=$!; sleep 0.3; pgrep -f "sleep 7.5"; kill $p' '^[0-9]'
 check fexecve python3 'python3 -c "import os; fd=os.open(\"/usr/bin/git\", os.O_RDONLY); os.execve(fd, [\"git\", \"--version\"], {})"' 'git version'
-# execve of a bare name runs the file in the working folder, as on Linux (a relative path). Was: the loader of the old path searched
+# execve of a bare name runs the file in the working folder, as on Linux (a relative path). Without it: the loader of the old path searched
 # it as a library ("cannot open shared object file"; LTP creat07).
 check stat-slash - 'rm -rf ssf ssd ssl ssk; touch ssf; mkdir ssd; ln -s ssf ssl; ln -s ssd ssk; stat -c %n ssl/ 2>&1 | grep -c "Not a directory"; stat -c %F ssk/' '^1 directory'
 check chown-ctime python3 'rm -f cct cctl; touch cct; ln -s cct cctl; python3 -c "
@@ -276,7 +276,7 @@ check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
 check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' '[Nn]ot supported.*a'
 check groupadd groupadd 'groupadd -g 4242 compatg && getent group compatg; groupdel compatg' 'compatg'
 check sysv-ipc python3 'python3 "$SYSV" 2>&1 | tail -1' '^27 passed, 0 failed'
-# stat and cat of /proc/sysvipc/shm (uutils cat stats first). Was: ENOENT.
+# stat and cat of /proc/sysvipc/shm (uutils cat stats first). Without it: ENOENT.
 check sysvipc-cat - 'cat /proc/sysvipc/shm | head -1 | cut -c1-25; stat -c %A /proc/sysvipc/sem' 'key +shmid.* -r--r--r--'
 check chown-stored - 'echo a > co; chown 1234:5678 co; stat -c %u:%g co; chown 0:0 co; stat -c %u:%g co' '1234:5678 0:0'
 check root-override - 'echo a > rw; chmod 444 rw; echo b > rw; cat rw; mkdir rd; chmod 555 rd; touch rd/x && ls rd; chmod 755 rd' 'b x'
@@ -284,17 +284,17 @@ check fake-user runuser 'runuser -u nobody -- sh -c "id -u; touch /tmp/compat-fu
 # With FR_DAC=1 (a system that keeps its modes): the rights of a fake user. Without it the kernel allows all: SKIP.
 if [ "${FR_DAC:-}" = 1 ]; then
 # A fake user: chmod of a file whose group it is not in drops S_ISGID; chown of a file of the phone (/dev/null) and lchown of a link of
-# root give EPERM (Linux). Was: S_ISGID stayed, both chowns gave 0 (LTP chmod05, fchmod05, fchownat03, lchown02).
+# root give EPERM (Linux). Without it: S_ISGID stayed, both chowns gave 0 (LTP chmod05, fchmod05, fchownat03, lchown02).
 check user-chmod-sgid runuser 'rm -rf /tmp/cs.$$; mkdir /tmp/cs.$$; chown nobody:11 /tmp/cs.$$; runuser -u nobody -- chmod 2777 /tmp/cs.$$; stat -c %a /tmp/cs.$$; rm -rf /tmp/cs.$$' '^777'
 check user-chown-foreign runuser 'rm -f /tmp/lo.$$; ln -s x /tmp/lo.$$; runuser -u nobody -- sh -c "chown nobody /dev/null 2>/dev/null; echo \$?; chown -h nobody /tmp/lo.$$ 2>/dev/null; echo \$?"; rm -f /tmp/lo.$$' '^1 1'
-# A fake user: mknod of a device is EPERM, O_NOATIME on a file of root is EPERM (Linux). Was: an empty file, and 0 (LTP mknod07, open02).
+# A fake user: mknod of a device is EPERM, O_NOATIME on a file of root is EPERM (Linux). Without it: an empty file, and 0 (LTP mknod07, open02).
 check user-mknod-noatime python3 'runuser -u nobody -- python3 -c "
 import os
 for f in (lambda: os.mknod(\"/tmp/un.%d\" % os.getpid(), 0o20600, os.makedev(1, 3)), lambda: os.open(\"/etc/hostname\", os.O_RDONLY | os.O_NOATIME)):
   try: f(); print(\"ok\", end=\" \")
   except OSError as e: print(e.errno, end=\" \")"' '^1 1'
 check user-rights runuser 'runuser -u nobody -- sh -c "(echo x > /etc/compat-no-$$) 2>/dev/null || echo w-no; cat /etc/shadow >/dev/null 2>&1 || echo r-no; ls /root >/dev/null 2>&1 || echo x-no; head -c4 /etc/passwd; echo; touch /tmp/compat-ur.$$ && rm /tmp/compat-ur.$$ && echo own-ok" | tr "\n" " "' 'w-no r-no x-no root own-ok'
-# A relative path needs x on the working folder and after it, not above it (Linux). Was: EACCES under /root (mode 0700).
+# A relative path needs x on the working folder and after it, not above it (Linux). Without it: EACCES under /root (mode 0700).
 check user-cwd-relative runuser 'rm -rf /root/cr.$$; mkdir -m 755 /root/cr.$$; chown nobody /root/cr.$$; echo hi > /root/cr.$$/f; chmod 644 /root/cr.$$/f; cd /root/cr.$$ && runuser -u nobody -- sh -c "cat f; cat /root/cr.$$/f 2>/dev/null || echo abs-no; touch g 2>/dev/null || echo new-no" | tr "\n" " "; cd /; rm -rf /root/cr.$$' '^hi abs-no $'
 fi
 check tcp-loopback python3 'python3 -c "
@@ -339,7 +339,7 @@ check gcc gcc 'printf "int main(){return 7;}" > t.c; gcc t.c -o t && ./t; echo r
 check make make 'make --version | head -1' 'Make'
 # A child of make or of posix_spawn has a small stack: the execve hook must stay small (01509fc)
 check make-child make 'printf "all:\n\t@printf \"int main(){return 0;}\" > m.c; cc m.c -o m && ./m && echo child-ok\n" > Mk; make -f Mk' 'child-ok'
-# A patched svc changes only x0, as the real one: Bun (LLVM) keeps values in x16 and x17 across a syscall. Was: the stub used
+# A patched svc changes only x0, as the real one: Bun (LLVM) keeps values in x16 and x17 across a syscall. Without it: the stub used
 # them, and Claude Code read no file above 256 KB (a chat resume or a picture failed with EINTR).
 check svc-regs gcc 'cat > regs.c <<EOF
 #include <stdio.h>
@@ -355,7 +355,7 @@ int main(void) {
 EOF
 cc -O1 regs.c -o regs && ./regs' 'regs-ok'
 # The SIGSYS of a seccomp filter of the program goes to the handler of the program (Chromium and Firefox sandboxes), with the
-# arguments of the program (not the path that the hook rewrote). Was: fastroot dropped that handler and answered ENOSYS.
+# arguments of the program (not the path that the hook rewrote). Without it: fastroot dropped that handler and answered ENOSYS.
 check sigsys-chain gcc 'cat > sc.c <<EOF
 #include <stdio.h>
 #include <string.h>
@@ -387,8 +387,8 @@ int main(void) {
 }
 EOF
 cc -O1 sc.c -o sc && ./sc' 'chain 42 43 1'
-# A path call in a signal handler on a sigaltstack of 16 KB: the hook runs on a stack of its own (fr_switch). Was: SIGSEGV, the hook
-# needs about 17 KB. Many live threads: a thread with no entry in the stack table runs the hook on its own stack. Was: exit 127.
+# A path call in a signal handler on a sigaltstack of 16 KB: the hook runs on a stack of its own (fr_switch). Without it: SIGSEGV, the hook
+# needs about 17 KB. Many live threads: a thread with no entry in the stack table runs the hook on its own stack. Without it: exit 127.
 check altstack-hook gcc 'cat > alt.c <<EOF
 #include <stdio.h>
 #include <signal.h>
@@ -420,12 +420,12 @@ check uutils-name - 'ls --version | head -1' '^ls \('
 # sudo: setuid root at the start, its libraries by RUNPATH (67ce526)
 check sudo sudo 'sudo -n id -u' '^0'
 # A new pty pair: openpty, then the chown to root:tty and the chmod 0620 that sudo (use_pty) and sshd make. Android gives no user xattr
-# on a device and refuses setattr on a pty (SELinux). Was: EPERM at the chown, "sudo: unable to allocate pty" in every terminal.
+# on a device and refuses setattr on a pty (SELinux). Without it: EPERM at the chown, "sudo: unable to allocate pty" in every terminal.
 check pty-pair python3 'python3 -c "import os,pty;m,s=pty.openpty();n=os.ttyname(s);os.chown(n,0,5);os.chmod(n,0o620);os.fchmod(s,0o620);print(n.startswith(\"/dev/pts/\"),os.isatty(s))"' '^True True'
 check script-c script 'script -qc "tty" /dev/null | tr -d "\r"' '^/dev/pts/'
 check sudo-pty script 'script -qc "sudo -n true && echo sudo-pty-ok" /dev/null | tr -d "\r"' 'sudo-pty-ok'
 check chown-special - 'mkfifo cs.f && chown nobody:nogroup cs.f && python3 -c "import socket,os;u=socket.socket(socket.AF_UNIX);u.bind(\"cs.s\");os.chown(\"cs.s\",65534,65534);print(\"sock-ok\")" && echo fifo-ok; rm -f cs.f cs.s' 'sock-ok fifo-ok'
-# A fake user runs a file with a hard link: the store /.l2s has mode 0700. Was: EACCES (uutils id: su nobody -c id on a fresh install).
+# A fake user runs a file with a hard link: the store /.l2s has mode 0700. Without it: EACCES (uutils id: su nobody -c id on a fresh install).
 check fake-user-hardlink runuser 'printf "#!/bin/sh\necho hl-ok\n" > hl.sh; chmod 755 hl.sh; ln hl.sh hl2.sh; chmod 755 "$W"; runuser -u nobody -- sh -c "$W/hl2.sh; cat $W/hl.sh >/dev/null && echo cat-ok" | tr "\n" " "' 'hl-ok cat-ok'
 # ssh -t to an sshd in the system: sshd chowns and chmods the new pty (fatal on an error), then sudo in it.
 check sshd-pty sshd 'mkdir -p /run/sshd; ssh-keygen -A >/dev/null 2>&1; ssh-keygen -q -t ed25519 -N "" -f sk; mkdir -p ~/.ssh; cp ~/.ssh/authorized_keys ak.old 2>/dev/null; cat sk.pub >> ~/.ssh/authorized_keys; /usr/sbin/sshd -p 2299 -o ListenAddress=127.0.0.1 -o PidFile=$W/sshd.pid; sleep 1; script -qc "ssh -t -p 2299 -i sk -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1 \"echo pts=\\\$(tty) id=\\\$(sudo -n id -u)\"" /dev/null 2>&1 | tr -d "\r"; kill $(cat sshd.pid); if [ -f ak.old ]; then cp ak.old ~/.ssh/authorized_keys; else rm -f ~/.ssh/authorized_keys; fi' 'pts=/dev/pts/[0-9]+ id=0'
@@ -485,7 +485,7 @@ import socket,os
 p=\"/tmp/cd$$.sock\"
 s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); s.bind(p); c=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
 c.sendto(b\"ok\",p); s.settimeout(3); print(s.recv(4).decode()); os.unlink(p)"' '^ok'
-# fchownat(fd, "", AT_EMPTY_PATH) on an O_PATH fd changes the owner, as on Linux. Was: EBADF (fsetxattr of an O_PATH fd).
+# fchownat(fd, "", AT_EMPTY_PATH) on an O_PATH fd changes the owner, as on Linux. Without it: EBADF (fsetxattr of an O_PATH fd).
 check chown-opath python3 'echo a > co; python3 -c "
 import ctypes,os
 l=ctypes.CDLL(None,use_errno=True); fd=os.open(\"co\",os.O_PATH)
@@ -496,7 +496,7 @@ l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.arg
 i=l.shmget(0,4096,0o1600); a=l.shmat(i,None,0); l.shmctl(i,0,None); b=l.shmat(i,None,0); print(\"attached\" if b not in (None,2**64-1) else \"failed\")"' 'attached'
 
 # A process that is killed (no exit_group) leaves no attach and no lock: nattch drops its attaches, and a lock of a dead owner is taken
-# after 1 s. Was: nattch stayed 1 and the semaphore hung (PostgreSQL refused to start after a kill of the app).
+# after 1 s. Without it: nattch stayed 1 and the semaphore hung (PostgreSQL refused to start after a kill of the app).
 check sysv-killed python3 'timeout -s KILL 20 python3 -c "
 import ctypes,os,struct,time
 l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int]
@@ -507,7 +507,7 @@ os.waitpid(p,0); b=ctypes.create_string_buffer(112); l.shmctl(i,2,b); n=struct.u
 s=l.semget(0,1,0o1600); f=os.open(\"/dev/shm/.fr-sysv/sem.%d\"%s,os.O_RDWR); os.pwrite(f,struct.pack(\"I\",p),4)
 t=time.time(); r=l.semop(s,(ctypes.c_short*3)(0,1,0),1); d=time.time()-t
 l.shmctl(i,0,None); l.semctl(s,0,0); print(\"nattch\",n,\"semop\",r,d<5)"' 'nattch 0 semop 0 True'
-# nattch counts a fork child (it has the mappings of its parent) and drops the attach of a child at exec. Was: 1 after the fork, 2 after exec.
+# nattch counts a fork child (it has the mappings of its parent) and drops the attach of a child at exec. Without it: 1 after the fork, 2 after exec.
 check sysv-fork-exec python3 'timeout -s KILL 20 python3 -c "
 import ctypes,os,struct,time
 l=ctypes.CDLL(None,use_errno=True); l.shmat.restype=ctypes.c_void_p; l.shmat.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int]
@@ -522,7 +522,7 @@ for k in range(30):
     if c==1: break
     time.sleep(0.1)
 os.kill(p,9); os.waitpid(p,0); l.shmctl(i,0,None); print(\"fork\",a,\"exec\",c)"' 'fork 2 exec 1'
-# every svc site of agy (text 164 MB, 103 MB of data above it) gets a stub. Was: 123 sites out of reach on kexec (launch: "out of
+# every svc site of agy (text 164 MB, 103 MB of data above it) gets a stub. Without it: 123 sites out of reach on kexec (launch: "out of
 # reach") and 90 on the old path (the shim: "out of branch range").
 check agy-sites agy 'FR_DEBUG=1 timeout 60 agy --version 2>&1 | grep -cE "out of reach|out of branch range"' '^0'
 # gdb: /proc/<pid>/auxv of another process is the auxv of its program, not that of the launcher (AT_ENTRY lies in the program file)
@@ -531,14 +531,14 @@ import struct, sys, os
 p = sys.argv[1]; v = dict(struct.iter_unpack(\"QQ\", open(\"/proc/%s/auxv\" % p, \"rb\").read())); e = v[9]
 m = [l.split()[-1] for l in open(\"/proc/%s/maps\" % p) if int(l.split(\"-\")[0], 16) <= e < int(l.split()[0].split(\"-\")[1], 16)]
 print(\"entry-in-exe\" if m and m[0] == os.readlink(\"/proc/%s/exe\" % p) else \"entry-in \" + str(m))" $p; kill $p' '^entry-in-exe'
-# gdb: a breakpoint in the program hits (the SIGTRAP of the exec comes after the launcher maps the program). Was: the program ran to the end.
+# gdb: a breakpoint in the program hits (the SIGTRAP of the exec comes after the launcher maps the program). Without it: the program ran to the end.
 check gdb-break gdb 'printf "int sq(int x) { return x * x; }\nint main(void) { int b = sq(3); return b - 9; }\n" > g.c && gcc -g -O0 -o g g.c && gdb -q -batch -ex "break sq" -ex run -ex bt -ex finish -ex next -ex continue ./g 2>&1 | awk "/^#1 .* main /{a=1} /Value returned is .* = 9/{b=1} /exited normally/{c=1} END{print a b c}"' '^111'
 check gdb-crash gdb 'printf "int main(void) { int *p = 0; *p = 1; return 0; }\n" > gc.c && gcc -g -O0 -o gc gc.c && gdb -q -batch -ex run -ex bt ./gc 2>&1 | grep -c "^#0 .*main .*gc.c:1"' '^1'
-# A path pointer that cannot be read gives EFAULT, as on Linux. Was: SIGSEGV in the hook (LTP: 14 tests with tst_get_bad_addr).
+# A path pointer that cannot be read gives EFAULT, as on Linux. Without it: SIGSEGV in the hook (LTP: 14 tests with tst_get_bad_addr).
 printf "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(void) { char *b = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); struct stat st; int e[6];\nerrno = 0; open(b, O_RDONLY); e[0] = errno; errno = 0; stat(b, &st); e[1] = errno; errno = 0; mkdir(b, 0755); e[2] = errno;\nerrno = 0; rename(\"/nonexist\", b); e[3] = errno; errno = 0; symlink(\"x\", (char *)-1); e[4] = errno; errno = 0; access(b, F_OK); e[5] = errno;\nprintf(\"%%d %%d %%d %%d %%d %%d\", e[0], e[1], e[2], e[3], e[4], e[5]); return 0; }\n" > ef.c
 check efault-path gcc 'gcc -o ef ef.c && ./ef' '^14 14 14 14 14 14'
 # Bad arguments give the error of the kernel before the path (LTP access04, faccessat202, fchownat03, rmdir02, readlink03, mknod06).
-# Was: EACCES or 0, ENOTEMPTY for rmdir of "d/.", EACCES for a file fd as the folder, SIGSEGV for a bad readlink buffer and for a
+# Without it: EACCES or 0, ENOTEMPTY for rmdir of "d/.", EACCES for a file fd as the folder, SIGSEGV for a bad readlink buffer and for a
 # path with no NUL before a guard page.
 printf "#define _GNU_SOURCE\n#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n#define E(x) (errno = 0, (x), errno)\nint main(void) { mkdir(\"ad\", 0755); mkdir(\"ad/x\", 0); close(open(\"ad/f\", O_CREAT | O_WRONLY, 0644)); symlink(\"f\", \"ad/l\"); int fd = open(\"ad/f\", O_RDONLY);\nchar *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(m + 4096, 4096, PROT_NONE); memset(m, 97, 4096);\nchar *g = mmap(0, 12288, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); memset(g, 97, 8192); mprotect(g + 8192, 4096, PROT_NONE);\nprintf(\"%%d %%d %%d %%d %%d %%d %%d %%d\", E(access(\"ad\", 0x10)), E(syscall(SYS_faccessat2, AT_FDCWD, \"ad\", 4, 0x8000)), E(fchownat(AT_FDCWD, \"ad/f\", -1, -1, 9999)),\nE(rmdir(\"ad/x/.\")), E(faccessat(fd, \"x/f\", 4, 0)), E(readlink(\"ad/l\", (char *)-1, 10)), E(mkdir(m + 100, 0755)), E(mkdir(g, 0755))); return 0; }\n" > ea.c
 check errno-args gcc 'gcc -o ea ea.c && ./ea' '^22 22 22 22 20 14 14 36'
@@ -548,14 +548,14 @@ import os
 d = os.stat(\"/tmp\").st_dev; l = open(\"/proc/self/mountinfo\").readline().split()
 print(l[4], l[2] == \"%d:%d\" % (os.major(d), os.minor(d)))"' '^/ True'
 # A traced exec (PTRACE_O_TRACEEXEC) stops after the launcher mapped the program, as on Linux: a breakpoint in the new program hits
-# (gdb follow-exec), and strace -f shows no call of the launcher (Linux maps ld.so in the kernel: no openat of it). Was: the exec event
+# (gdb follow-exec), and strace -f shows no call of the launcher (Linux maps ld.so in the kernel: no openat of it). Without it: the exec event
 # came when only the launcher was mapped; kexec ran past the breakpoint, the old path stopped at SIGSYS.
 printf "#include <unistd.h>\nint main(void) { execl(\"./fb\", \"fb\", (char *)0); return 1; }\n" > fa.c
 printf "int sq(int x) { return x * x; }\nint main(void) { return sq(7) - 49; }\n" > fb.c
 check gdb-follow-exec gdb 'gcc -g -O0 -o fa fa.c && gcc -g -O0 -o fb fb.c && gdb -q -batch -ex "set breakpoint pending on" -ex "break sq" -ex run -ex bt ./fa 2>&1 | grep -c "^#1 .* main () at fb.c"' '^1'
 check strace-exec strace 'gcc -O0 -o fa fa.c && gcc -O0 -o fb fb.c && strace -f -e trace=execve,openat -o st ./fa; echo $(grep -c "execve(.*= 0" st) $(grep -c "ld-linux" st)' '^2 0'
 # gdb: a thread that waits in a system call has its pc in the stub code of fastroot; gdb/fastroot-gdb.py (a missing auto-load script
-# that the hook gives) unwinds it back to the program. Was: the backtrace stopped after frame 0 (gdb -p of a program in sleep).
+# that the hook gives) unwinds it back to the program. Without it: the backtrace stopped after frame 0 (gdb -p of a program in sleep).
 check gdb-attach gdb 'printf "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n" > ga.c && gcc -g -O0 -o ga ga.c && ./ga & sleep 1; p=$(pgrep -n -x ga); gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at ga.c"; kill $p' '^1'
 # a thread in the hook itself: the open of a FIFO waits for a writer
 check gdb-attach-hook gdb 'mkfifo gf && printf "#include <fcntl.h>\nint main(void) { return open(\"gf\", O_RDONLY); }\n" > gh.c && gcc -g -O0 -o gh gh.c && ./gh & sleep 1; p=$(pgrep -n -x gh); gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at gh.c"; kill $p' '^1'

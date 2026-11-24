@@ -17,7 +17,7 @@
 #include "pathnr.h"
 #define PATHNR FR_PATHNR
 #define NPATH FR_NPATH
-#define MAXSITES 16384 /* was 4096: a big program (Bun) has more sites, and the rest stayed unpatched with no message */
+#define MAXSITES 16384 /* a big program (Bun) has many sites; sites above the limit stay unpatched with no message */
 #define STUB_SIZE 32
 #define RANGE (100u << 20) /* a "b" reaches 128 MiB; keep a margin */
 
@@ -43,9 +43,9 @@ static int is_path(long nr) {
 }
 
 // A page range near lo..hi that the "b" of every site reaches.
-// k = 0 first: the gap of page alignment next to the text. Was: k = 1. Bun (a text of 112 MB, data above it) then got its
+// k = 0 first: the gap of page alignment next to the text. Without it: k = 1. Bun (a text of 112 MB, data above it) then got its
 // stubs 1 MB below the text, more than 128 MB from its last sites, and the cut branch went into its data (SIGSEGV).
-/* The free gap in /proc/self/maps closest to the text [lo, hi) that holds len bytes in branch range of all of the text. Was: only the
+/* The free gap in /proc/self/maps closest to the text [lo, hi) that holds len bytes in branch range of all of the text. Without it: only the
    1 MB steps of alloc_near; in a busy Node process the gaps near an addon are smaller, so "no memory near libc", and rolldown
    (17 MB of text) stayed unpatched in about half of the runs (the Hermes web UI did not build). */
 static long raw_sc(long n, long a, long b, long c, long d, long e, long f);
@@ -372,7 +372,7 @@ static int cb(struct dl_phdr_info *info, size_t size, void *u) {
   return 0;
 }
 
-/* A library that the program loads later (dlopen: a Node addon, a Python module) gets its own svc sites patched too. Was: only the
+/* A library that the program loads later (dlopen: a Node addon, a Python module) gets its own svc sites patched too. Without it: only the
    objects at start; rolldown (a Rust addon of Node, raw calls through rustix) saw the phone paths, and vite said "Cannot resolve
    entry module web/index.html" (Hermes web UI). [seen] holds the objects done; at start all of them count as done (cb). */
 static uintptr_t seen[1024];

@@ -27,7 +27,7 @@ char fr_kexec; /* on unless FR_KEXEC=0: execve runs "launch --exec <ld.so> <prog
 char fr_via[300], fr_env_via[320]; /* FR_VIA: tests only. A launcher built as static-PIE that FR_LAUNCH maps (a new launcher with no APK) */
 int (*fr_exec_map)(unsigned long addr, unsigned long len, long fd, unsigned long off); /* static.c (the launcher with FR_KEXEC); 0 in the shim */
 char fr_env_binds[8192];
-#define MAXBIND 48 /* proot-distro passes about 30 binds (Termux); was 16 */
+#define MAXBIND 48 /* proot-distro passes about 30 binds (Termux); 16 is too few */
 char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/storage/emulated/0;..." : a path of the root that is a path of the phone */
 int fr_nbind;
 long fr_uid; /* the real uid of the app: the root sees it as 0 */
@@ -36,13 +36,13 @@ unsigned long fr_pg = 4096; /* the page size: read from the kernel at start (16 
 uint8_t fr_tab[512]; /* fr_tab[nr] = 1: the syscall is handled by fr_hook (stub.S reads it) */
 /* 1: fr_hook runs on a stack of its own for each thread. On by default: the hook needs about 17 KB, and a signal handler on a
    sigaltstack of 16 KB, a Go or Bun thread and other small stacks overflowed (SIGSEGV). Off with FR_ERRS (the hook then runs every call,
-   also the calls that wait), except for Go and Bun. Cost: one gettid for each hooked call (+5 % on a loop of stat). Was: Go and Bun only. */
+   also the calls that wait), except for Go and Bun. Cost: one gettid for each hooked call (+5 % on a loop of stat). Without it: Go and Bun only. */
 char fr_switch;
 // The key is the thread id (gettid). Go on arm64 gives a new thread no thread pointer of its own: tpidr_el0 is the same for all.
 // A vfork child has an id of its own too; its entry stays until the table is full, then the entries of threads that are gone are reused.
 // A signal handler can run a hooked call while the thread is inside the hook (Go preempts with a signal; its handler runs on another stack).
 // Both must not use the same stack: each entry has NLVL stacks, and [depth] says how many are in use. The stub gives [depth] back
-// when the call is done (stub.S). Was: one stack for each thread; a nested call overwrote the frames of the call it had interrupted.
+// when the call is done (stub.S). Without it: one stack for each thread; a nested call overwrote the frames of the call it had interrupted.
 #define NSTK 2048
 #define NLVL 4
 #define STKSZ (64UL << 10)
@@ -92,7 +92,7 @@ stkres fr_stack_for(unsigned long unused) {
     }
   }
   /* No entry (more than NSTK threads) or no memory: the call runs on the stack of the caller (depth 0: the stub gives nothing back).
-     Was: exit_group(127). */
+     Without it: exit_group(127). */
   stkres own = {(unsigned long)__builtin_frame_address(0) & ~15UL, 0};
   if (slot < 0) return own;
   if (fresh && !fr_stk[slot].top[0]) stacks_from_dead(slot);
@@ -114,7 +114,7 @@ static void stack_reset(void) {
   for (int n = 0; n < 64; n++) { unsigned long i = (h + n) % NSTK; if (fr_stk[i].key == k) { __atomic_store_n(&fr_stk[i].depth, 0, __ATOMIC_RELEASE); return; } if (!fr_stk[i].key) return; }
 }
 static uint32_t gfid[2][3]; /* the fake ids of the process that owns this memory: [uid, gid][real, effective, saved] */
-/* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Was: a new program was root again
+/* FR_IDS=ruid,euid,suid,rgid,egid,sgid: the fake ids go through execve, as on Linux. Without it: a new program was root again
    (pg_createcluster sets the uid of postgres, then initdb said "cannot be run as root"). */
 #define NGRP 64
 static uint32_t gfgrp[NGRP]; static int gnfgrp; /* the supplementary groups that setgroups set (initgroups, su, runuser) */
@@ -162,7 +162,7 @@ static void ids_prepare(void) {
 #define fcap capp()
 /* The fake capabilities follow the kernel rules for the ids (capabilities(7)): a program that starts with the effective uid 0 has
    all of them, any other starts with none, and the setuid family and capset change them. The effective set decides CAP_SETUID and
-   CAP_SETGID. Was: the effective uid 0 meant both, so setpriv --reuid U --regid G (it drops the uid first with KEEPCAPS, then puts
+   CAP_SETGID. Without it: the effective uid 0 meant both, so setpriv --reuid U --regid G (it drops the uid first with KEEPCAPS, then puts
    the capabilities back with capset) got EPERM from setresgid. */
 #define CAP_SETGID 6
 #define CAP_SETUID 7
@@ -177,7 +177,7 @@ static void cap_setxuid(const uint32_t o[3]) {
   if (o[1] && !n[0][1]) { c[0] = c[2]; c[1] = c[3]; }
 }
 void fr_ids_init(const char *v) { /* after the 6 ids: the groups */
-  /* No FR_IDS: root with the supplementary group 0, as initgroups gives a root login on Linux. Was: no group, so setgid dropped
+  /* No FR_IDS: root with the supplementary group 0, as initgroups gives a root login on Linux. Without it: no group, so setgid dropped
      group 0 from "id -G" (coreutils chroot-credentials). */
   if (!v) { fgrp[0] = 0; nfgrp = 1; }
   for (int i = 0; i < 6 + NGRP && v && *v; i++) {
@@ -211,7 +211,7 @@ static int passthru(const char *p) {
   return 0;
 }
 /* The exe link of this process: /proc/self/exe, /proc/thread-self/exe, /proc/<pid>/exe, /proc/<pid>/task/<tid>/exe.
-   realpath() reads /proc/self first and then /proc/<pid>/exe. Was: only /proc/self/exe; .NET got the launcher path and stopped
+   realpath() reads /proc/self first and then /proc/<pid>/exe. Without it: only /proc/self/exe; .NET got the launcher path and stopped
    ("Failed to resolve full path of the current executable"). */
 static int self_exe(const char *p) {
   if (!pre(p, "/proc/")) return 0;
@@ -256,7 +256,7 @@ static void tnum(const char *tag, long v) { /* FR_TRACE: print a tag and a numbe
   m[k++] = '\n'; tw(m, k);
 }
 /* Flags of resolve, added to its "follow" argument. They are values of one call, never globals: a program with threads
-   (npm: 4 libuv threads) translates paths at the same time. Was: two globals. The unlink of one thread set keep_l2s, and the
+   (npm: 4 libuv threads) translates paths at the same time. Without it: two globals. The unlink of one thread set keep_l2s, and the
    chmod of another thread did not follow its link: ENOENT, and npm lost a file of its cache. */
 #define FORCE_ABS 2 /* set by link: no "leave it as it is" for a relative path */
 #define KEEP_L2S 4  /* set by execve, unlink, rename, link: stop at a --link2symlink link (the name, not the file it stands for) */
@@ -307,7 +307,7 @@ static size_t fold(char *q) {
   return w;
 }
 /* A relative text that ends in ".l2s/.l2s.i<inode>" names a file of the store /.l2s: one place, at any depth of the name. [lnk] (n bytes)
-   gets the real path of that file: the new length, else n. Was: the text only; a move of a folder to another depth (mv .git sub/)
+   gets the real path of that file: the new length, else n. Without it: the text only; a move of a folder to another depth (mv .git sub/)
    cut each hard link in it from its file (git t2050). The text stays relative, so a move of the whole root keeps it right. */
 static long l2s_store(char *lnk, long n) {
   if (n <= 0 || lnk[0] == '/') return n;
@@ -425,7 +425,7 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
       while (dn) fdp[k++] = d[--dn];
       fdp[k] = 0;
       n = sc(78, AT_FDCWD, (long)fdp, (long)out, PATHMAX - 1, 0, 0);
-      /* A dfd that is no folder gives ENOTDIR before the walk, as the kernel. Was: the walk joined the path of the file, and a folder
+      /* A dfd that is no folder gives ENOTDIR before the walk, as the kernel. Without it: the walk joined the path of the file, and a folder
          above it with no x gave EACCES (LTP faccessat202). */
       uint32_t ds[32]; if (n >= 0 && sc(80, dfd, (long)ds, 0, 0, 0, 0) == 0 && (ds[4] & 0170000) != 0040000) return -20; /* st_mode */
     }
@@ -457,7 +457,7 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
     if (cl == 1 && c[0] == '.') continue;
     if (cl == 2 && c[0] == '.' && c[1] == '.') {
       /* The kernel leaves a folder only when it exists and is one: "missing/../x" is ENOENT and "file/../file" is ENOTDIR. The walk
-         works on text, so it asks. Was: both worked. (A ".." costs one stat.) */
+         works on text, so it asks. Without it: both worked. (A ".." costs one stat.) */
       if (len > fr_rootlen) {
         out[len] = 0; uint64_t sb[16]; long sr = sc(79, AT_FDCWD, (long)out, (long)sb, 0, 0, 0);
         if (sr < 0) return sr;
@@ -525,7 +525,7 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
       }
     }
   }
-  /* The last slash stays: the kernel then gives ENOTDIR for a file. Was: the walk followed "link/" to the file and dropped the slash,
+  /* The last slash stays: the kernel then gives ENOTDIR for a file. Without it: the walk followed "link/" to the file and dropped the slash,
      so stat of a link to a file with a slash worked (coreutils stat-slash). */
   if (tslash && len > 0 && len + 1 < PATHMAX && out[len - 1] != '/') out[len++] = '/';
   out[len] = 0;
@@ -566,7 +566,7 @@ static char *ids_env(char **pool, char *end, uint32_t id[2][3]) {
 /* The RUNPATH (or RPATH) folders of an ELF, inside the root and ':'-separated, in [o] (cap bytes); returns the length. The loader runs
    before the shim, so it sees only real paths: a program with its own library folder (sudo: /usr/libexec/sudo) found none of them.
    [head]: the first [n] bytes of the file. [vprog]: the program path as the program sees it ($ORIGIN). [work]: 2560 bytes, not on
-   the stack: the hook runs on the stack of the caller, and the child of posix_spawn has about 36 KiB (Was: cc1 of gcc crashed). */
+   the stack: the hook runs on the stack of the caller, and the child of posix_spawn has about 36 KiB (Without it: cc1 of gcc crashed). */
 static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog, char *o, size_t cap, char *work) {
   uint64_t phoff = *(uint64_t *)(head + 32); uint16_t phes = *(uint16_t *)(head + 54), phn = *(uint16_t *)(head + 56);
   uint64_t doff = 0, dsz = 0, lv[8], lo[8], lf[8]; int nl = 0;
@@ -649,7 +649,7 @@ static void exec_area_put(int slot, char *area, unsigned long len) {
 /* LD_LIBRARY_PATH and LD_PRELOAD of a program that runs through the loader of the Linux system. Their paths are virtual (/usr/lib/x), but
    the loader opens the paths of the phone. So the lists are translated and handed to the loader as options (--library-path and --preload
    replace the variables there). The program itself keeps the variables (the shim puts them back, see FR_LD_*): its children inherit them.
-   Was: no effect for LD_LIBRARY_PATH (autotools and cargo test runs failed), and LD_PRELOAD=/usr/lib/.../x.so said "cannot be preloaded". */
+   Without it: no effect for LD_LIBRARY_PATH (autotools and cargo test runs failed), and LD_PRELOAD=/usr/lib/.../x.so said "cannot be preloaded". */
 static const char *env_val(char **envp, size_t envc, const char *name) {
   size_t nl = slen(name);
   for (size_t i = 0; i < envc; i++) if (pre(envp[i], name) && envp[i][nl] == '=') return envp[i] + nl + 1;
@@ -700,7 +700,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=") && !pre(envp[i], "FR_TRAP=") && !(via0v && pre(envp[i], "FR_KEXEC="))) e[ne++] = envp[i];
   if (via0v) e[ne++] = (char *)"FR_KEXEC=0v";
   /* The ids of the new program. A set-user-ID or set-group-ID file gives its owner as the effective and saved id, as the kernel
-     does (sudo, su, passwd): the owner from the xattr, else root. Was: no setuid exec, so sudo said "must be owned by uid 0". */
+     does (sudo, su, passwd): the owner from the xattr, else root. Without it: no setuid exec, so sudo said "must be owned by uid 0". */
   uint32_t nid[2][3]; for (int i = 0; i < 6; i++) nid[i / 3][i % 3] = fid[i / 3][i % 3];
   long ids_at = ne;
   { char *ev = ids_env(&pool, end, nid); if (ev) e[ne++] = ev; else ids_at = -1; }
@@ -728,7 +728,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   { const char *q = pre(cur, "/proc/self/fd/") ? cur + 14 : pre(cur, "/dev/fd/") ? cur + 8 : 0; long v = 0;
     if (q && *q) { while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (!*q && fd_vpath(v, fdp) > 0) cur = fdp; } }
   /* The own exe link as the program (Chromium starts its zygote and helpers with /proc/self/exe): the kernel link shows the
-     launcher, so the exec ran the launcher with no program and the child did nothing. Was: Chromium hung. Is: the program again. */
+     launcher, so the exec ran the launcher with no program and the child did nothing. Without it: Chromium hung. With it: the program runs again. */
   if (fr_exe[0] && self_exe(cur)) cur = fr_exe;
   for (int it = 0; it < 6 && !path; it++) {
     long rc = resolve(AT_FDCWD, cur, 1 | KEEP_L2S, out, rest, lnk);
@@ -737,7 +737,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     long fd = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
     if (fd < 0) { ret = fd; break; }
     { kst st; uint32_t ou = 0, og = 0;
-      /* The kernel (may_open, bprm_execve): no regular file, or no x bit at all, gives EACCES, also to root. Was: the launcher ran a
+      /* The kernel (may_open, bprm_execve): no regular file, or no x bit at all, gives EACCES, also to root. Without it: the launcher ran a
          file of mode 0644 (git t0061 "run_command reports EACCES"). */
       long sr = sc(80, fd, (long)&st, 0, 0, 0, 0);
       if (sr == 0 && ((st.mode & 0170000) != 0100000 || !(st.mode & 0111))) { sc(57, fd, 0, 0, 0, 0, 0); ret = -13; break; }
@@ -753,7 +753,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     long n = sc(63, fd, (long)lnk, PATHMAX, 0, 0, 0);
     sc(57, fd, 0, 0, 0, 0, 0);
     /* The tests of the kernel before the point of no return (fs/exec.c): a file that is no script and no ELF of this machine gives ENOEXEC,
-       and the caller (execvp, a shell, xargs, find -exec) runs it with /bin/sh. Was: the exec went on, the SELinux of Android refused the
+       and the caller (execvp, a shell, xargs, find -exec) runs it with /bin/sh. Without it: the exec went on, the SELinux of Android refused the
        file (EACCES), or the launcher printed "not an aarch64 ELF" after the old program was gone. */
     if (n >= 0) {
       int script = n >= 2 && lnk[0] == '#' && lnk[1] == '!';
@@ -806,7 +806,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
           }
         }
         /* A bare name ("prog" in the working folder: execve takes it as a relative path) gets "./": the loader would search a name with
-           no slash as a library. Was: "cannot open shared object file" on the old path (LTP creat07, a copy of its child in the cwd). */
+           no slash as a library. Without it: "cannot open shared object file" on the old path (LTP creat07, a copy of its child in the cwd). */
         int bare = 1; for (const char *q = real; *q; q++) if (*q == '/') bare = 0;
         char *prog = bare ? put(&pool, end, "./", 2) : put(&pool, end, real, slen(real));
         if (bare && prog) { pool--; if (!put(&pool, end, real, slen(real))) prog = 0; }
@@ -898,7 +898,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
 
 // Android does not allow link(). Like proot --link2symlink: the file moves to ".l2s.NAME.dddd" and both names become symlinks to it.
 /* The link count of a hidden file of --link2symlink. fastroot keeps it in the xattr user.fr.nlink; proot keeps it in the name
-   (".l2s.NAME0001.0116": 116 names). -1: no count known. Was: st_nlink 1 always; shadow-utils checks for 2 after its lock link
+   (".l2s.NAME0001.0116": 116 names). -1: no count known. Without it: st_nlink 1 always; shadow-utils checks for 2 after its lock link
    ("lock file already used"), so groupadd and useradd failed and dpkg could not configure packages that add a group. */
 static int is_l2s(const char *p) { size_t n = slen(p), b = n; while (b && p[b - 1] != '/') b--; return n - b > 5 && pre(p + b, ".l2s."); }
 /* A hidden symbolic link (the hard link of a symbolic link) can hold no user xattr: its count is in the file "<p>.n" next to it. */
@@ -918,7 +918,7 @@ static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *ol
 static void l2s_set(const char *p, long c) {
   char v[16]; int k = 0; char d[12]; int dn = 0; do { d[dn++] = '0' + c % 10; c /= 10; } while (c); while (dn) v[k++] = d[--dn];
   long e = sc(6, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); /* lsetxattr; EPERM: a symbolic link */
-  if (e == -13) { /* EACCES: a user xattr needs w on the file. Was: no count on a file of mode 0444 (git objects), so st_nlink 1 */
+  if (e == -13) { /* EACCES: a user xattr needs w on the file. Without it: no count on a file of mode 0444 (git objects), so st_nlink 1 */
     uint32_t md; if (lend(AT_FDCWD, p, 0, 0200, &md)) { sc(6, (long)p, (long)"user.fr.nlink", (long)v, k, 0, 0); sc(53, AT_FDCWD, (long)p, md, 0, 0, 0); }
     return;
   }
@@ -938,7 +938,7 @@ static void l2s_count(const char *p, long d) {
   if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0); /* no lock when the file cannot be opened: as before */
   char v[2]; long c = l2s_get(p);
   if (c >= 1 && sc(8, (long)cp, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
-    if (d > 0) l2s_set(p, c + d); /* also from 1: ln a b; rm b; ln a c. Was: the count stayed 1, and rm c deleted the file (LTP linkat01) */
+    if (d > 0) l2s_set(p, c + d); /* also from 1: ln a b; rm b; ln a c. Without it: the count stayed 1, and rm c deleted the file (LTP linkat01) */
     else if (c <= 1) { sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0); if (cp != p) sc(35, AT_FDCWD, (long)cp, 0, 0, 0, 0); }
     else l2s_set(p, c - 1);
   }
@@ -994,7 +994,7 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
       size_t ol = slen(oldp), d = ol; while (d && oldp[d - 1] != '/') d--;
       if (lnk[0] == '/') mcopy(rest, lnk, (size_t)n + 1);
       else { if (d + (size_t)n + 1 >= PATHMAX) return -ENAMETOOLONG_; mcopy(rest, oldp, d); mcopy(rest + d, lnk, (size_t)n + 1); }
-      fold(rest); /* one plain path. Was: "q/../../.l2s/x" kept the folder of the old name in the new text, and rmdir of that folder
+      fold(rest); /* one plain path. Without it: "q/../../.l2s/x" kept the folder of the old name in the new text, and rmdir of that folder
                      cut the new name from its file (git receive-pack: the move of the objects from the quarantine folder). */
       relpath(newp, rest, lnk);
       long r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
@@ -1002,7 +1002,7 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
       return r;
     }
     /* An ordinary symbolic link (link and linkat with no AT_SYMLINK_FOLLOW): as on Linux, a second name of the same inode. The link
-       itself moves to the store like a file. Was: the new name got a symbolic link of its own with the same text (Python test_os
+       itself moves to the store like a file. Without it: the new name got a symbolic link of its own with the same text (Python test_os
        test_link_follow_symlinks). */
   }
   size_t ol = slen(oldp), b = ol;
@@ -1010,7 +1010,7 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
   if (ol + 16 >= PATHMAX) return -ENAMETOOLONG_;
   { uint64_t sd[16]; if (sc(79, AT_FDCWD, (long)oldp, (long)sd, 0x100, 0, 0) == 0 && (((uint32_t *)sd)[4] & 0170000) == 0040000) return -1; } /* link of a folder: EPERM, as Linux */
   long r = -18;
-  /* The hidden file goes to the store /.l2s of the Linux system, named by its inode. Was: next to the old name; an rm -rf of
+  /* The hidden file goes to the store /.l2s of the Linux system, named by its inode. Without it: next to the old name; an rm -rf of
      that folder deleted the hidden file, and every other name pointed nowhere (Hermes prunes its uv cache: the venv lost its
      METADATA files). A file on another file system (a bind) keeps the old place: a rename cannot cross to the store. */
   uint64_t st[16];
@@ -1072,7 +1072,7 @@ static size_t absdir(long dfd, const char *p, char *b) {
   return w;
 }
 /* A rename moves a link of --link2symlink with a relative path (see relpath) into another folder: give it the new path to the
-   hidden file. Was: the text stayed and the link pointed nowhere (esbuild links its binary to bin-esbuild and renames that to
+   hidden file. Without it: the text stayed and the link pointed nowhere (esbuild links its binary to bin-esbuild and renames that to
    bin/esbuild: "spawnSync bin/esbuild ENOENT", so the Hermes install failed). [op] is not read after [out] is written. */
 static void l2s_moved(long od, const char *op, long nd, const char *np, char *out, char *rest, char *lnk) {
   long m = sc(78, nd, (long)np, (long)lnk, PATHMAX - 1, 0, 0);
@@ -1095,13 +1095,13 @@ static void l2s_moved(long od, const char *op, long nd, const char *np, char *ou
 }
 
 // st_uid and st_gid (two words in a row): the files of the app belong to root.
-/* A file of the app shows the effective fake ids as its owner, as with proot -0 (it takes the saved ids). Was: always 0; PostgreSQL
+/* A file of the app shows the effective fake ids as its owner, as with proot -0 (it takes the saved ids). Without it: always 0; PostgreSQL
    under the uid of postgres said "data directory has wrong ownership". */
 static void fake_owner(uint32_t *ug) { if (ug[0] == (uint32_t)fr_uid) ug[0] = fid[0][1]; if (ug[1] == (uint32_t)fr_uid || ug[1] == (uint32_t)(fr_uid & 0xffff) ) ug[1] = fid[1][1]; }
 
 /* Stored owners. chown keeps the owner in the xattr user.fr.owner ("uid:gid"); a file that a fake user other than root
    makes gets one too, as on Linux. stat shows it; a file of the app with no xattr belongs to root. A symbolic link can have no
-   user xattr: its owner goes to a file of the store (sym_set). Was: no store; stat showed the effective fake ids for each file, and programs that check
+   user xattr: its owner goes to a file of the store (sym_set). Without it: no store; stat showed the effective fake ids for each file, and programs that check
    owners as root failed (pg_ctlcluster: "must not be owned by root"; the SSL key of PostgreSQL). */
 #define OWNX "user.fr.owner"
 /* The mark: a file with a stored owner gets the shared group of the app (all_aNNN, 50000 + the app id) as its real group, so a
@@ -1150,7 +1150,7 @@ static long owner_set(long dfd, const char *p, int follow, uint32_t u, uint32_t 
 /* The owner of a symbolic link, a FIFO or a socket. These can have no user xattr, but the app can change their group: one with a
    stored owner gets the mark as its group, and the owner goes to the file /.l2s/own.<inode> ("uid:gid"). A stat reads the file only
    for a marked one. A new one has the group of the app (or the mark in a setgid folder: new_owner writes the file again), so a file of
-   an old inode is never read. Not a device: the app cannot change the group of a device of the phone. Was: each one belonged to root
+   an old inode is never read. Not a device: the app cannot change the group of a device of the phone. Without it: each one belonged to root
    (lchown did nothing; Python test_pathlib test_owner_no_follow_symlinks, LTP mknod03, tar and cp -a of the files of a user). */
 static int no_xattr(uint32_t mode) { uint32_t t = mode & 0170000; return t == 0120000 || t == 0010000 || t == 0140000; }
 static int sym_path(char *b, uint64_t ino) {
@@ -1209,16 +1209,16 @@ static void stat_owner(long dfd, const char *p, int follow, uint32_t mode, uint3
     return;
   }
   long e = owner_get(dfd, p, follow, &u, &g, buf);
-  if (e == -13 && !(mode & 0400) && p) { /* a user xattr needs read: lend it. Was: a file with mode 0222 showed root (LTP stat01) */
+  if (e == -13 && !(mode & 0400) && p) { /* a user xattr needs read: lend it. Without it: a file with mode 0222 showed root (LTP stat01) */
     uint32_t old; if (lend(dfd, p, follow, 0400, &old)) { e = owner_get(dfd, p, follow, &u, &g, buf); sc(53, dfd, (long)p, old, 0, 0, 0); }
   }
   if (e == 0) { if (app_u) ug[0] = u; if (app_g) ug[1] = g; }
 }
 static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g, char *buf, int kill);
 /* A new file of a fake user other than root: the owner is that user. A mode with no read or write for the owner gets them for a moment
-   (do_chown). Was: mkdir 0400 by nobody kept root as owner, and nobody could not open the folder (LTP fchdir03). */
+   (do_chown). Without it: mkdir 0400 by nobody kept root as owner, and nobody could not open the folder (LTP fchdir03). */
 /* A new name in a setgid folder gets the group of the folder (Linux). The kernel gives it the real group of the folder: the mark when
-   the folder has a stored owner. Then the new name gets the stored group of the folder. Was: root, or the group of the fake user
+   the folder has a stored owner. Then the new name gets the stored group of the folder. Without it: root, or the group of the fake user
    (LTP open10, creat08, mkdir02, mknod03 to mknod05, mknod08). The new name: dfd and p (not followed), or fd >= 0 (an open with
    O_CREAT). old: the open can have found a file that was there (an open of root): a marked file with a stored owner stays. */
 static void new_owner(long dfd, const char *p, long fd, int old, char *b1, char *b2) {
@@ -1240,7 +1240,7 @@ static void new_owner(long dfd, const char *p, long fd, int old, char *b1, char 
   if (fd >= 0) do_chown(fd, 0, 1, fid[0][1], g, b2, 0); else do_chown(dfd, p, 0, fid[0][1], g, b2, 0);
 }
 /* chown: -1 keeps the old id. kill: a chown of a file that is no folder clears S_ISUID, and S_ISGID when the group has x, also for root
-   (the kernel does this in chown_common). Was: the bits stayed (LTP chown02, fchown02). */
+   (the kernel does this in chown_common). Without it: the bits stayed (LTP chown02, fchown02). */
 static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g, char *buf, int kill) {
   struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } st;
   long n = !p ? sc(80, dfd, (long)&st, 0, 0, 0, 0) : sc(79, dfd, (long)p, (long)&st, follow ? 0 : 0x100, 0, 0);
@@ -1258,13 +1258,13 @@ static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g
   uint32_t ou = 0, og = 0;
   if (u == 0xffffffff || g == 0xffffffff) owner_get(dfd, p, follow, &ou, &og, buf);
   n = owner_set(dfd, p, follow, u == 0xffffffff ? ou : u, g == 0xffffffff ? og : g, buf);
-  /* A device, a FIFO or a socket can have no user xattr (the kernel gives EPERM): no store, as with -95. Was: EPERM; sudo with use_pty
+  /* A device, a FIFO or a socket can have no user xattr (the kernel gives EPERM): no store, as with -95. Without it: EPERM; sudo with use_pty
      said "unable to allocate pty" (it chowns the new pty to root:tty), tar could not chown a FIFO. */
   uint32_t ty = st.mode & 0170000;
   if (n == -1 && ty != 0100000 && ty != 0040000) n = -95;
   uint32_t md = st.mode & 07777;
   if (kill && (n == 0 || n == -95) && (st.mode & 0170000) != 0040000) { if (md & 04000) md &= ~04000u; if ((md & 02000) && (md & 010)) md &= ~02000u; }
-  /* A chmod to the same mode too: Linux changes st_ctime at each chown, also with the same ids. Was: no change (the configure of
+  /* A chmod to the same mode too: Linux changes st_ctime at each chown, also with the same ids. Without it: no change (the configure of
      gnulib found CHOWN_CHANGE_TIME_BUG, and its lchown then called lchmod: cp -p of a symbolic link failed with EOPNOTSUPP). */
   if (lend || md != (st.mode & 07777) || n == 0 || n == -95) { if (!p) sc(52, dfd, md, 0, 0, 0, 0); else sc(53, dfd, (long)p, md, 0, 0, 0); }
   return n == -95 ? 0 : n; /* no xattrs in this file system: as before, no change */
@@ -1283,8 +1283,8 @@ static unsigned long ino_of(int fd) { /* st_ino of an fd, 0 when closed */
   if (sc(80, fd, (long)st, 0, 0, 0, 0) < 0) return 0;
   return st[1];
 }
-/* The table is shared by all threads (Go: many). Was: no lock. Two threads dropped the same entry, nfake went to -1, and the next
-   fake[nfake] write landed on fr_rootlen (syncthing 2.1.7, Go 1.27: SIGSEGV in the first path call). Is: a lock, and nfake never
+/* The table is shared by all threads (Go: many). Without a lock: two threads dropped the same entry, nfake went to -1, and the next
+   fake[nfake] write landed on fr_rootlen (syncthing 2.1.7, Go 1.27: SIGSEGV in the first path call). A lock keeps nfake from going to -1: nfake never
    goes below 0 or above MAXFAKE. The lock spins a short time only: a signal handler that makes a call while the thread holds it
    must not wait for ever, so after the spin the table is used without the lock (the clamps keep it inside the array). */
 static volatile int fake_lk;
@@ -1411,7 +1411,7 @@ static void put_dec(char *m, long *k, uint32_t v) { char d[12]; int n = 0; do { 
    status of this process (the real ids), auxv of this process (the kernel shows the auxv of the launcher: AT_EXECFN is the
    launcher path, and uutils coreutils 0.7 takes its tool name from it: "unknown program 'libfastroot-launch'"). An open of one
    gets a memfd with what Linux would show. Returns the fd, or NOFAKE when the file is none of them (the open runs as it is).
-   The memfd can be fd 0 (a closed stdin). Was: 0 meant "none": the memfd stayed open on fd 0 and the open ran again. */
+   The memfd can be fd 0 (a closed stdin). Without it: 0 meant "none": the memfd stayed open on fd 0 and the open ran again. */
 /* /proc/<pid>/auxv of another process. The kernel shows the auxv of the launcher, and gdb then takes the launcher as the program
    (a breakpoint in the program never hits). A process of fastroot keeps the auxv of its program in fr_auxv. The hook of this
    process is the same file, so fr_auxv of the other process is at the same distance from the mapping of that file at the same
@@ -1539,11 +1539,11 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     static const char *const mt[] = {"/dev/root / # rw 0 0", "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0", "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0",
       "tmpfs /dev tmpfs rw,nosuid,relatime,mode=755 0 0", "devpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620,ptmxmode=000 0 0", "tmpfs /dev/shm tmpfs rw,nosuid,nodev,relatime 0 0", 0};
     /* mountinfo: the root line has the real mount id and device of the root (statx), and lines 2 to 4 have it as parent. A tool that
-       finds the mount of a file by its device (findmnt -T, LTP statx01) finds the root. Was: id 1 and 0:1, which no file has. */
+       finds the mount of a file by its device (findmnt -T, LTP statx01) finds the root. Without it: id 1 and 0:1, which no file has. */
     static const char *const mi[] = {" / / rw - # /dev/root rw", "2 * 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw", "3 * 0:3 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw",
       "4 * 0:4 / /dev rw,nosuid,relatime - tmpfs tmpfs rw,mode=755", "5 4 0:5 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,mode=620,ptmxmode=000", "6 4 0:6 / /dev/shm rw,nosuid,nodev,relatime - tmpfs tmpfs rw", 0};
     const char *const *L = kind == 7 ? mi : mt; long t = 0;
-    /* "#": the type of the file system of the root, as Linux shows it. Was: "rootfs", the type of the first initramfs, which df leaves
+    /* "#": the type of the file system of the root, as Linux shows it. Without it: "rootfs", the type of the first initramfs, which df leaves
        out when no other line has "/" (coreutils df/skip-rootfs). */
     const char *fst = "rootfs"; { uint64_t sf[15];
       if (fr_rootlen && sc(43, (long)fr_root, (long)sf, 0, 0, 0, 0) == 0) { uint64_t ty = sf[0];
@@ -1648,7 +1648,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
 }
 /* The root override. The real root may open, write and change any file; the app may not when the owner bits say no (dpkg puts
    files with mode 0444; a postinst then overwrites one with cp). A call of the fake root that gets EACCES on a file of the app
-   runs again with the owner bits that it needs, and the mode goes back after it. Was: EACCES ("cp: cannot create regular file"). */
+   runs again with the owner bits that it needs, and the mode goes back after it. Without it: EACCES ("cp: cannot create regular file"). */
 static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *old) {
   struct { uint64_t dev, ino; uint32_t mode, nlink, uid, gid; char rest[96]; } st;
   if (sc(79, dfd, (long)p, (long)&st, follow ? 0 : 0x100, 0, 0) < 0) return 0;
@@ -1660,7 +1660,7 @@ static int lend(long dfd, const char *p, int follow, uint32_t bits, uint32_t *ol
 static int lend_dir(long dfd, const char *p, char *b, uint32_t bits, uint32_t *old) {
   size_t n = slen(p), k = n; while (k && p[k - 1] == '/') k--; while (k && p[k - 1] != '/') k--;
   /* A name with no folder: the folder of dfd or the working folder by its /proc link. A lookup of "." in it needs x on it.
-     Was: "."; an unlinkat(dirfd, name) of root in a folder with no x got EACCES (LTP tst_rmdir). */
+     Without it: "."; an unlinkat(dirfd, name) of root in a folder with no x got EACCES (LTP tst_rmdir). */
   if (!k) { if (dfd == AT_FDCWD) mcopy(b, "/proc/self/cwd", 15); else fdlink(b, dfd); }
   else { if (k > PATHMAX - 1) return 0; mcopy(b, p, k); b[k] = 0; }
   return lend(dfd, b, 1, bits, old);
@@ -1687,7 +1687,7 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
     d1 = r[0]; p1 = (const char *)r[1]; l1 = lend(d1, p1, !(f & 0100000), bits, &o1); kind1 = 1;
     if (!l1 && (f & 0100)) { kind1 = 0; l1 = lend_parent(d1, p1, b1, &o1); }
     /* A name in a folder with no x (opendir of mydir1/mydir2 after chmod 0 mydir1, the cleanup of Python regrtest): x on the
-       folder, then the bits on the file (a copy of the name in b2). The file goes back first, then the folder. Was: EACCES. */
+       folder, then the bits on the file (a copy of the name in b2). The file goes back first, then the folder. Without it: EACCES. */
     else if (!l1 && (l1 = lend_dir(d1, p1, b1, 0100, &o1))) {
       kind1 = 0; size_t k = slen(p1);
       if (k < PATHMAX) { mcopy(b2, p1, k + 1); d2 = d1; p2 = b2; l2 = lend(d2, b2, !(f & 0100000), bits, &o2); }
@@ -1717,7 +1717,7 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
    FR_DAC=1 (the app sets it for a system whose unpack kept the modes: an old unpack made each file 0600) and a fake
    user (euid not 0), fastroot checks the mode bits as Linux does: the owner and group from the stored owner (user.fr.owner,
    else root), the fake ids and groups, x on each folder of the path, w and x on the folder for a new or removed name, the
-   sticky bit, and the owner for chmod, chown and utimes. Root does not come here. Was: nobody could write to /etc. */
+   sticky bit, and the owner for chmod, chown and utimes. Root does not come here. Without it: nobody could write to /etc. */
 static int in_groups(uint32_t g) { if (g == fid[1][1]) return 1; for (int i = 0; i < nfgrp; i++) if (fgrp[i] == g) return 1; return 0; }
 /* 1: a file of the app, with its fake owner in u, g; 0: not a file of the app (the kernel decides); < 0: the stat error. */
 static long fowner(long dfd, const char *p, int follow, uint32_t *u, uint32_t *g, uint32_t *mode, char *buf) {
@@ -1726,7 +1726,7 @@ static long fowner(long dfd, const char *p, int follow, uint32_t *u, uint32_t *g
   *mode = st.mode;
   if (st.uid != (uint32_t)fr_uid) return 0;
   uint32_t t = st.mode & 0170000;
-  if (t == 0120000) { /* a link (not followed): its owner from the store (sym_set), else root. Was: the kernel decided (LTP lchown02) */
+  if (t == 0120000) { /* a link (not followed): its owner from the store (sym_set), else root. Without it: the kernel decided (LTP lchown02) */
     uint32_t a = 0, b = 0; long m = mark();
     if (m >= 0 && st.gid == (uint32_t)m) sym_get(st.ino, &a, &b, buf);
     *u = a; *g = b; return 1;
@@ -1760,10 +1760,10 @@ static const char *absp(long dfd, const char *p, char *b) {
 static char walk_ok[PATHMAX]; static volatile long walk_ok_len;
 static void walk_forget(void) { walk_ok_len = 0; }
 /* x on each folder of the path inside the root, the root itself too. Not the last name. The store /.l2s (mode 0700) is not a folder of
-   the path: a hard link is a second name on Linux. Was: a fake user could not run a program with a hard link (uutils id: su nobody
+   the path: a hard link is a second name on Linux. Without it: a fake user could not run a program with a hard link (uutils id: su nobody
    -c id said "Permission denied" on a fresh install). */
 /* [from]: the length of the folder that a relative path starts from (0: an absolute path). As on Linux, a relative path needs x on that
-   folder and on the folders after it, not on the folders above it. Was: each folder from the root (a fake user in a folder under /root,
+   folder and on the folders after it, not on the folders above it. Without it: each folder from the root (a fake user in a folder under /root,
    mode 0700, that root gave it with chdir before setuid, could open no file there: coreutils tests with chroot --user). */
 static size_t rel_from(const char *a, const char *p) { return a == p || p[0] == '/' ? 0 : slen(a) - slen(p) - 1; }
 static long walk(const char *a, size_t from, char *t, char *buf) {
@@ -1883,7 +1883,7 @@ static long dac_chown(long dfd, const char *p, int follow, uint32_t nu, uint32_t
   walk_forget();
   if (!fid[0][1] || !fr_dac) return 0;
   char b[PATHMAX]; uint32_t u = 0, g = 0, mode = 0; long q;
-  /* A file that is not of the app (/dev/null, a file of the phone): only root changes its owner. Was: 0, because do_chown gives 0 for
+  /* A file that is not of the app (/dev/null, a file of the phone): only root changes its owner. Without it: 0, because do_chown gives 0 for
      a device with no xattr (LTP fchownat03). */
   int chg = nu != 0xffffffff || ng != 0xffffffff;
   if (!p) { kst st; if (sc(80, dfd, (long)&st, 0, 0, 0, 0) < 0) return 0; if (st.uid != (uint32_t)fr_uid) return chg ? -1 : 0; long m = mark(); if (m < 0 || st.gid == (uint32_t)m) owner_get(dfd, 0, 1, &u, &g, b); q = 1; }
@@ -1904,14 +1904,14 @@ static long dac_chown(long dfd, const char *p, int follow, uint32_t nu, uint32_t
 static long fake_access(long dfd, const char *p, long mode, long flags) {
   char b1[PATHMAX], b2[PATHMAX], b3[PATHMAX];
   uint32_t id = (flags & 0x200) ? fid[0][1] : fid[0][0];
-  if (p && !p[0] && (flags & 0x1000)) { /* AT_EMPTY_PATH: the file of the fd, by its real path, with no follow. Was: fstatat with no
+  if (p && !p[0] && (flags & 0x1000)) { /* AT_EMPTY_PATH: the file of the fd, by its real path, with no follow. Without it: fstatat with no
                                            AT_EMPTY_PATH gave ENOENT (systemd-analyze verify: "Command ... is not executable"; git t7900) */
     char ln[32]; fdlink(ln, dfd); long k = sc(78, AT_FDCWD, (long)ln, (long)b1, PATHMAX - 1, 0, 0);
     if (k > 0 && b1[0] == '/') { b1[k] = 0; p = b1; dfd = AT_FDCWD; flags |= 0x100; }
   }
   kst st; long n = sc(79, dfd, (long)p, (long)&st, (flags & 0x100) ? 0x100 : 0, 0, 0), res;
   /* Root and a name in a folder with no x: x on the folder for a moment (the root override; b2 is free, root needs no walk).
-     Was: EACCES (LTP access01). */
+     Without it: EACCES (LTP access01). */
   uint32_t lo = 0; int lent = 0;
   if (n == -13 && !id && p[0] && (lent = lend_dir(dfd, p, b2, 0100, &lo))) n = sc(79, dfd, (long)p, (long)&st, (flags & 0x100) ? 0x100 : 0, 0, 0);
   if (n < 0) { res = n; goto out; }
@@ -2188,7 +2188,7 @@ static void prot_exec(unsigned long a, unsigned long len, char *buf) {
 }
 static int hook(long *r, char *scr);
 /* The SIGSYS action of the program (kernel layout: handler, flags, restorer, mask). The handler of fastroot stays installed: rt_sigaction
-   keeps the action of the program here, and fr_sys_chain calls it. Was: the action of the program was dropped (Chromium and Firefox sandboxes
+   keeps the action of the program here, and fr_sys_chain calls it. Without it: the action of the program was dropped (Chromium and Firefox sandboxes
    answer their own filter in a SIGSYS handler). */
 static unsigned long prog_sys[4];
 extern char fr_common[], fr_common_end[], fr_svc_hooked[]; /* stub.S */
@@ -2294,7 +2294,7 @@ static long sysvipc_kind(const long *r) {
   if (!r[1] || !pre((const char *)r[1], "/proc/sysvipc/")) return -1;
   const char *k = (const char *)r[1] + 14; return streq(k, "shm") ? 0 : streq(k, "sem") ? 1 : streq(k, "msg") ? 2 : -1;
 }
-/* A path pointer that the program cannot read gives EFAULT, as the kernel does. Was: the hook read it and the program died with SIGSEGV
+/* A path pointer that the program cannot read gives EFAULT, as the kernel does. Without it: the hook read it and the program died with SIGSEGV
    (LTP: 14 tests with tst_get_bad_addr, a PROT_NONE page). rt_sigprocmask with a bad "how" reads 8 bytes of the set and changes
    nothing: EFAULT when the page cannot be read, else EINVAL. The 8 bytes are aligned, so they never cross into the next page. A page
    that was readable goes into a small cache: a path on the stack or the heap costs no call the next time. */
@@ -2349,7 +2349,7 @@ static int hook(long *r, char *scr) {
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
   /* AT_FDCWD (-100) can come as a 32-bit value (0xffffff9c): cp -a and others pass the dirfd as an unsigned int. The code compares with the long
      -100 in many places (resolve did, the owner code did not: "cp -a" of a folder said "failed to preserve ownership: No such file"). One place
-     makes the dirfd of the path calls a long again. Was: only resolve did it. */
+     makes the dirfd of the path calls a long again. Without it: only resolve did it. */
   switch (nr) {
   case 33: case 34: case 35: case 48: case 53: case 54: case 56: case 78: case 79: case 88: case 281: case 291: case 437: case 439: case 452:
     if ((r[0] & 0xffffffff) == 0xffffff9c) r[0] = -100;
@@ -2386,7 +2386,7 @@ static int hook(long *r, char *scr) {
     r[0] = fr_sysv(nr, r); return 1;                             /* SysV IPC: no kernel support in Android (sysv.c) */
   case 51: {                                                    /* chroot: a new root for this process and its programs */
     /* The app filter kills chroot. fastroot changes FR_ROOT and FR_LIBPATH: paths, the loader and the libraries of an execve
-       come from the new root. Binds stay. Was: ENOSYS (debootstrap, arch-chroot, chroot of a build tree). */
+       come from the new root. Binds stay. Without it: ENOSYS (debootstrap, arch-chroot, chroot of a build tree). */
     if (fid[0][1]) { r[0] = -1; return 1; }
     if (!r[0]) { r[0] = -14; return 1; }
     TR(0, AT_FDCWD, 1, out);
@@ -2437,10 +2437,10 @@ static int hook(long *r, char *scr) {
     nfgrp = (int)n; r[0] = 0; return 1;
   }
   /* The id rules of the kernel (kernel/sys.c): the fake CAP_SETUID and CAP_SETGID belong to a process with the effective uid 0 (that is the
-     only fake capability fastroot has). A process without it may only set an id to one of its three. Was: any id, always; a program that
+     only fake capability fastroot has). A process without it may only set an id to one of its three. Without it: any id, always; a program that
      dropped root (sshd, tor, apt) could get it back. */
   /* Calls that only a real root may make. A root in a container gets 0 for them (proot does the same): debootstrap, arch-chroot and
-     hostname scripts go on. The change has no effect. A user other than root gets EPERM. Was: ENOSYS. */
+     hostname scripts go on. The change has no effect. A user other than root gets EPERM. Without it: ENOSYS. */
   case 39: case 40: case 161: case 162: r[0] = fid[0][1] == 0 ? 0 : -1; return 1; /* umount2 mount sethostname setdomainname */
   case 151: case 152: {                                         /* setfsuid setfsgid: the answer is the old id */
     static uint32_t fsid[2] = {0xffffffff, 0xffffffff};
@@ -2478,7 +2478,7 @@ static int hook(long *r, char *scr) {
   case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
     if ((int)r[4] & ~(0x100 | 0x1000)) { r[0] = -22; return 1; } /* EINVAL, as the kernel (LTP fchownat03) */
     if (r[1] && !((const char *)r[1])[0] && (r[4] & 0x1000)) { /* AT_EMPTY_PATH */
-      /* An O_PATH fd has no fsetxattr and no fchmod (EBADF): its name in /proc/self/fd leads to the file. Was: EBADF; Linux changes the owner. */
+      /* An O_PATH fd has no fsetxattr and no fchmod (EBADF): its name in /proc/self/fd leads to the file. Without it: EBADF; Linux changes the owner. */
       if (sc(25, r[0], 3, 0, 0, 0, 0) & 0x200000) { /* fcntl F_GETFL: O_PATH */
         fdlink(out, r[0]);
         kst ls; int lk = sc(80, r[0], (long)&ls, 0, 0, 0, 0) == 0 && (ls.mode & 0170000) == 0120000; /* an O_PATH fd of a link: the link */
@@ -2611,14 +2611,14 @@ static int hook(long *r, char *scr) {
       r[0] = sc(56, AT_FDCWD, r[1], r[2], r[3], 0, 0); return 1;
     }
     const char *vp56 = (const char *)r[1];
-    /* O_CREAT|O_EXCL does not follow a last symbolic link: EEXIST from the kernel. Was: the walk followed it and made the target
+    /* O_CREAT|O_EXCL does not follow a last symbolic link: EEXIST from the kernel. Without it: the walk followed it and made the target
        (git apply --reject wrote through a .rej link: t4115). */
     TR(1, r[0], !(r[2] & 0x8000) && (r[2] & 0300) != 0300, out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
-    if (fid[0][1] && fr_dac && (r[2] & 01000000) && r[1]) { /* O_NOATIME: only the owner (Linux). Was: 0 for a fake user (LTP open02) */
+    if (fid[0][1] && fr_dac && (r[2] & 01000000) && r[1]) { /* O_NOATIME: only the owner (Linux). Without it: 0 for a fake user (LTP open02) */
       uint32_t u, g, md; if (fowner(r[0], (const char *)r[1], !(r[2] & 0100000), &u, &g, &md, rest) > 0 && u != fid[0][1]) { r[0] = -1; return 1; }
     }
-    if (ts56 && !(r[2] & 040000)) { /* "name/" before the open: the translation drops the slash. Was: O_CREAT made a file "name" and
+    if (ts56 && !(r[2] & 040000)) { /* "name/" before the open: the translation drops the slash. Without it: O_CREAT made a file "name" and
                                       O_TRUNC emptied a file, then the open gave ENOTDIR (Python shutil.copyfile to "nodir/"). */
       uint64_t fs[16]; long n = sc(79, r[0], r[1], (long)fs, 0, 0, 0);
       if (n == -20 || (n == 0 && (((uint32_t *)fs)[4] & 0170000) != 0040000)) { r[0] = -20; return 1; } /* ENOTDIR */
@@ -2646,12 +2646,12 @@ static int hook(long *r, char *scr) {
   case 437:                                                     /* openat2 */
     /* A resolve flag (RESOLVE_BENEATH, RESOLVE_IN_ROOT, ...) keeps the path inside the folder of the dirfd, a host folder already.
        A translated path is absolute and fails (GNU tar 1.35: "Cannot open: Invalid cross-device link"). So the path stays as it is.
-       Was: ENOSYS; tar has no fallback for it. */
-    if (((uint64_t *)r[2])[2] & 0x18) break; /* BENEATH, IN_ROOT: the path is relative to a folder of the host. The others (NO_SYMLINKS, NO_MAGICLINKS, NO_XDEV, CACHED): translate. Was: no resolve flag got a translation. */
+       Without it: ENOSYS; tar has no fallback for it. */
+    if (((uint64_t *)r[2])[2] & 0x18) break; /* BENEATH, IN_ROOT: the path is relative to a folder of the host. The others (NO_SYMLINKS, NO_MAGICLINKS, NO_XDEV, CACHED): translate. Without it: no resolve flag got a translation. */
     TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
   case 79: case 291: case 48: case 439:
     if ((e = sysvipc_kind(r)) >= 0) { /* stat and access of a /proc/sysvipc file: a stat of the made file, mode 0444 (uutils cat stats first).
-                                         Was: ENOENT. */
+                                         Without it: ENOENT. */
       if (nr == 48 || nr == 439) { r[0] = (r[2] & 1) ? -13 : 0; return 1; }
       long fd = fr_sysv_proc((int)e, 0x80000);
       if (fd < 0) { r[0] = fd; return 1; }
@@ -2690,7 +2690,7 @@ static int hook(long *r, char *scr) {
     r[0] = n; return 1;
   }
   access_: {                                                    /* faccessat faccessat2: for the fake ids (fake_access) */
-    /* A bad mode or flag gives EINVAL before the path, as the kernel does (do_faccessat). Was: EACCES or 0 (LTP access04, faccessat202). */
+    /* A bad mode or flag gives EINVAL before the path, as the kernel does (do_faccessat). Without it: EACCES or 0 (LTP access04, faccessat202). */
     if (((int)r[2] & ~7) || (nr == 439 && ((int)r[3] & ~(0x100 | 0x200 | 0x1000)))) { r[0] = -22; return 1; }
     TR(1, r[0], nr == 48 || !(r[3] & 0x100), out);
     if (!r[1]) return 0;
@@ -2699,7 +2699,7 @@ static int hook(long *r, char *scr) {
     r[0] = n; return 1;
   }
   case 35: {                                                    /* unlinkat: the link goes, not the file */
-    if ((r[2] & 0x200) && r[1]) { /* rmdir of "." or "x/.": EINVAL, as the kernel; the translation drops the ".". Was: ENOTEMPTY (LTP rmdir02) */
+    if ((r[2] & 0x200) && r[1]) { /* rmdir of "." or "x/.": EINVAL, as the kernel; the translation drops the ".". Without it: ENOTEMPTY (LTP rmdir02) */
       const char *q = (const char *)r[1]; size_t k = slen(q); while (k > 1 && q[k - 1] == '/') k--;
       if (k && q[k - 1] == '.' && (k == 1 || q[k - 2] == '/')) { r[0] = -22; return 1; }
     }
@@ -2751,7 +2751,7 @@ static int hook(long *r, char *scr) {
     long n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
     /* Another process that links the same file moves it to the store: for a moment the old name does not exist (ENOENT), and its
        count is not set yet. The move holds the store lock, so ENOENT asks again under that lock. uv and pnpm link one cache file
-       from many workers. Was: 5 waits of 0.1 ms; 8 parallel ln lost 1 link in 40 rounds (ENOENT). */
+       from many workers. Without it: 5 waits of 0.1 ms; 8 parallel ln lost 1 link in 40 rounds (ENOENT). */
     if (n == -2 || n == -13 || n == -1) {
       long lk = l2s_lock();
       if (n == -2) n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
@@ -2766,7 +2766,7 @@ static int hook(long *r, char *scr) {
     TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     /* A name that this rename replaces can be a link of --link2symlink: its hidden file loses one name. Linux lowers the count of the
-       replaced inode. Was: the count stayed, and the old data stayed in /.l2s with no name (dpkg replaces each file this way). The
+       replaced inode. Without it: the count stayed, and the old data stayed in /.l2s with no name (dpkg replaces each file this way). The
        path of the hidden file waits in [lnk]: nothing between here and l2s_count writes to it. */
     int hid = 0;
     if (r[1] && r[3] && !(nr == 276 && (r[4] & 2))) { /* not RENAME_EXCHANGE */
@@ -2802,7 +2802,7 @@ static int hook(long *r, char *scr) {
   case 43: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
   case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); break; /* lsetxattr lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
-  /* Path calls of newer kernels; glibc 2.42 uses none of them yet. Was: not translated. */
+  /* Path calls of newer kernels; glibc 2.42 uses none of them yet. Without it: not translated. */
   case 263: TR(4, r[3], !(r[1] & 0x4), out); break;              /* fanotify_mark: FAN_MARK_DONT_FOLLOW */
   case 264: TR(1, r[0], !!(r[4] & 0x400), out); break;           /* name_to_handle_at: AT_SYMLINK_FOLLOW */
   case 428: TR(1, r[0], !(r[2] & 0x100), out); break;            /* open_tree */
@@ -2933,7 +2933,7 @@ static int hook(long *r, char *scr) {
       r[0] = sv[0]; return 1;
     }
     if ((r[0] & 0xffffffff) == 16) { /* another netlink protocol: SELinux says EACCES. libaudit (groupadd, useradd, su) goes on
-                                        only for EPROTONOSUPPORT, as on a kernel without it (proot gives that). Was: "Cannot open audit interface". */
+                                        only for EPROTONOSUPPORT, as on a kernel without it (proot gives that). Without it: "Cannot open audit interface". */
       long n = sc(198, r[0], r[1], r[2], 0, 0, 0); r[0] = n == -13 ? -93 : n; return 1;
     }
     return 0;
@@ -2985,7 +2985,7 @@ static int hook(long *r, char *scr) {
     r[0] = n; return 1;
   }
   case 281: {                                                   /* execveat(dfd, path, argv, envp, flags): as execve of one path */
-    /* Was: not hooked. The kernel ran the ELF itself and did not find its loader (ENOENT); glibc fexecve has no fallback. */
+    /* Without it: not hooked. The kernel ran the ELF itself and did not find its loader (ENOENT); glibc fexecve has no fallback. */
     const char *p = (const char *)r[1]; char vb[PATHMAX], *v = vb; /* do_execve uses all four scratch buffers */
     if (!p) { r[0] = -14; return 1; }
     if (!p[0] && (r[4] & 0x1000)) fdlink(v, r[0]);                /* AT_EMPTY_PATH: the fd is the program */

@@ -3,7 +3,7 @@
 // One stub for each patched site. The site becomes "b stub". The stub puts x16, x17 and x30 in a frame of 32 bytes on the stack,
 // calls fr_common through a veneer (which uses x17), takes the three back and returns to the site + 4 with a direct branch.
 // A patched site changes only x0, as a real svc does: compilers (LLVM: Bun) keep values in x16 and x17 across a syscall.
-// Was: the stub kept the return address in x16 and used no stack; Claude Code then read no file above 256 KB.
+// Without it: the stub kept the return address in x16 and used no stack; Claude Code then read no file above 256 KB.
 // clone and clone3 can start the child on a new stack, where the frame is not: fr_common drops the frame before the svc and
 // returns to the second tail of the stub, which takes x30 from x16 (x16 and x17 stay changed for these two calls only).
 //
