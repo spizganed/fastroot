@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# fastroot for Termux in one line (after the public release):
+# fastroot for Termux in one line:
 #   curl -fsSL https://raw.githubusercontent.com/spizganed/fastroot/main/termux/install.sh | sh
 # It puts libfastroot.so and fastroot-launch in $PREFIX/lib/fastroot and fastroot-proot in $PREFIX/bin, and sets
 # PD_PROOT_BIN in the shell start files: proot-distro then runs fastroot in place of proot. proot stays installed.
