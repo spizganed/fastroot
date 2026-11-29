@@ -57,8 +57,6 @@ How to read it:
 - **Firefox needs two settings.** Android's SELinux denies reopening a memfd through `/proc/self/fd`, so Firefox 157 and later crash their
   content processes with "Shared memory PlatformHandle is not safe to map" (proot and fastroot alike). With `MOZ_SHM_NO_SEALS=1` and the
   `MOZ_DISABLE_*_SANDBOX` variables, the headless screenshot works: proot 3.6 s, fastroot 1.6 s. The benchmark sets them; the desktop does too.
-- `c-lua`, `c-sqlite` and all other build tasks failed under fastroot before `6539f6d`: `cp -a folder/.` printed an error
-  (the xattr calls of the `l` family were not hooked). The benchmark found it.
 
 ## Borrowed tests
 
