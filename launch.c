@@ -126,6 +126,18 @@ static void map_elf(long fd, int patch, int static_ok, Img *im) {
       if (top > pg && (u64)sc(222, pg, top - pg, prot | PROT_W, 0x32 /* PRIVATE|FIXED|ANON */, -1, 0) != pg) die("launch: bss failed\n");
     }
   }
+  /* The gaps between the segments go back, as the kernel leaves them. The stub areas can then go there. Without it the span keeps them
+     reserved: agy (182 MB of text, 117 MB of data above it) found no free place in reach of the top of its text, and 133 sites made native
+     path calls ("mkdir /root: read-only file system"). The ELF spec puts PT_LOAD in vaddr order. */
+  if (eh->type == 3) {
+    u64 prev = 0;
+    for (int i = 0; i < eh->phnum; i++) {
+      if (ph[i].type != 1) continue;
+      u64 a = base + (ph[i].vaddr & ~(PAGE - 1)), b = base + ((ph[i].vaddr + ph[i].memsz + PAGE - 1) & ~(PAGE - 1));
+      if (prev && a > prev) sc(215, prev, a - prev, 0, 0, 0, 0);
+      if (b > prev) prev = b;
+    }
+  }
   /* All segments are mapped: the stubs go next to the text, not over a segment. A text with the w flag is not patched (B35: a copy
      would lose the writes). The site cache of fr_patch_map knows the file. */
   int sites = 0;
