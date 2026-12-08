@@ -250,9 +250,15 @@ static void cache_save(struct dl_phdr_info *info, uint32_t **sites, int n, const
   memcpy(dir + dl, "/fastroot", sizeof "/fastroot");
   raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
   char tmp[420]; size_t pl = strlen(path);
-  memcpy(tmp, path, pl); tmp[pl] = '.'; tmp[pl + 1] = 't'; tmp[pl + 2] = 0;
-  long fd = raw_sc(56, -100, (long)tmp, 0101 | 0200 | 01000 /* O_WRONLY|O_CREAT|O_EXCL|O_TRUNC */, 0644, 0, 0);
-  if (fd < 0) { raw_sc(35, -100, (long)tmp, 0, 0, 0, 0); return; }
+  /* The temp file has the pid in its name: two starts of one binary on a cold cache do not touch each other's file. Both write the same
+     content, so the last renameat wins. */
+  memcpy(tmp, path, pl); tmp[pl] = '.'; tmp[pl + 1] = 't'; tmp[pl + 2] = '.';
+  { char dg[12]; int dn = 0; unsigned long pid = (unsigned long)raw_sc(172, 0, 0, 0, 0, 0, 0); /* getpid */
+    do { dg[dn++] = (char)('0' + pid % 10); pid /= 10; } while (pid);
+    size_t k = pl + 3; while (dn) tmp[k++] = dg[--dn];
+    tmp[k] = 0; }
+  long fd = raw_sc(56, -100, (long)tmp, 0101 | 01000 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644, 0, 0);
+  if (fd < 0) return;
   size_t total = 8 + 4 * (size_t)n;
   long w = raw_sc(64, fd, (long)buf, total, 0, 0, 0);
   raw_sc(57, fd, 0, 0, 0, 0, 0);

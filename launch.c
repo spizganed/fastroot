@@ -41,7 +41,9 @@ static void on_sys(int sig, char *si, char *uc) {
   if (fr_sys_chain(sig, si, uc)) return;
   if (dbg_on) {
     char m[40] = "launch: ENOSYS for syscall "; u64 k = 27; int v = *(int *)(si + 24); char d[12]; int dn = 0;
-    do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
+    unsigned int uv = v < 0 ? 0u - (unsigned int)v : (unsigned int)v;
+    if (v < 0) m[k++] = '-';
+    do { d[dn++] = (char)('0' + uv % 10); uv /= 10; } while (uv);
     while (dn) m[k++] = d[--dn];
     m[k++] = '\n';
     sc(64, 2, (long)m, k, 0, 0, 0);
