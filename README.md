@@ -1,6 +1,6 @@
 # fastroot
 
-Lives in [github.com/spizganed/mtty](https://github.com/spizganed/mtty) under `tools/fastroot/`. The standalone repo is a read-only mirror; open issues and PRs at spizganed/mtty.
+Lives in [github.com/spizganed/mtty](https://github.com/spizganed/mtty) under `packages/fastroot/`. The standalone repo is a read-only mirror; open issues and PRs at spizganed/mtty.
 
 **A fast proot for Android phones. It needs no root.**
 
@@ -44,7 +44,7 @@ PD_PROOT_BIN=$PREFIX/bin/fastroot-proot proot-distro login ubuntu
 ## Use it in mtty
 
 The [mtty](https://github.com/spizganed/mtty) app uses fastroot as its only engine for the Linux system.
-The app keeps fastroot in `tools/fastroot`.
+The app keeps fastroot in `packages/fastroot`.
 
 ## How it works
 
