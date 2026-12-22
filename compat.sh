@@ -72,6 +72,53 @@ check hardlink-move-rmdir - 'rm -rf hq ho; mkdir -p hq/d ho/d; echo a > hq/d/t; 
 check hardlink-move-deeper - 'rm -rf hd hs; mkdir -p hd/o hs; echo a > hd/o/f; ln hd/o/f hd/o/g; mv hd hs/; cat hs/hd/o/f hs/hd/o/g | tr -d "\\n"; echo; stat -c %h hs/hd/o/f; rm hs/hd/o/g; stat -c %h hs/hd/o/f' '^aa 2 1'
 check hardlink-ro - 'rm -f ro1 ro2; echo a > ro1; chmod 444 ro1; ln ro1 ro2; stat -c %h ro1; rm ro2; stat -c "%h %a" ro1' '^2 1 444'
 check hardlink-parallel - 'for r in 1 2 3 4 5 6 7 8 9 10; do rm -f pa pb*; echo a > pa; for i in 1 2 3 4 5 6 7 8; do ln pa pb$i 2>>lerr & done; wait; done; ls pb* | wc -l; stat -c %h pa; cat lerr | wc -l' '^8 9 0'
+# A signal that ends the wait for the count lock (no SA_RESTART). Without it: the count went on with no lock, came out too low, and the
+# file was deleted while names were left (data loss).
+check hardlink-lock-signal gcc 'cat > hls.c <<EOF
+#include <stdio.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+static void h(int s) { (void)s; }
+int main(void) {
+  close(open("hla", O_CREAT | O_WRONLY, 0644)); link("hla", "hlk");
+  for (int p = 0; p < 6; p++) if (!fork()) {
+    struct sigaction s = {.sa_handler = h}; sigaction(SIGALRM, &s, 0);
+    struct itimerval t = {{0, 700}, {0, 700 + p * 37}}; setitimer(ITIMER_REAL, &t, 0);
+    char w[8]; sprintf(w, "hlw%d", p);
+    for (int i = 0; i < 1000; i++) { link("hla", w); unlink(w); }
+    _exit(0);
+  }
+  while (wait(0) > 0) ;
+  struct stat a, b; int x = stat("hla", &a), y = stat("hlk", &b);
+  printf("%d %d %d\n", x, y, x ? 0 : (int)a.st_nlink);
+}
+EOF
+rm -f hla hlk hlw?; gcc -w -o hls hls.c && ./hls' '^0 0 2'
+# A rename of a hard link over a hard link, with a reader. Without it: about 1 open of 4 got ENOENT.
+check hardlink-rename-reader gcc 'cat > hrr.c <<EOF
+#include <stdio.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+static void mk(void) { unlink("hrt/f"); close(open("hrt/f", O_CREAT | O_WRONLY, 0644)); link("hrt/f", "hrt/g"); rename("hrt/g", "hrd"); }
+int main(void) {
+  mkdir("hrt", 0755); mk();
+  pid_t p = fork(); if (!p) for (;;) mk();
+  long bad = 0, n = 0; struct stat st; time_t e = time(0) + 3;
+  while (time(0) < e) { int fd = open("hrd", O_RDONLY); if (fd < 0) bad++; else close(fd); if (stat("hrd", &st)) bad++; n++; }
+  kill(p, SIGKILL); wait(0); printf("%ld %s\n", bad, n > 100 ? "many" : "few");
+}
+EOF
+gcc -w -o hrr hrr.c && ./hrr' '^0 many'
+# A program with a hard link runs after its folder moved to another depth. Without it: "required file not found".
+check hardlink-exec-moved - 'rm -rf xq xd; mkdir -p xq xd/e; printf "#!/bin/sh\necho script\n" > xq/s; chmod +x xq/s; ln xq/s xq/s2; cp "$(command -v gzip)" xq/g; ln xq/g xq/g2; mv xq xd/e/; ./xd/e/xq/s2 | tr "\n" " "; echo a | "$W/xd/e/xq/g2" | gzip -d' '^script a'
 check groups-root python3 'python3 -c "
 import os, subprocess
 a = os.getgroups(); os.setgid(65534); b = os.getgroups(); os.setgroups([])
@@ -354,6 +401,83 @@ int main(void) {
 }
 EOF
 cc -O1 regs.c -o regs && ./regs' 'regs-ok'
+# The hook stacks of a thread. spin: calls that signal handlers with hooked calls interrupt, 2 signals (Without it: SIGSEGV within a second, the stub
+# gave the stack back while it was still on it). jump: siglongjmp out of a blocked call (Without it: a hang after 3 jumps). dead: threads that end
+# inside the hook (Without it: the next owners of their stacks started at a wrong depth and hung).
+cat > hst.c <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+static int sv[2]; static ino_t want; static volatile long bad; static volatile int in, done; static sigjmp_buf jb;
+static void chk(void) { struct stat s; int e = errno; if (stat("/etc/passwd", &s) || s.st_ino != want) bad++; errno = e; }
+static void on(int s) { (void)s; chk(); }
+static void jump(int s) { (void)s; siglongjmp(jb, 1); }
+static void quit(int s) { (void)s; pthread_exit(0); }
+static void act(int s, void (*h)(int)) { struct sigaction a = {.sa_handler = h}; sigaction(s, &a, 0); }
+static int eintr(void) { char b; ssize_t r = recv(sv[0], &b, 1, 0); return r < 0 && errno == EINTR; }
+static void *wt(void *a) { (void)a; in = 1; done = eintr() ? 1 : 2; return 0; }
+int main(int c, char **v) {
+  struct stat s; (void)c; stat("/etc/passwd", &s); want = s.st_ino; socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+  if (v[1][0] == 's') {
+    act(SIGUSR1, on); act(SIGUSR2, on);
+    for (int i = 0; i < 2; i++) {
+      struct sigevent e = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = i ? SIGUSR2 : SIGUSR1}; timer_t t;
+      struct itimerspec p = {{0, 200000 + i * 70000}, {0, 200000}}; timer_create(CLOCK_MONOTONIC, &e, &t); timer_settime(t, 0, &p, 0);
+    }
+    for (time_t e = time(0) + 4; time(0) < e;) chk();
+    printf("bad %ld\n", bad);
+  } else if (v[1][0] == 'j') {
+    act(SIGALRM, jump);
+    for (volatile int i = 0; i < 20; i++) if (!sigsetjmp(jb, 1)) { ualarm(2000, 0); eintr(); }
+    act(SIGALRM, on); ualarm(5000, 0); printf("eintr %d\n", eintr());
+  } else {
+    int hung = 0; act(SIGUSR2, quit); act(SIGUSR1, on);
+    for (int i = 0; i < 15000; i++) { pthread_t t; in = 0; pthread_create(&t, 0, wt, 0); while (!in) sched_yield(); usleep(30); pthread_kill(t, SIGUSR2); pthread_join(t, 0); }
+    for (int i = 0; i < 20; i++) {
+      pthread_t t; in = done = 0; pthread_create(&t, 0, wt, 0); while (!in) usleep(100);
+      usleep(20000); pthread_kill(t, SIGUSR1); for (int k = 0; k < 200 && !done; k++) usleep(1000);
+      if (done) pthread_join(t, 0); else hung++;
+    }
+    printf("hung %d\n", hung); fflush(stdout); _exit(0);
+  }
+}
+EOF
+check hook-stack-spin gcc 'gcc -w -pthread -o hst hst.c && ./hst spin' '^bad 0'
+check hook-stack-jump gcc 'gcc -w -pthread -o hst hst.c && timeout 5 ./hst jump' '^eintr 1'
+check hook-stack-dead gcc 'gcc -w -pthread -o hst hst.c && timeout 60 ./hst dead' '^hung 0'
+# pthread_cancel wakes a thread that waits in read, recv or recvmsg. Without it: the kernel started the call again, and a join waited for ever.
+check cancel-blocked gcc 'cat > cb.c <<EOF
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/socket.h>
+static int sv[2], clean;
+static void cl(void *a) { clean++; }
+static void *th(void *a) {
+  char b; struct iovec v = {&b, 1}; struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
+  pthread_cleanup_push(cl, 0);
+  if (a == 0) read(sv[0], &b, 1); else if (a == (void *)1) recv(sv[0], &b, 1, 0); else recvmsg(sv[0], &m, 0);
+  pthread_cleanup_pop(0); return 0;
+}
+int main(void) {
+  int ok = 0; socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+  for (long i = 0; i < 3; i++) {
+    pthread_t t; void *r = 0; struct timespec e; pthread_create(&t, 0, th, (void *)i); usleep(50000); pthread_cancel(t);
+    clock_gettime(CLOCK_REALTIME, &e); e.tv_sec += 2; ok += !pthread_timedjoin_np(t, &r, &e) && r == PTHREAD_CANCELED;
+  }
+  printf("%d %d\n", ok, clean); fflush(stdout); _exit(0);
+}
+EOF
+gcc -w -pthread -o cb cb.c && ./cb' '^3 3'
 # The SIGSYS of a seccomp filter of the program goes to the handler of the program (Chromium and Firefox sandboxes), with the
 # arguments of the program (not the path that the hook rewrote). Without it: fastroot dropped that handler and answered ENOSYS.
 check sigsys-chain gcc 'cat > sc.c <<EOF

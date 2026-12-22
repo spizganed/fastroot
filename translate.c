@@ -45,9 +45,9 @@ char fr_switch;
 // Both must not use the same stack: each entry has NLVL stacks, and [depth] says how many are in use. The stub gives [depth] back
 // when the call is done (stub.S). Without it: one stack for each thread; a nested call overwrote the frames of the call it had interrupted.
 #define NSTK 2048
-#define NLVL 4
+#define NLVL 8 /* stub.S has it too (FR_NLVL). Half of them can be dead (drop_dead); the others are for nested signal handlers */
 #define STKSZ (64UL << 10)
-static struct { unsigned long key, top[NLVL]; int depth; } fr_stk[NSTK];
+static struct { unsigned long key, top[NLVL], sp[NLVL]; int depth; } fr_stk[NSTK]; /* sp: the stack of the caller of each level, 0: not known (stub.S clears it: the 8 words below depth) */
 typedef struct { unsigned long sp; int *depth; } stkres;
 static int tid_alive(unsigned long tid);
 /* The entries that own stacks. A new thread that finds no stack in its own entry takes the stacks of an entry whose thread is gone (a
@@ -64,14 +64,37 @@ static void stacks_from_dead(int dst) {
     unsigned long old = __atomic_load_n(&fr_stk[src].key, __ATOMIC_ACQUIRE);
     if (!old || old == RESERVED || !fr_stk[src].top[0] || tid_alive(old - 1)) continue;
     if (!__atomic_compare_exchange_n(&fr_stk[src].key, &old, RESERVED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-    for (int l = 0; l < NLVL; l++) { fr_stk[dst].top[l] = fr_stk[src].top[l]; fr_stk[src].top[l] = 0; }
+    for (int l = 0; l < NLVL; l++) { fr_stk[dst].top[l] = fr_stk[src].top[l]; fr_stk[src].top[l] = fr_stk[src].sp[l] = 0; }
     fr_alloc[a] = dst;                      /* the entry list follows the stacks */
+    /* The dead thread can have left inside the hook (the execve of a vfork child). Without it: the next owner of the entry started at that
+       depth, and after some thousand spawns a call and the signal handler that interrupted it shared the last stack. */
+    __atomic_store_n(&fr_stk[src].depth, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&fr_stk[src].key, 0, __ATOMIC_RELEASE);
     return;
   }
 }
-stkres fr_stack_for(unsigned long unused) {
-  (void)unused;
+/* A siglongjmp out of a hooked call never comes back to the stub, so its level stays taken. drop_dead gives the dead levels back, from the top
+   down to the first live one (a live call can sit over a dead one). [sp]: the stack of the caller now. The caller of a level ran on the stack of the
+   thread, on its sigaltstack, or on a hook stack (a handler with no SA_ONSTACK that interrupted the hook). A level is dead when the thread now runs
+   above that caller on the same stack, or when the thread is back on its own stack and that caller was on another one. A level with no sp is
+   live: a signal came before its call could write it. */
+static int stack_kind(int slot, unsigned long a, unsigned long alt, unsigned long altsz) {
+  for (int l = 0; l < NLVL; l++) if (fr_stk[slot].top[l] - a < STKSZ) return l;
+  return a - alt < altsz ? -1 : -2; /* -2: the stack of the thread */
+}
+static void drop_dead(int slot, unsigned long sp) {
+  struct { unsigned long lo; int flags; unsigned long size; } ss = {0, 0, 0};
+  if (sc(132, 0, (long)&ss, 0, 0, 0, 0)) return; /* sigaltstack */
+  int d = __atomic_load_n(&fr_stk[slot].depth, __ATOMIC_ACQUIRE), now = stack_kind(slot, sp, ss.lo, ss.size);
+  for (; d > 0; d--) {
+    unsigned long o = fr_stk[slot].sp[d - 1];
+    int k = stack_kind(slot, o, ss.lo, ss.size);
+    if (!o || (k == now ? sp < o : now != -2)) break;
+    fr_stk[slot].sp[d - 1] = 0;
+  }
+  __atomic_store_n(&fr_stk[slot].depth, d, __ATOMIC_RELEASE);
+}
+stkres fr_stack_for(unsigned long sp) {
   unsigned long tid = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0), k = tid + 1, h = tid * 2654435761UL;
   int slot = -1, fresh = 0;
   for (int pass = 0; pass < 2 && slot < 0; pass++) {
@@ -97,9 +120,15 @@ stkres fr_stack_for(unsigned long unused) {
   stkres own = {(unsigned long)__builtin_frame_address(0) & ~15UL, 0};
   if (slot < 0) return own;
   if (fresh && !fr_stk[slot].top[0]) stacks_from_dead(slot);
-  /* The depth first, then the stack: a signal that comes while the stack is made takes the next level. */
-  int d = __atomic_fetch_add(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL);
-  if (d >= NLVL) d = NLVL - 1; /* too deep: share the last one (the depth still counts, so the stub gives it back) */
+  /* Only when half of the levels are taken: a call with no nesting pays nothing, and the handlers that interrupt this call still find levels. */
+  if (__atomic_load_n(&fr_stk[slot].depth, __ATOMIC_ACQUIRE) >= NLVL / 2) drop_dead(slot, sp);
+  /* The depth first, then the stack: a signal that comes while the stack is made takes the next level. The sp before the depth and after it: a
+     handler that jumps away between the two leaves a level that drop_dead can judge; one that returns has cleared the sp. */
+  int d = __atomic_load_n(&fr_stk[slot].depth, __ATOMIC_ACQUIRE);
+  if (d < NLVL) __atomic_store_n(&fr_stk[slot].sp[d], sp, __ATOMIC_RELEASE);
+  d = __atomic_fetch_add(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL);
+  if (d >= NLVL) { __atomic_fetch_sub(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL); return own; } /* too deep: never share a stack that is in use */
+  __atomic_store_n(&fr_stk[slot].sp[d], sp, __ATOMIC_RELEASE);
   if (!fr_stk[slot].top[d]) {
     long m = sc(222, 0, STKSZ, 3, 0x22, -1, 0);
     if (m < 0 && m > -4096) { __atomic_fetch_sub(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL); return own; }
@@ -676,6 +705,7 @@ static char *ld_list(const char *list, int spaces, char **pool, char *end, char 
   res[w] = 0; *pool = res + w + 1;
   return res;
 }
+static int is_l2s(const char *p);
 static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   const char *cur = (const char *)r[0];
   if (!cur) return -14; /* EFAULT */
@@ -723,6 +753,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   e[ne] = 0;
   const char *path = 0;
   long ret = -ELOOP_;
+  char hid[sizeof fr_root + 80]; /* the store path of a hard link */
   /* An fd as the program (fexecve): the fd has O_CLOEXEC most times, and the launcher and the loader open the file after the
      exec. The path of the fd is used instead. A memfd has no path: its exec fails (Android does not let the loader open it again). */
   char fdp[PATHMAX];
@@ -734,8 +765,14 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   for (int it = 0; it < 6 && !path; it++) {
     long rc = resolve(AT_FDCWD, cur, 1 | KEEP_L2S, out, rest, lnk);
     if (rc < 0) { ret = rc; break; }
-    const char *real = rc == 1 ? cur : out;
+    const char *real = rc == 1 ? cur : out, *name = real; /* name: for FR_EXE and $ORIGIN */
     long fd = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
+    if (fd == -2) { /* a hard link in a folder that moved to another depth: only l2s_store finds its file, so the launcher gets the path of the file.
+                       Without it: "required file not found". */
+      long n = sc(78, AT_FDCWD, (long)real, (long)lnk, PATHMAX - 1, 0, 0), m = n;
+      if (n > 0) { lnk[n] = 0; m = l2s_store(lnk, n); }
+      if (n > 0 && lnk[0] == '/' && is_l2s(lnk) && m < (long)sizeof hid) { mcopy(hid, lnk, (size_t)m + 1); real = hid; fd = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0); }
+    }
     if (fd < 0) { ret = fd; break; }
     { kst st; uint32_t ou = 0, og = 0;
       /* The kernel (may_open, bprm_execve): no regular file, or no x bit at all, gives EACCES, also to root. Without it: the launcher ran a
@@ -799,7 +836,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         { /* the RUNPATH folders of the program come first, as the loader would search them. Before the resolve below: it overwrites lnk */
           long f3 = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
           if (f3 >= 0) {
-            char *vp = work; long vl = slen(real); if (vl < PATHMAX) { mcopy(vp, real, vl + 1); if (underroot(vp)) strip_root(vp, &vl); vp[vl] = 0; } else vp[0] = 0;
+            char *vp = work; long vl = slen(name); if (vl < PATHMAX) { mcopy(vp, name, vl + 1); if (underroot(vp)) strip_root(vp, &vl); vp[vl] = 0; } else vp[0] = 0;
             char *rpd = work + PATHMAX; size_t rl = runpath_dirs(f3, lnk, n, vp, rpd, 1024, work + PATHMAX + 1024);
             sc(57, f3, 0, 0, 0, 0, 0);
             size_t fl = slen(fr_libpath);
@@ -819,7 +856,7 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
         char *loader = put(&pool, end, lv, slen(lv));
         if (!loader) { ret = -E2BIG_; break; }
         { /* /proc/self/exe shows the file after its symbolic links (Firefox finds its folder with it); a hard link of --link2symlink keeps its name */
-          const char *vp = real;
+          const char *vp = name;
           size_t pl = slen(vp);
           if (vp[0] == '/' && pl < PATHMAX && end - pool > (long)pl + 16) {
             char *ev = pool; mcopy(ev, "FR_EXE=", 7); mcopy(ev + 7, vp, pl + 1);
@@ -865,9 +902,9 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
       char *prog = put(&pool, end, real, slen(real));
       if (!prog) { ret = -E2BIG_; break; }
       { /* /proc/self/exe: the file after its symbolic links (Go finds its GOROOT with it) */
-        size_t pl = slen(real);
+        size_t pl = slen(name);
         if (end - pool > (long)pl + 16) {
-          char *ev = pool; mcopy(ev, "FR_EXE=", 7); mcopy(ev + 7, real, pl + 1);
+          char *ev = pool; mcopy(ev, "FR_EXE=", 7); mcopy(ev + 7, name, pl + 1);
           long vl = pl; strip_root(ev + 7, &vl); ev[7 + vl] = 0;
           pool += 7 + vl + 1;
           e[ne++] = ev; e[ne] = 0;
@@ -930,13 +967,16 @@ static void l2s_set(const char *p, long c) {
   if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
   sc(5, (long)cb, (long)"user.fr.nlink", (long)v, k, 0, 0); /* setxattr */
 }
+/* A signal ends the wait with EINTR: wait again. Without it: the count was read and written with no lock, a count that was too low deleted the
+   hidden file while names were left, and the data was gone. */
+static int lock_ex(long fd) { long e; do e = sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0); while (e == -4); return e == 0; }
 /* Change the link count of the hidden file [p] by [d] while holding flock of that file: parallel ln and rm (npm, uv, dpkg) lose no update.
    d > 0: add, only when a count is kept. d < 0: subtract; the last name removes the file. */
 static void l2s_count(const char *p, long d) {
   char t, cb[512]; const char *cp = p; /* a hidden symbolic link: the file "<p>.n" holds the count and the lock */
   if (sc(78, AT_FDCWD, (long)p, (long)&t, 1, 0, 0) > 0 && l2s_cpath(p, cb, sizeof cb)) cp = cb;
   long fd = sc(56, AT_FDCWD, (long)cp, 0x80000 /* O_RDONLY|O_CLOEXEC */, 0, 0, 0);
-  if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0); /* no lock when the file cannot be opened: as before */
+  if ((fd < 0 || !lock_ex(fd)) && d < 0) { if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0); return; } /* no lock: never delete. A count that is too high only leaves a file in the store */
   char v[2]; long c = l2s_get(p);
   if (c >= 1 && sc(8, (long)cp, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
     if (d > 0) l2s_set(p, c + d); /* also from 1: ln a b; rm b; ln a c. Without it: the count stayed 1, and rm c deleted the file (LTP linkat01) */
@@ -983,7 +1023,7 @@ static long l2s_lock(void) {
   char p[sizeof fr_root + 8]; mcopy(p, fr_root, fr_rootlen); mcopy(p + fr_rootlen, "/.l2s", 6);
   long fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
   if (fd == -2) { sc(34, AT_FDCWD, (long)p, 0700, 0, 0, 0); fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000, 0, 0, 0); }
-  if (fd >= 0) sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0);
+  if (fd >= 0) lock_ex(fd);
   return fd;
 }
 static long emulate_link(const char *oldp, const char *newp, char *rest, char *lnk) {
@@ -1072,6 +1112,7 @@ static size_t absdir(long dfd, const char *p, char *b) {
   b[w++] = '/'; b[w] = 0;
   return w;
 }
+static void put_dec(char *m, long *k, uint32_t v);
 /* A rename moves a link of --link2symlink with a relative path (see relpath) into another folder: give it the new path to the
    hidden file. Without it: the text stayed and the link pointed nowhere (esbuild links its binary to bin-esbuild and renames that to
    bin/esbuild: "spawnSync bin/esbuild ENOENT", so the Hermes install failed). [op] is not read after [out] is written. */
@@ -1092,6 +1133,16 @@ static void l2s_moved(long od, const char *op, long nd, const char *np, char *ou
   mcopy(out + j, np + b, tl + 1);            /* the new name, absolute */
   fold(rest); /* the ".." of the link text: relpath needs one plain path */
   relpath(out, rest, lnk);
+  /* The new link is made in the store and moves over the name, so the name always exists. Without it: unlink, then symlink: another process
+     got ENOENT between the two, and a full disk or a kill left no name. The store is on another file system for a bind: then as before. */
+  if (fr_rootlen) {
+    mcopy(rest, fr_root, fr_rootlen); mcopy(rest + fr_rootlen, "/.l2s/tmp.", 10); long k2 = (long)fr_rootlen + 10;
+    put_dec(rest, &k2, (uint32_t)sc(178, 0, 0, 0, 0, 0, 0)); rest[k2] = 0; /* gettid */
+    sc(35, AT_FDCWD, (long)rest, 0, 0, 0, 0); /* left by a kill */
+    long e = sc(36, (long)lnk, AT_FDCWD, (long)rest, 0, 0, 0);
+    if (e == 0 && (e = sc(276, AT_FDCWD, (long)rest, nd, (long)np, 0, 0)) < 0) sc(35, AT_FDCWD, (long)rest, 0, 0, 0, 0);
+    if (e != -18 && e != -2) return; /* on an error the old text stays: it still names the file of the store */
+  }
   if (sc(35, nd, (long)np, 0, 0, 0, 0) == 0) sc(36, (long)lnk, nd, (long)np, 0, 0, 0);
 }
 
@@ -2303,10 +2354,19 @@ int fr_hook(long *r, char *scr) {
   }
   return done;
 }
+/* open, stat, statx and access of a hard link: another process can replace the name (rename) and delete the old hidden file after the walk read the
+   link. ENOENT on a file of the store: walk again. Without it: ENOENT for a name that always exists. */
+static int hook_again(long *r, char *scr) {
+  for (int i = 0;; i++) {
+    int done = hook(r, scr);
+    if (i == 9 || !done || r[0] != -2 || r[1] != (long)scr || !underroot(scr) || !pre(scr + fr_rootlen, "/.l2s/.l2s.i")) return done;
+    for (int j = 0; j < 8; j++) r[j] = r[18 + j];
+  }
+}
 static int hook_errs(long *r, char *scr) {
-  if (!fr_errs) return hook(r, scr);
+  if (!fr_errs) return hook_again(r, scr);
   long nr = r[8], a0 = nr == 29 ? r[1] : r[0]; const char *p = path_of(nr, r); /* ioctl: the request, not the fd */
-  int done = hook(r, scr);
+  int done = hook_again(r, scr);
   if (!done) {
     if (nr == 220 || nr == 435 || nr == 139 || nr == 93 || nr == 94) return 0;
     r[0] = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]); done = 1;
@@ -3066,6 +3126,14 @@ static int hook(long *r, char *scr) {
       if (r[1]) for (int i = 0; i < 4; i++) prog_sys[i] = ((unsigned long *)r[1])[i];
       if (r[2]) for (int i = 0; i < 4; i++) ((unsigned long *)r[2])[i] = old[i];
       r[0] = 0; return 1;
+    }
+    /* SIGCANCEL of glibc (32): its handler cancels only when the pc is in __syscall_cancel_arch, but the call waits in fr_common or in the hook.
+       With no SA_RESTART the call ends with EINTR, and glibc then cancels by itself (__internal_syscall_cancel). Without it: the kernel
+       started the call again, and pthread_cancel never woke a thread in read or recv. */
+    if ((r[0] & 0xffffffff) == 32 && r[1] && page_ok((unsigned long)r[1] & ~4095UL)) {
+      unsigned long a[4]; for (int i = 0; i < 4; i++) a[i] = ((unsigned long *)r[1])[i];
+      a[1] &= ~0x10000000UL; /* SA_RESTART */
+      r[0] = sc(134, r[0], (long)a, r[2], r[3], 0, 0); return 1;
     }
     return 0;
   case 135: /* rt_sigprocmask(how, set, oset, size): SIG_BLOCK 0, SIG_SETMASK 2 */

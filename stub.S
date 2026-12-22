@@ -33,6 +33,7 @@ fr_stub_tmpl:
 	.hidden fr_stub_end
 fr_stub_end:
 
+	.equ FR_NLVL, 8             // NLVL of translate.c
 	.globl fr_common
 	.hidden fr_common
 fr_common:
@@ -86,7 +87,7 @@ fr_common:
 	adrp x0, fr_switch
 	ldrb w0, [x0, :lo12:fr_switch]
 	cbz w0, 3f
-	mrs x0, tpidr_el0           // unused; fr_stack_for takes the thread id itself
+	mov x0, sp                  // fr_stack_for keeps it for each level
 	bl fr_stack_for             // x0 = the stack for this call, x1 = the depth counter of this thread (stack of its own for each nested call)
 	mov x2, sp
 	mov sp, x0
@@ -114,12 +115,15 @@ fr_common:
 fr_svc_hooked:                  // fr_sys_chain (translate.c): a SIGSYS here gets the arguments of the program back from the frame
 	svc #0                      // the scratch of the hook is still on the stack: the arguments point into it
 7:	ldr x2, [sp, #8]           // after the call: give the stack level back (a signal during the svc must not use the stack of the call)
+	ldr x17, [sp]
+	mov sp, x17                 // leave the hook stack first: a signal handler after the give-back takes the same level and writes over it
 	cbz x2, 6f
 	ldr w3, [x2]
 	sub w3, w3, #1
+	sub x4, x2, #(FR_NLVL * 8)  // fr_stk.sp: the level has no caller now
 	str w3, [x2]
-6:	ldr x17, [sp]
-	mov sp, x17
+	str xzr, [x4, x3, lsl #3]
+6:
 	ldr x1, [sp, #168]          // x0 holds the result; x1..x15 go back to the values of the program, as after a real svc
 	ldp x2, x3, [sp, #176]
 	ldp x4, x5, [sp, #192]
