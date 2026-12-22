@@ -26,6 +26,7 @@ char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); 
 char fr_kexec; /* on unless FR_KEXEC=0: execve runs "launch --exec <ld.so> <program>": the launcher maps both, and the hook patches each new text */
 char fr_via[300], fr_env_via[320]; /* FR_VIA: tests only. A launcher built as static-PIE that FR_LAUNCH maps (a new launcher with no APK) */
 int (*fr_exec_map)(unsigned long addr, unsigned long len, long fd, unsigned long off); /* static.c (the launcher with FR_KEXEC); 0 in the shim */
+int (*fr_exec_same)(unsigned long addr, unsigned long len, long fd, unsigned long off); /* static.c fr_patched */
 char fr_env_binds[8192];
 #define MAXBIND 48 /* proot-distro passes about 30 binds (Termux); 16 is too few */
 char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/storage/emulated/0;..." : a path of the root that is a path of the phone */
@@ -1510,6 +1511,27 @@ static long sys_uname(const char *p, long flags, char *lnk) {
   sc(64, mf, (long)v, vl, 0, 0, 0); sc(62, mf, 0, 0, 0, 0, 0);
   return mf;
 }
+/* A line of maps with an image of static.c (<root>/var/cache/fastroot/t<key>) at b[p]: the path of the original goes there, at the end of the
+   field, and the bytes to skip come back. The mapping of the stubs gets no path. line: the start of the line. */
+static long maps_img(char *b, long p, long n, const char *line) {
+  long l = fr_rootlen + 21, e = p; /* "/var/cache/fastroot/t" */
+  while (e < n && b[e] != '\n') e++;
+  if (e - p != l + 16 || !pre(b + p, fr_root) || !pre(b + p + fr_rootlen, "/var/cache/fastroot/t")) return 0;
+  if (e == n) return 0;
+  struct { unsigned long stubs; char path[248]; } t;
+  b[e] = 0; long fd = sc(56, AT_FDCWD, (long)b + p, O_RDONLY_CLOEXEC, 0, 0, 0); b[e] = '\n';
+  if (fd < 0) return 0;
+  int ok = sc(62, fd, -(long)sizeof t, 2 /* SEEK_END */, 0, 0, 0) > 0 && sc(63, fd, (long)&t, sizeof t, 0, 0, 0) == sizeof t;
+  sc(57, fd, 0, 0, 0, 0, 0);
+  if (!ok) return 0;
+  t.path[247] = 0;
+  unsigned long off; const char *q = line; while (*q != ' ') q++; q++; while (*q != ' ') q++; hexn(q + 1, &off);
+  long tl = off >= t.stubs ? 0 : (long)slen(t.path);
+  if (tl > e - p) return 0;
+  if (!tl) return e - (p - 1); /* also the space */
+  mcopy(b + e - tl, t.path, tl); b[e - tl - 1] = ' ';
+  return e - tl - p;
+}
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
   int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status, 5 auxv */
   long pid = 0;
@@ -1615,7 +1637,10 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
       else if (fr_auxv) { long na = 0; while (fr_auxv[2 * na] && (na + 1) * 16 < (long)cap) na++; mcopy(b, (const char *)fr_auxv, (na + 1) * 16); w = (na + 1) * 16; }
       else { w = n & ~15L; for (long i = 0; i + 1 < w / 8; i += 2) if (a[i] == 31) a[i + 1] = (unsigned long)fr_exe; }
     } else if (kind == 2) {                                        /* maps: " <root>/" becomes " /" */
+      long ls = 0;                                                 /* the start of the line in the new text */
       for (long i = 0; i < n;) {
+        if (b[i] == ' ' && i + 2 < n && b[i + 1] == '/') i += maps_img(b, i + 1, n, b + ls);
+        if (b[i] == '\n') ls = w + 1;
         if (b[i] == ' ' && i + 1 + (long)fr_rootlen <= n && fr_rootlen > 1 && pre(b + i + 1, fr_root) && (i + 1 + (long)fr_rootlen == n || b[i + 1 + fr_rootlen] == '/' || b[i + 1 + fr_rootlen] == '\n'))
           { b[w++] = ' '; i += 1 + fr_rootlen; if (i >= n || b[i] != '/') b[w++] = '/'; continue; }
         b[w++] = b[i++];
@@ -3005,6 +3030,8 @@ static int hook(long *r, char *scr) {
      a text. An execute-only or shared text is not patched (the patch reads the text, and a copy of a shared page would lose the writes). */
   case 222: {
     if (!fr_exec_map) return 0;
+    if (r[2] == 0x15 && (r[3] & 0x1f) == 0x12 && (int)r[4] >= 0 && fr_exec_same(r[0], r[1], (int)r[4], r[5]) /* R|X|BTI, PRIVATE|FIXED */
+        && !sc(226, r[0], (r[1] + fr_pg - 1) & ~(fr_pg - 1), r[2], 0, 0, 0)) return 1;
     long ad = sc(222, r[0], r[1], r[2], r[3], r[4], r[5]);
     if (!(ad < 0 && ad > -4096) && !(r[3] & 0x20) && (int)r[4] >= 0) {
       if (!(r[2] & 4)) fmap_note(ad, r[1]);

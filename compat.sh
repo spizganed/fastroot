@@ -531,6 +531,8 @@ import struct, sys, os
 p = sys.argv[1]; v = dict(struct.iter_unpack(\"QQ\", open(\"/proc/%s/auxv\" % p, \"rb\").read())); e = v[9]
 m = [l.split()[-1] for l in open(\"/proc/%s/maps\" % p) if int(l.split(\"-\")[0], 16) <= e < int(l.split()[0].split(\"-\")[1], 16)]
 print(\"entry-in-exe\" if m and m[0] == os.readlink(\"/proc/%s/exe\" % p) else \"entry-in \" + str(m))" $p; kill $p' '^entry-in-exe'
+# The text of libc comes from a shared image (static.c img_load): maps shows the library, not the cache file.
+check maps-libc - 'grep -c "r-xp.*/libc.so.6$" /proc/self/maps; grep -c cache/fastroot /proc/self/maps' '^[1-9][0-9]* 0'
 # gdb: a breakpoint in the program hits (the SIGTRAP of the exec comes after the launcher maps the program). Without it: the program ran to the end.
 check gdb-break gdb 'printf "int sq(int x) { return x * x; }\nint main(void) { int b = sq(3); return b - 9; }\n" > g.c && gcc -g -O0 -o g g.c && gdb -q -batch -ex "break sq" -ex run -ex bt -ex finish -ex next -ex continue ./g 2>&1 | awk "/^#1 .* main /{a=1} /Value returned is .* = 9/{b=1} /exited normally/{c=1} END{print a b c}"' '^111'
 check gdb-crash gdb 'printf "int main(void) { int *p = 0; *p = 1; return 0; }\n" > gc.c && gcc -g -O0 -o gc gc.c && gdb -q -batch -ex run -ex bt ./gc 2>&1 | grep -c "^#0 .*main .*gc.c:1"' '^1'

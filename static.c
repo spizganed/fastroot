@@ -40,8 +40,8 @@ int dbg; /* FR_DEBUG */
 static uint8_t want[512];
 static char want_all;
 extern char fr_kexec, fr_via[300], fr_env_via[320];
-extern int (*fr_exec_map)(u64, u64, long, u64);
-int fr_patch_map(u64 addr, u64 len, long fd, u64 off);
+extern int (*fr_exec_map)(u64, u64, long, u64), (*fr_exec_same)(u64, u64, long, u64);
+int fr_patch_map(u64 addr, u64 len, long fd, u64 off); int fr_patched(u64 addr, u64 len, long fd, u64 off);
 /* kexec: the launcher maps the program and its loader (--exec), and the hook patches each new text (FR_KEXEC). */
 void fr_static_setup(char **envp, int kexec) {
   if (genv(envp, "FR_DEBUG")) dbg = 1;
@@ -88,7 +88,7 @@ void fr_static_setup(char **envp, int kexec) {
   if (kexec) { /* the hook patches each text that a mmap or mprotect makes executable; write for the fake netlink socket, as the shim */
     want[64] = want[222] = want[226] = fr_tab[222] = fr_tab[226] = 1;
     want_all = fr_errs;
-    fr_exec_map = fr_patch_map;
+    fr_exec_map = fr_patch_map; fr_exec_same = fr_patched;
     fr_switch = genv(envp, "FR_SWITCH") ? 1 : 0; /* the launcher sets it when the main program has sites (Go with cgo, Bun) */
   } else
   fr_switch = genv(envp, "FR_NOSWITCH") ? 0 : 1; /* Go has stacks of 2 KiB to 16 KiB: the hook needs a stack of its own */
@@ -170,12 +170,23 @@ static u64 stub_of[MAXSITES];
    want_all: FR_ERRS with FR_KEXEC, every site (the hook logs the errors). */
 static int want_nr(long nr) { return nr < 0 || (nr < 512 && (want_all || want[nr])); }
 
+/* The run of neighbour pages with sites that starts at site i: its address, its length, and the first site after it (next). */
+static u64 run_of(u32 **S, u64 *SO, int i, int n, int *next, u64 *len) {
+  u64 a = (u64)S[i] & ~(fr_pg - 1), e = a + fr_pg;
+  int j = i + 1;
+  while (j < n && ((u64)S[j] & ~(fr_pg - 1)) <= e) { if (SO[j]) e = ((u64)S[j] & ~(fr_pg - 1)) + fr_pg; j++; }
+  *next = j; *len = e - a;
+  return a;
+}
 // The sites [first, first + n) of the text [lo, hi) become "b stub". Returns the number of sites patched, -1 when a call fails. A site that no
 // stub area reaches stays as it is (FR_DEBUG tells how many).
+static u64 img_len, img_at; /* patch_sites puts the stubs here when it can (the image of map_patch); 0 after it when it could not */
 static int patch_sites(int first, int n, u64 lo, u64 hi) {
   u32 **S = sites + first; u64 *SO = stub_of + first;
   u64 stub = (u64)(fr_stub_end - fr_stub_tmpl), len = (32 + (u64)n * stub + fr_pg - 1) & ~(fr_pg - 1);
-  u64 ar[3] = {area_above(hi, len), area_below(lo, len), 0}, al[3] = {len, len, 0}; /* [0]: above the text, [1]: below it, [2]: see below */
+  u64 at = img_at ? map_area(img_at - len, len) : 0; if (!at) img_at = 0; else img_len = len;
+  u64 ar[3] = {at ? 0 : area_above(hi, len), at, 0}, al[3] = {len, len, 0}; /* [0]: above the text, [1]: below it, [2]: see below */
+  if (!at && (!ar[0] || ar[0] - (u64)S[0] >= REACH)) ar[1] = area_below(lo, len); /* the sites are in address order: S[0] is the farthest one */
   if (!ar[0] && !ar[1]) { u64 g = area_gap(lo, hi, len); if (g >= hi) ar[0] = g; else ar[1] = g; }
   int used[3] = {0, 0, 0}, far = 0;
   u64 flo = ~0UL, fhi = 0;
@@ -217,22 +228,31 @@ static int patch_sites(int first, int n, u64 lo, u64 hi) {
   }
   // The text is mapped from the file (read-only). A page that holds a patched site is copied into anonymous memory, patched there,
   // and mapped over the file page: SELinux of an app does not let a file page that was written become executable. Only these pages
-  // are copied: Codex has a text of 260 MB and a few thousand sites. Neighbour pages go into one run.
+  // are copied: Codex has a text of 260 MB and a few thousand sites. Neighbour pages go into one run. All runs come out of one mapping
+  // (one mmap and one mprotect): with a mapping for each run, they were a fifth of the start of a small program.
   int done = 0;
+  u64 pages = 0, last = ~0UL, t = 0;
+  for (int i = 0; i < n; i++) if (SO[i] && ((u64)S[i] & ~(fr_pg - 1)) != last) { last = (u64)S[i] & ~(fr_pg - 1); pages++; }
+  if (!pages) return 0;
+  long m = sc(222, 0, pages * fr_pg, PROT_RWX, 0x22 | 0x8000 /* PRIVATE|ANON|POPULATE */, -1, 0);
+  if (m < 0 && m > -4096) return -1;
+  t = (u64)m;
   for (int i = 0; i < n;) {
     if (!SO[i]) { i++; continue; }
-    u64 a = (u64)S[i] & ~(fr_pg - 1), e = a + fr_pg;
-    int j = i + 1;
-    while (j < n && ((u64)S[j] & ~(fr_pg - 1)) <= e) { if (SO[j]) e = ((u64)S[j] & ~(fr_pg - 1)) + fr_pg; j++; }
-    u64 tl = e - a;
-    long t = sc(222, 0, tl, PROT_RWX, 0x22 /* PRIVATE|ANON */, -1, 0);
-    if (t < 0 && t > -4096) return -1;
+    int j;
+    u64 tl, a = run_of(S, SO, i, n, &j, &tl), e = a + tl;
     for (u64 k = 0; k < tl / 8; k++) ((u64 *)t)[k] = ((u64 *)a)[k];
     for (int k = i; k < j; k++) if (SO[k] && (u64)S[k] < e) { *(u32 *)(t + ((u64)S[k] - a)) = br(0x14000000, S[k], (u32 *)SO[k]); done++; }
-    if (sc(226, t, tl, 5 /* R|X */, 0, 0, 0)) return -1;
-    flush(t, tl);
+    t += tl; i = j;
+  }
+  t = (u64)m;
+  if (sc(226, t, pages * fr_pg, 5 /* R|X */, 0, 0, 0)) return -1;
+  flush(t, pages * fr_pg);
+  for (int i = 0; i < n;) {
+    if (!SO[i]) { i++; continue; }
+    u64 tl, a = run_of(S, SO, i, n, &i, &tl);
     if (sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) return -1;
-    i = j;
+    t += tl;
   }
   if (far && dbg) { char m[64] = "launch: sites out of reach: "; u64 k = 28; int v = far; char d[12]; int dn = 0; do { d[dn++] = '0' + v % 10; v /= 10; } while (v); while (dn) m[k++] = d[--dn]; m[k++] = '\n'; sc(64, 2, (long)m, k, 0, 0, 0); }
   return done;
@@ -255,12 +275,13 @@ int fr_patch_text(u64 lo, u64 hi) { int n = scan(lo, hi, 0); return n ? patch_si
 #define CACHE_MAGIC 0x32435246u /* "FRC2" */
 static u64 fnv(u64 h, const void *p, u64 n) { const unsigned char *b = p; for (u64 i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ULL; return h; }
 static u32 cbuf[2 + MAXSITES];
-static int cache_name(char *path, u64 key) {
-  static const char dir[] = "/var/cache/fastroot/m";
+static int cache_name(char *path, char kind, u64 key) {
+  static const char dir[] = "/var/cache/fastroot/";
   if (fr_rootlen + sizeof dir + 17 > 400) return 0;
   for (u64 i = 0; i < fr_rootlen; i++) path[i] = fr_root[i];
   u64 k = fr_rootlen;
   for (u64 i = 0; i < sizeof dir - 1; i++) path[k++] = dir[i];
+  path[k++] = kind;
   for (int sh = 60; sh >= 0; sh -= 4) path[k++] = "0123456789abcdef"[(key >> sh) & 15];
   path[k] = 0;
   return 1;
@@ -279,9 +300,8 @@ static int cache_load(const char *path, u64 base, const u64 *rlo, const u64 *rhi
   }
   return (int)cbuf[1];
 }
-static void cache_save(const char *path, u64 base, int n) {
-  cbuf[0] = CACHE_MAGIC; cbuf[1] = (u32)n;
-  for (int i = 0; i < n; i++) { u64 o = (u64)sites[i] - base; if (o > 0xffffffffUL) return; cbuf[2 + i] = (u32)o; }
+/* A new cache file: tmp gets its name. cache_done gives it the real name: the file appears whole or not. */
+static long cache_new(const char *path, char *tmp) {
   char dir[420]; u64 k = 0;
   for (; k < fr_rootlen; k++) dir[k] = fr_root[k];
   static const char d1[] = "/var/cache", d2[] = "/fastroot";
@@ -289,17 +309,80 @@ static void cache_save(const char *path, u64 base, int n) {
   sc(34, -100, (long)dir, 0755, 0, 0, 0);
   for (u64 i = 0; i < sizeof d2; i++) dir[k + sizeof d1 - 1 + i] = d2[i];
   sc(34, -100, (long)dir, 0755, 0, 0, 0);
-  char tmp[440]; u64 pl = sl(path);
+  u64 pl = sl(path);
   for (u64 i = 0; i < pl; i++) tmp[i] = path[i];
   long tid = sc(178, 0, 0, 0, 0, 0, 0); tmp[pl++] = '.';
   do { tmp[pl++] = '0' + tid % 10; tid /= 10; } while (tid);
   tmp[pl] = 0;
   long fd = sc(56, -100, (long)tmp, 0101 | 0200 | 01000 | 0x80000 /* O_WRONLY|O_CREAT|O_EXCL|O_TRUNC|O_CLOEXEC */, 0644, 0, 0);
-  if (fd < 0) return;
-  long total = 8 + 4 * (long)n, w = sc(64, fd, (long)cbuf, total, 0, 0, 0);
+  return fd;
+}
+static void cache_done(long fd, const char *tmp, const char *path, int ok) {
   sc(57, fd, 0, 0, 0, 0, 0);
-  if (w == total) sc(38, -100, (long)tmp, -100, (long)path, 0, 0); /* renameat: the file appears whole or not */
+  if (ok) sc(38, -100, (long)tmp, -100, (long)path, 0, 0); /* renameat */
   else sc(35, -100, (long)tmp, 0, 0, 0, 0);
+}
+static void cache_save(const char *path, u64 base, int n) {
+  cbuf[0] = CACHE_MAGIC; cbuf[1] = (u32)n;
+  for (int i = 0; i < n; i++) { u64 o = (u64)sites[i] - base; if (o > 0xffffffffUL) return; cbuf[2 + i] = (u32)o; }
+  char tmp[440];
+  long fd = cache_new(path, tmp), total = 8 + 4 * (long)n;
+  if (fd >= 0) cache_done(fd, tmp, path, sc(64, fd, (long)cbuf, total, 0, 0, 0) == total);
+}
+// The image: a copy of a small text with many patched pages (libc, ld.so, bash), patched, with its stubs, in <root>/var/cache/fastroot/t<key>.
+// A start maps it over the text: two mmaps, and all processes share the pages. Without it: 40 private pages and 18 mremap calls for libc in
+// each process, 0.4 ms. The text has the file offset of the original; the stubs follow it in the file and lie IMG_GAP below the text in
+// memory, so each branch fits at any address. The launcher has a fixed address, so the pointer to fr_common is right too (it is in the key).
+// After the stubs come 256 bytes: the offset of the stubs, then the path of the original in the root for /proc/<pid>/maps (translate.c).
+#define IMG_MAGIC 0x31495246u /* "FRI1" */
+#define IMG_GAP (1UL << 20)
+#define IMG_MAX (8UL << 20)
+#define IMG_PAGES 6 /* fewer patched pages cost less than an image */
+typedef struct { u32 insn[2]; u64 common; u32 magic, len, sites, pad; } imghead; /* the first 32 bytes of the stub area */
+static int img_load(const char *path, u64 tlo, u64 tlen, u64 off) {
+  long fd = sc(56, -100, (long)path, 0x80000, 0, 0, 0);
+  if (fd < 0) return -1;
+  imghead h; int n = -1;
+  if (sc(67, fd, (long)&h, sizeof h, (long)(off + tlen), 0, 0) == sizeof h && h.magic == IMG_MAGIC && h.common == (u64)fr_common && tlo > h.len + IMG_GAP + 0x20000) {
+    u64 at = tlo - IMG_GAP - h.len;
+    long p = sc(222, (long)at, h.len, 5, 2 | 0x100000 /* PRIVATE|FIXED_NOREPLACE */, fd, (long)(off + tlen));
+    if (p == (long)at) {
+      if (sc(222, (long)tlo, tlen, 5, 0x12 /* PRIVATE|FIXED */, fd, (long)off) == (long)tlo) n = (int)h.sites;
+      else sc(215, p, h.len, 0, 0, 0, 0);
+    } else if (p > 0) sc(215, p, h.len, 0, 0, 0, 0);
+  }
+  sc(57, fd, 0, 0, 0, 0, 0);
+  return n;
+}
+static int put_at(long fd, u64 p, u64 len, u64 off) {
+  while (len) { long w = sc(68, fd, (long)p, (long)len, (long)off, 0, 0); if (w <= 0) return 0; p += w; off += w; len -= w; }
+  return 1;
+}
+/* src: the fd of the original. The fsync comes before the rename: a phone that dies must not leave a libc full of zeros. */
+static void img_save(const char *path, long src, u64 tlo, u64 tlen, u64 off, int n) {
+  struct { u64 stubs; char path[248]; } t = {off + tlen, {0}};
+  char ln[40] = "/proc/self/fd/"; u64 k = 14; char d[24]; int dn = 0;
+  do { d[dn++] = '0' + src % 10; src /= 10; } while (src);
+  while (dn) ln[k++] = d[--dn];
+  long l = sc(78, -100, (long)ln, (long)t.path, sizeof t.path - 1, 0, 0);
+  if (l <= (long)fr_rootlen || l >= (long)sizeof t.path - 1 || l - (long)fr_rootlen > (long)sl(path) || !has(t.path, fr_root) || t.path[fr_rootlen] != '/') return;
+  for (long i = fr_rootlen; i < l; i++) t.path[i - fr_rootlen] = t.path[i];
+  for (long i = l - fr_rootlen; i < l; i++) t.path[i] = 0;
+  u64 at = tlo - IMG_GAP - img_len;
+  imghead h = *(imghead *)at; h.magic = IMG_MAGIC; h.len = (u32)img_len; h.sites = (u32)n;
+  char tmp[440];
+  long fd = cache_new(path, tmp);
+  if (fd < 0) return;
+  cache_done(fd, tmp, path, put_at(fd, tlo, tlen, off) && put_at(fd, at, img_len, off + tlen) && put_at(fd, (u64)&h, sizeof h, off + tlen)
+    && put_at(fd, (u64)&t, sizeof t, off + tlen + img_len) && !sc(82, fd, 0, 0, 0, 0, 0));
+}
+/* The test build has a random address: no image, unless the address is fixed (setarch -R). */
+static int img_ok(void) {
+#ifdef FR_PIE
+  return sc(92, 0xffffffff, 0, 0, 0, 0, 0) & 0x0040000; /* personality: ADDR_NO_RANDOMIZE */
+#else
+  return 1;
+#endif
 }
 /* One patch at a time (dlopen in two threads). The lock holds the thread id: a fork child of a thread that held it takes it over. */
 static volatile long map_lk;
@@ -323,7 +406,15 @@ static void map_unlock(void) { __atomic_store_n(&map_lk, 0, __ATOMIC_RELEASE); }
 
 typedef struct { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; long size; int blksize, pad2; long blocks, at, atn, mt, mtn, ct, ctn; u32 unused[2]; } fst;
 static unsigned char hb[64 + 64 * 56];
+static struct { u64 lo, hi, base, dev, ino; } lastp; /* the last file mapping that map_patch patched; base = addr - off */
+static int map_sites(u64 addr, u64 len, long fd, u64 off);
 static int map_patch(u64 addr, u64 len, long fd, u64 off) {
+  lastp.hi = 0;
+  int n = map_sites(addr, len, fd, off);
+  if (n > 0) { lastp.lo = addr; lastp.hi = addr + len; lastp.base = addr - off; }
+  return n;
+}
+static int map_sites(u64 addr, u64 len, long fd, u64 off) {
   fst st;
   if (sc(80, fd, (long)&st, 0, 0, 0, 0) || (st.mode & 0170000) != 0100000) return 0;
   if (sc(67, fd, (long)hb, 64, 0, 0, 0) != 64 || hb[0] != 0x7f || hb[1] != 'E' || hb[2] != 'L' || hb[3] != 'F' || hb[4] != 2) return 0;
@@ -340,11 +431,22 @@ static int map_patch(u64 addr, u64 len, long fd, u64 off) {
     if (rlo[nr] < rhi[nr]) { total += rhi[nr] - rlo[nr]; nr++; }
   }
   if (!nr) return 0;
-  char path[400]; int use = 0, n = -1;
+  lastp.dev = st.dev; lastp.ino = st.ino;
+  char path[400], ip[400]; int use = 0, n = -1;
+  u64 tlo = rlo[0] & ~(fr_pg - 1), tlen = ((rhi[0] + fr_pg - 1) & ~(fr_pg - 1)) - tlo;
+  ip[0] = 0; img_at = 0;
+  if (nr == 1 && total >= (64UL << 10) && total <= IMG_MAX && !want_all && tlo > 2 * IMG_GAP && img_ok()) {
+    u64 v[] = {st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, (u64)st.ct, (u64)st.ctn, off, len, (u64)fr_common};
+    u64 key = fnv(fnv(fnv(0xcbf29ce484222325ULL, v, sizeof v), want, sizeof want), fr_stub_tmpl, (u64)(fr_stub_end - fr_stub_tmpl));
+    if (cache_name(ip, 't', key)) {
+      if ((n = img_load(ip, tlo, tlen, off + (tlo - addr))) >= 0) return n;
+      img_at = tlo - IMG_GAP; /* patch_sites puts the stubs where the image has them */
+    }
+  }
   if (total >= (128UL << 10) && !want_all) {
     u64 v[7] = {st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, off, len};
     u64 key = fnv(fnv(0xcbf29ce484222325ULL, v, sizeof v), want, sizeof want);
-    use = cache_name(path, key);
+    use = cache_name(path, 'm', key);
     if (use) n = cache_load(path, addr, rlo, rhi, nr);
   }
   if (n < 0) {
@@ -358,7 +460,22 @@ static int map_patch(u64 addr, u64 len, long fd, u64 off) {
     if (j > i) { int d = patch_sites(i, j - i, rlo[k], rhi[k]); if (d < 0) return -1; done += d; }
     i = j;
   }
+  if (ip[0] && img_at) {
+    u64 pages = 0, last = 0;
+    for (int i = 0; i < n; i++) if (((u64)sites[i] & ~(fr_pg - 1)) != last) { last = (u64)sites[i] & ~(fr_pg - 1); pages++; }
+    if (pages >= IMG_PAGES) img_save(ip, fd, tlo, tlen, off + (tlo - addr), done);
+  }
   return done;
+}
+/* glibc maps the text of a library with BTI a second time, over the first mapping, with PROT_BTI. True when [addr, addr + len) is the text
+   that the last call patched: an mprotect then does the same. Without it: libc is patched twice in each process. */
+int fr_patched(u64 addr, u64 len, long fd, u64 off) {
+  fst st;
+  map_lock();
+  int y = lastp.hi && addr >= lastp.lo && addr + len <= lastp.hi && addr - off == lastp.base && !sc(80, fd, (long)&st, 0, 0, 0, 0)
+    && st.dev == lastp.dev && st.ino == lastp.ino;
+  map_unlock();
+  return y;
 }
 /* Patch the text that the file mapping [addr, addr + len) at file offset off holds. Returns the number of sites patched, -1 for an error. */
 int fr_patch_map(u64 addr, u64 len, long fd, u64 off) {

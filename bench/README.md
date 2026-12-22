@@ -58,6 +58,19 @@ How to read it:
   content processes with "Shared memory PlatformHandle is not safe to map" (proot and fastroot alike). With `MOZ_SHM_NO_SEALS=1` and the
   `MOZ_DISABLE_*_SANDBOX` variables, the headless screenshot works: proot 3.6 s, fastroot 1.6 s. The benchmark sets them; the desktop does too.
 
+### Program starts with the shared images (2026-12-22)
+
+Nothing Phone 3a, the test launcher (`FR_VIA`, `setarch -R`), one fast core, old and new in turns, the median of 5 batches. The table above is older than this change.
+
+| Program | before | after |
+|---|---:|---:|
+| /bin/true | 2.9 ms | 1.15 ms |
+| git --version | 4.0 ms | 2.8 ms |
+| python3 -c pass | 23.3 ms | 22.4 ms |
+| node -e 0 | 32.9 ms | 31.2 ms |
+
+A static program with no libc takes 0.3 ms: that is the floor of `execve` and the launcher.
+
 ## Borrowed tests
 
 - `ltp-paths.sh`: builds the LTP tests of 43 path calls in the Linux system and runs them (about 200 tests, 20 min on the phone). Run it with the shim under test (`FR_SHIM`, `FR_VIA`). docs/GAPS.md item 2 lists the results that stay.
