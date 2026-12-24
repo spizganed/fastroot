@@ -10,7 +10,7 @@
 // fr_common: x17 = the return address into the stub, the stub frame at [sp].
 //  - A syscall that takes no path runs at once, with no stack use (clone, rt_sigreturn and futex are such calls).
 //  - mmap and mprotect (fr_tab with FR_KEXEC) go to the hook only when they can make a text: PROT_EXEC, or an mmap of a file.
-//  - A path call (fr_tab[x8]) gets a frame of 288 bytes on the stack of the caller: x16, x17, x0..x15 for the hook, and x0..x15
+//  - A path call (fr_tab[x8]) gets a frame of 288 bytes on the stack of the caller: the flags, x17, x0..x15 for the hook, and x0..x15
 //    as the program gave them (they come back after the call: a real svc changes only x0). The hook runs on a stack
 //    of its own when fr_switch is set (a Go program has stacks of 2 KiB to 16 KiB: the scratch of the hook has 16 KiB) and on
 //    the caller stack otherwise. fr_hook(regs, scratch) rewrites the arguments. It returns 1 when the call is done (the
@@ -37,17 +37,17 @@ fr_stub_end:
 	.globl fr_common
 	.hidden fr_common
 fr_common:
-	mov x17, x30
-	cmp x8, #512
-	b.hs 8f
+	mov x17, x30                // no compare before the svc: a real svc keeps the condition flags too (Rust asm! preserves_flags)
+	lsr x30, x8, #9
+	cbnz x30, 8f                // 512 or more
 	adrp x30, fr_tab
 	add x30, x30, :lo12:fr_tab
 	ldrb w30, [x30, x8]
 	cbnz w30, 2f
-8:	cmp x8, #220                // clone and clone3 can give the child a new stack: the stub frame must go first
-	b.eq 9f
-	cmp x8, #435
-	b.eq 9f
+8:	sub x30, x8, #220           // clone and clone3 can give the child a new stack: the stub frame must go first
+	cbz x30, 9f
+	sub x30, x8, #435
+	cbz x30, 9f
 	mov x30, x17                // no path: run the call here and return into the stub
 	svc #0
 	ret
@@ -56,16 +56,17 @@ fr_common:
 	add x30, x17, #12           // return to the clone tail of the stub ([6])
 	svc #0
 	ret
-2:	cmp x8, #222                // FR_KEXEC (fr_tab[222], fr_tab[226]): only an mmap with PROT_EXEC or of a file, and an mprotect with
-	b.eq 10f                    // PROT_EXEC, go to the hook. The rest (malloc, a JIT) runs at once, with no stack use.
-	cmp x8, #226
-	b.ne 11f
+2:	sub x30, x8, #222           // FR_KEXEC (fr_tab[222], fr_tab[226]): only an mmap with PROT_EXEC or of a file, and an mprotect with
+	cbz x30, 10f                // PROT_EXEC, go to the hook. The rest (malloc, a JIT) runs at once, with no stack use.
+	sub x30, x8, #226
+	cbnz x30, 11f
 	tbnz x2, #2, 11f
 	b 8b
 10:	tbnz x2, #2, 11f            // PROT_EXEC
 	tbz x3, #5, 11f             // no MAP_ANONYMOUS: a file
 	b 8b
 11:	sub sp, sp, #288
+	mrs x16, nzcv               // the condition flags of the program (its x16 is in the stub frame): the hook changes them
 	stp x16, x17, [sp]
 	stp x0, x1, [sp, #16]
 	stp x2, x3, [sp, #32]
@@ -133,6 +134,7 @@ fr_svc_hooked:                  // fr_sys_chain (translate.c): a SIGSYS here get
 	ldp x12, x13, [sp, #256]
 	ldp x14, x15, [sp, #272]
 	ldp x16, x17, [sp]
+	msr nzcv, x16
 	add sp, sp, #288
 	mov x30, x17
 	ret

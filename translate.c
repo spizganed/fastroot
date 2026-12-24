@@ -21,6 +21,7 @@ unsigned long fr_libc_lo; /* trace only: the start of the text of libc */
 char fr_env_trace[320];
 char fr_errs, fr_errs_file[300], fr_env_errs[320];
 char fr_log_file[300], fr_env_log[320]; /* FR_LOG=<file>: see fr_log */
+char fr_cache[300], fr_env_cache[320]; /* FR_CACHE=<phone path>: tests only. The folder of the patch cache; else <root>/var/cache/fastroot */
 char fr_dac; /* FR_DAC=1: the rights of fake users are checked (the system keeps the modes of its files; dac) */ /* FR_ERRS=<file>: log each call that gets ENOSYS, EPERM or EACCES */
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
 char fr_kexec; /* on unless FR_KEXEC=0: execve runs "launch --exec <ld.so> <program>": the launcher maps both, and the hook patches each new text */
@@ -32,6 +33,53 @@ char fr_env_binds[8192];
 char fr_bind_v[MAXBIND][128], fr_bind_h[MAXBIND][256]; /* FR_BINDS="/sdcard=/storage/emulated/0;..." : a path of the root that is a path of the phone */
 int fr_nbind;
 long fr_uid; /* the real uid of the app: the root sees it as 0 */
+
+static void mcopy(char *d, const char *s, size_t n); static size_t slen(const char *s);
+/* The state of a process (ids, root) is in globals, and a vfork child shares them with its parent. fr_owner is the process that the globals
+   belong to. shares: does the process [pid] use this memory? It writes a value and reads it back through the other process. An error that
+   does not say "no such memory" (ESRCH, EFAULT) counts as yes. */
+static long fr_owner, fr_probe;
+static int shares(long pid) {
+  if (pid <= 1) return 0;
+  long me = sc(178, 0, 0, 0, 0, 0, 0); /* gettid: no other live thread writes it */
+  for (int n = 0; n < 100; n++) {
+    long v = 0; unsigned long l[2] = {(unsigned long)&v, 8}, rm[2] = {(unsigned long)&fr_probe, 8};
+    __atomic_store_n(&fr_probe, me, __ATOMIC_SEQ_CST);
+    long e = sc(270, pid, (long)l, 1, (long)rm, 1, 0); /* process_vm_readv */
+    if (e != 8) return e != -3 && e != -14;
+    if (v == me) return 1;
+    if (__atomic_load_n(&fr_probe, __ATOMIC_SEQ_CST) == me) return 0; /* else another process of this memory wrote its value: again */
+  }
+  return 1;
+}
+/* The root of a vfork child that called chroot. Its parent and the other threads of the parent keep the globals. Without it: the parent had the
+   new root too (Go SysProcAttr.Chroot). The entry goes when the child runs another program or ends (roots_sweep). */
+typedef struct { long pid; size_t len; char root[sizeof fr_root], env[sizeof fr_env_root], lib[sizeof fr_libpath], envlib[sizeof fr_env_lib]; } rootrec;
+#define NROOT 4
+static rootrec fr_roots[NROOT]; static int fr_nroot;
+static rootrec *root_of(long pid) { for (int i = 0; i < NROOT; i++) if (fr_roots[i].pid == pid) return &fr_roots[i]; return 0; }
+static rootrec *root_rec(void) {
+  if (!__atomic_load_n(&fr_nroot, __ATOMIC_ACQUIRE)) return 0;
+  long me = sc(172, 0, 0, 0, 0, 0, 0);
+  if (me == fr_owner) return 0;
+  rootrec *q = root_of(me);
+  return q ? q : root_of(sc(173, 0, 0, 0, 0, 0, 0)); /* a child of that child */
+}
+static void root_free(rootrec *q, long pid) { if (__atomic_compare_exchange_n(&q->pid, &pid, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) __atomic_fetch_sub(&fr_nroot, 1, __ATOMIC_ACQ_REL); }
+static void root_copy(rootrec *q, int back) {
+  if (back) { mcopy(fr_root, q->root, sizeof fr_root); mcopy(fr_env_root, q->env, sizeof fr_env_root); mcopy(fr_libpath, q->lib, sizeof fr_libpath); mcopy(fr_env_lib, q->envlib, sizeof fr_env_lib); fr_rootlen = q->len; }
+  else { mcopy(q->root, fr_root, sizeof fr_root); mcopy(q->env, fr_env_root, sizeof fr_env_root); mcopy(q->lib, fr_libpath, sizeof fr_libpath); mcopy(q->envlib, fr_env_lib, sizeof fr_env_lib); q->len = fr_rootlen; }
+}
+static char (*root_p(void))[sizeof fr_root] { rootrec *q = root_rec(); return q ? &q->root : &fr_root; }
+static size_t *rootlen_p(void) { rootrec *q = root_rec(); return q ? &q->len : &fr_rootlen; }
+static char (*env_root_p(void))[sizeof fr_env_root] { rootrec *q = root_rec(); return q ? &q->env : &fr_env_root; }
+static char (*libpath_p(void))[sizeof fr_libpath] { rootrec *q = root_rec(); return q ? &q->lib : &fr_libpath; }
+static char (*env_lib_p(void))[sizeof fr_env_lib] { rootrec *q = root_rec(); return q ? &q->envlib : &fr_env_lib; }
+#define fr_root (*root_p()) /* from here on: the root of this process */
+#define fr_rootlen (*rootlen_p())
+#define fr_env_root (*env_root_p())
+#define fr_libpath (*libpath_p())
+#define fr_env_lib (*env_lib_p())
 
 unsigned long fr_pg = 4096; /* the page size: read from the kernel at start (16 KB on some phones) */
 uint8_t fr_tab[512]; /* fr_tab[nr] = 1: the syscall is handled by fr_hook (stub.S reads it) */
@@ -151,40 +199,89 @@ static uint32_t gfgrp[NGRP]; static int gnfgrp; /* the supplementary groups that
 static uint32_t gfcap[4]; /* the fake capabilities: effective words 0 and 1, then permitted words 0 and 1 */
 static char fkeepcaps; /* PR_SET_KEEPCAPS */
 /* The ids belong to a process, not to a memory. A vfork child shares the memory of its parent: glibc posix_spawn (resetids) and Go
-   (SysProcAttr.Credential) set ids in that child, and the parent got them (os.setresuid then posix_spawn(resetids): the parent was
-   changed). The globals above are the ids of the process that wrote first (fr_ids_tgid). A write by another process (a vfork child, or
-   a fork child with a stale value) goes to a record of its own, found by its pid. A read looks there only once such a record exists
-   (fr_ids_multi), so a process with no vfork child pays nothing. A record of a pid that is gone is reused. */
+   (SysProcAttr.Credential) set ids in that child, and the parent got them. The globals above are the ids of fr_owner. A write by a process that
+   shares its memory goes to a record of its own, found by its pid. A read looks there only once such a record exists (fr_ids_multi), so a
+   process with no vfork child pays nothing. A record of a pid that is gone is reused. A fork child has a memory of its own: it takes the globals
+   (owns). Without it: it had a record too, and its own fork child found none: root again after setresuid. */
 typedef struct { long pid; uint32_t id[2][3]; uint32_t g[NGRP]; int ng; uint32_t cap[4]; } idrec;
 #define NIDREC 32
 static idrec fr_idtab[NIDREC];
-static long fr_ids_tgid; static char fr_ids_multi;
+static char fr_ids_multi;
 static int tid_alive(unsigned long tid);
-static idrec *id_record(int create) {
-  long me = sc(172, 0, 0, 0, 0, 0, 0); /* getpid */
-  if (me == fr_ids_tgid) return 0;
-  idrec *free_rec = 0;
-  for (int i = 0; i < NIDREC; i++) {
-    if (fr_idtab[i].pid == me) return &fr_idtab[i];
-    if (!free_rec && (!fr_idtab[i].pid || !tid_alive((unsigned long)fr_idtab[i].pid))) free_rec = &fr_idtab[i];
+static idrec *ids_of(long pid) { for (int i = 0; i < NIDREC; i++) if (fr_idtab[i].pid == pid) return &fr_idtab[i]; return 0; }
+/* The globals belong to the process [me]. A fork child takes them, with the ids and the root of its parent (the parent can be a vfork child). */
+static int owns(long me) {
+  if (me == fr_owner) return 1;
+  long pp = sc(173, 0, 0, 0, 0, 0, 0); /* getppid */
+  if (shares(fr_owner) || (pp != fr_owner && shares(pp))) return 0;
+  idrec *r = ids_of(pp); rootrec *q = fr_nroot ? root_of(pp) : 0;
+  if (r) {
+    for (int i = 0; i < 6; i++) gfid[i / 3][i % 3] = r->id[i / 3][i % 3];
+    for (int i = 0; i < 4; i++) gfcap[i] = r->cap[i];
+    for (int i = 0; i < r->ng; i++) gfgrp[i] = r->g[i];
+    gnfgrp = r->ng;
   }
-  if (!create) return 0;
-  if (!free_rec) return 0; /* the table is full of live processes: the shared ids, as before */
-  free_rec->pid = me; free_rec->ng = gnfgrp;
-  for (int i = 0; i < 4; i++) free_rec->cap[i] = gfcap[i];
-  for (int i = 0; i < 6; i++) free_rec->id[i / 3][i % 3] = gfid[i / 3][i % 3];
-  for (int i = 0; i < gnfgrp; i++) free_rec->g[i] = gfgrp[i];
-  return free_rec;
+  if (q) root_copy(q, 1);
+  char multi = 0; /* the records of the old memory go; one of a vfork child of this process stays */
+  for (int i = 0; i < NIDREC; i++) if (fr_idtab[i].pid) { if (shares(fr_idtab[i].pid)) multi = 1; else fr_idtab[i].pid = 0; }
+  for (int i = 0; fr_nroot && i < NROOT; i++) if (fr_roots[i].pid && !shares(fr_roots[i].pid)) root_free(&fr_roots[i], fr_roots[i].pid);
+  fr_ids_multi = multi;
+  __atomic_store_n(&fr_owner, me, __ATOMIC_RELEASE);
+  return 1;
 }
-static uint32_t (*idp(void))[3] { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->id : gfid; }
-static uint32_t *grpp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->g : gfgrp; }
-static int *ngp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? &r->ng : &gnfgrp; }
-static uint32_t *capp(void) { idrec *r; return fr_ids_multi && (r = id_record(1)) ? r->cap : gfcap; }
-/* Before a write of the ids: a process that is not the owner of the globals gets its own record. */
-static void ids_prepare(void) {
+static idrec *id_record(void) {
+  long me = sc(172, 0, 0, 0, 0, 0, 0); /* getpid */
+  if (me == fr_owner) return 0;
+  idrec *n = ids_of(me);
+  if (n || owns(me)) return n;
+  for (int i = 0; i < NIDREC && !n; i++) {
+    long old = __atomic_load_n(&fr_idtab[i].pid, __ATOMIC_ACQUIRE);
+    if ((!old || !tid_alive((unsigned long)old)) && __atomic_compare_exchange_n(&fr_idtab[i].pid, &old, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) n = &fr_idtab[i];
+  }
+  if (!n) return 0; /* the table is full of live processes: the shared ids */
+  idrec *p = ids_of(sc(173, 0, 0, 0, 0, 0, 0));
+  n->ng = p ? p->ng : gnfgrp;
+  for (int i = 0; i < 4; i++) n->cap[i] = p ? p->cap[i] : gfcap[i];
+  for (int i = 0; i < 6; i++) n->id[i / 3][i % 3] = p ? p->id[i / 3][i % 3] : gfid[i / 3][i % 3];
+  for (int i = 0; i < n->ng; i++) n->g[i] = p ? p->g[i] : gfgrp[i];
+  return n;
+}
+static uint32_t (*idp(void))[3] { idrec *r; return fr_ids_multi && (r = id_record()) ? r->id : gfid; }
+static uint32_t *grpp(void) { idrec *r; return fr_ids_multi && (r = id_record()) ? r->g : gfgrp; }
+static int *ngp(void) { idrec *r; return fr_ids_multi && (r = id_record()) ? &r->ng : &gnfgrp; }
+static uint32_t *capp(void) { idrec *r; return fr_ids_multi && (r = id_record()) ? r->cap : gfcap; }
+/* Before a write of the ids: a process that shares the memory of the owner gets its own record. */
+static void walk_forget(void);
+static void ids_prepare(void) { walk_forget(); if (!owns(sc(172, 0, 0, 0, 0, 0, 0))) { fr_ids_multi = 1; id_record(); } }
+/* Before chroot writes the root: the same. 0: no room. */
+static int root_prepare(void) {
   long me = sc(172, 0, 0, 0, 0, 0, 0);
-  if (!fr_ids_tgid) { fr_ids_tgid = me; return; }
-  if (me != fr_ids_tgid) { fr_ids_multi = 1; id_record(1); }
+  if (owns(me) || root_of(me)) return 1;
+  rootrec *p = root_rec();
+  for (int i = 0; i < NROOT; i++) {
+    long z = 0; rootrec *q = &fr_roots[i];
+    if (!__atomic_compare_exchange_n(&q->pid, &z, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+    if (p) { mcopy((char *)q + sizeof q->pid, (char *)p + sizeof p->pid, sizeof *q - sizeof q->pid); } else root_copy(q, 0);
+    __atomic_fetch_add(&fr_nroot, 1, __ATOMIC_ACQ_REL);
+    return 1;
+  }
+  return 0;
+}
+/* Is [fd] the folder [sub] ("" or "/dev") of the root? The ids are kept for the process that owns the globals; chroot empties them (root_ids). */
+static struct { uint64_t dev, ino; } root_ids[2]; static int root_known[2]; /* 0: not asked, -1: no such folder */
+static int is_root_dir(long fd, const char *sub, int k, char *b) {
+  uint64_t st[16], dev = root_ids[k].dev, ino = root_ids[k].ino; int own = !__atomic_load_n(&fr_nroot, __ATOMIC_ACQUIRE), kn = own ? root_known[k] : 0;
+  if (!kn) {
+    size_t n = fr_rootlen, sl = slen(sub); mcopy(b, fr_root, n); mcopy(b + n, sub, sl + 1);
+    kn = sc(79, AT_FDCWD, (long)b, (long)st, 0, 0, 0) == 0 ? 1 : -1; dev = st[0]; ino = st[1];
+    if (own) { root_ids[k].dev = dev; root_ids[k].ino = ino; root_known[k] = kn; }
+  }
+  return kn == 1 && sc(80, fd, (long)st, 0, 0, 0, 0) == 0 && st[0] == dev && st[1] == ino;
+}
+static void roots_sweep(void) { /* at the start of a call, while an entry exists */
+  long me = sc(172, 0, 0, 0, 0, 0, 0);
+  if (!root_of(me) && !owns(me)) return;
+  for (int i = 0; i < NROOT; i++) { long p = fr_roots[i].pid; if (p && p != me && !shares(p)) root_free(&fr_roots[i], p); }
 }
 #define fid idp()
 #define fgrp grpp()
@@ -209,6 +306,7 @@ static void cap_setxuid(const uint32_t o[3]) {
 void fr_ids_init(const char *v) { /* after the 6 ids: the groups */
   /* No FR_IDS: root with the supplementary group 0, as initgroups gives a root login on Linux. Without it: no group, so setgid dropped
      group 0 from "id -G" (coreutils chroot-credentials). */
+  fr_owner = sc(172, 0, 0, 0, 0, 0, 0);
   if (!v) { fgrp[0] = 0; nfgrp = 1; }
   for (int i = 0; i < 6 + NGRP && v && *v; i++) {
     uint32_t x = 0; while (*v >= '0' && *v <= '9') x = x * 10 + (*v++ - '0');
@@ -243,7 +341,7 @@ static int passthru(const char *p) {
 /* The exe link of this process: /proc/self/exe, /proc/thread-self/exe, /proc/<pid>/exe, /proc/<pid>/task/<tid>/exe.
    realpath() reads /proc/self first and then /proc/<pid>/exe. Without it: only /proc/self/exe; .NET got the launcher path and stopped
    ("Failed to resolve full path of the current executable"). */
-static int self_exe(const char *p) {
+static const char *self_link(const char *p) { /* the text after the folder of this process or one of its threads, or 0 */
   if (!pre(p, "/proc/")) return 0;
   p += 6;
   if (pre(p, "self/")) p += 5;
@@ -255,8 +353,9 @@ static int self_exe(const char *p) {
     p = q + 1;
     if (pre(p, "task/")) { p += 5; while (*p >= '0' && *p <= '9') p++; if (*p++ != '/') return 0; }
   }
-  return pre(p, "exe") && !p[3];
+  return p;
 }
+static int self_exe(const char *p) { p = self_link(p); return p && pre(p, "exe") && !p[3]; }
 static int underroot(const char *p) { return pre(p, fr_root) && (!p[fr_rootlen] || p[fr_rootlen] == '/'); }
 
 static size_t vcwd(const char *r, char *dst);
@@ -289,6 +388,7 @@ static void tnum(const char *tag, long v) { /* FR_TRACE: print a tag and a numbe
    (npm: 4 libuv threads) translates paths at the same time. Without it: two globals. The unlink of one thread set keep_l2s, and the
    chmod of another thread did not follow its link: ENOENT, and npm lost a file of its cache. */
 #define FORCE_ABS 2 /* set by link: no "leave it as it is" for a relative path */
+#define KEEP_SLASH 8 /* set by the calls that make, remove or rename a name: "link/" is the link, and the kernel answers for the slash */
 #define KEEP_L2S 4  /* set by execve, unlink, rename, link: stop at a --link2symlink link (the name, not the file it stands for) */
 
 /* "/proc/self/fd/N" for a directory fd, "/proc/self/cwd" for AT_FDCWD: where the kernel says that directory is. */
@@ -409,11 +509,13 @@ static size_t vcwd(const char *r, char *dst) {
 
 // 0: out holds the real path. 1: leave the path as it is. < 0: -errno.
 static long resolve(long dfd, const char *p, int follow, char *out, char *rest, char *lnk) {
-  const int force_abs = follow & FORCE_ABS, keep_l2s = follow & KEEP_L2S;
+  const int force_abs = follow & FORCE_ABS, keep_l2s = follow & KEEP_L2S, keep_slash = follow & KEEP_SLASH;
   follow &= 1;
   size_t len;
   dfd = (int)dfd; /* a 32-bit value in a register can be zero-extended */
   if (!*p) return 1;
+  /* /proc/self/root is the root of this process: the kernel link leads to the root of the phone. Not the link itself (lstat, readlink). */
+  { const char *q = self_link(p); if (q && pre(q, "root") && (q[4] == '/' || (!q[4] && follow))) p = q[4] ? q + 4 : "/"; }
   size_t pl0 = slen(p); const int tslash = pl0 > 1 && p[pl0 - 1] == '/'; /* p can be in [rest]: read it now */
   if (fr_nbind && p[0] != '/' && p[0] != '.') {
     int bi = bind_by_name(dfd, p, rest, lnk);
@@ -499,7 +601,7 @@ static long resolve(long dfd, const char *p, int follow, char *out, char *rest, 
       len = i; continue;
     }
     const char *after = rp; while (*after == '/') after++;
-    int last = !*after, slash = last && *rp == '/';
+    int last = !*after, slash = last && *rp == '/' && !keep_slash;
     size_t prev = len;
     if (len + 1 + cl >= PATHMAX) return -ENAMETOOLONG_;
     out[len++] = '/'; mcopy(out + len, c, cl); len += cl; out[len] = 0;
@@ -741,8 +843,8 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     char *ev = pool; mcopy(ev, "FR_COMM=", 8); size_t k = 8; while (b[k - 8] && b[k - 8] != '/' && k < 8 + 15) { ev[k] = b[k - 8]; k++; }
     ev[k] = 0; pool += k + 1; e[ne++] = ev;
   }
-  const char *want[11] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "" : "FR_KEXEC=0", fr_env_via, fr_env_log};
-  for (int k = 0; k < 11; k++) {
+  const char *want[12] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "" : "FR_KEXEC=0", fr_env_via, fr_env_log, fr_env_cache};
+  for (int k = 0; k < 12; k++) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
@@ -819,12 +921,16 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
       uint64_t phoff = *(uint64_t *)(lnk + 32);
       uint16_t phes = *(uint16_t *)(lnk + 54), phn = *(uint16_t *)(lnk + 56);
       const char *interp = 0;
-      char ibuf[256];
+      char ibuf[256]; int far = 0;
+      if (phoff + (uint64_t)phn * phes > (uint64_t)n && phn && (size_t)phn * phes <= PATHMAX - 64) { /* the table lies past the first block: it goes after the header in lnk */
+        long f2 = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0), tl = (long)phn * phes;
+        if (f2 >= 0) { if (sc(67, f2, (long)(lnk + 64), tl, (long)phoff, 0, 0) == tl) { far = 1; phoff = 64; *(uint64_t *)(lnk + 32) = 64; n = 64 + tl; } sc(57, f2, 0, 0, 0, 0, 0); }
+      }
       for (unsigned i = 0; i < phn && phoff + (uint64_t)(i + 1) * phes <= (uint64_t)n; i++) {
         char *ph = lnk + phoff + (uint64_t)i * phes;
         if (*(uint32_t *)ph == 3) {
           uint64_t off = *(uint64_t *)(ph + 8), fs = *(uint64_t *)(ph + 32);
-          if (off + fs <= (uint64_t)n) interp = lnk + off;
+          if (!far && off + fs <= (uint64_t)n) interp = lnk + off;
           else if (fs > 1 && fs < sizeof ibuf) { /* the path is past the first block (agy has it at the end of 235 MB): read it from the file */
             long f2 = sc(56, AT_FDCWD, (long)real, O_RDONLY_CLOEXEC, 0, 0, 0);
             if (f2 >= 0) { long got = sc(67, f2, (long)ibuf, (long)fs, (long)off, 0, 0); sc(57, f2, 0, 0, 0, 0, 0); if (got == (long)fs) { ibuf[fs] = 0; interp = ibuf; } }
@@ -970,21 +1076,6 @@ static void l2s_set(const char *p, long c) {
 /* A signal ends the wait with EINTR: wait again. Without it: the count was read and written with no lock, a count that was too low deleted the
    hidden file while names were left, and the data was gone. */
 static int lock_ex(long fd) { long e; do e = sc(32, fd, 2 /* LOCK_EX */, 0, 0, 0, 0); while (e == -4); return e == 0; }
-/* Change the link count of the hidden file [p] by [d] while holding flock of that file: parallel ln and rm (npm, uv, dpkg) lose no update.
-   d > 0: add, only when a count is kept. d < 0: subtract; the last name removes the file. */
-static void l2s_count(const char *p, long d) {
-  char t, cb[512]; const char *cp = p; /* a hidden symbolic link: the file "<p>.n" holds the count and the lock */
-  if (sc(78, AT_FDCWD, (long)p, (long)&t, 1, 0, 0) > 0 && l2s_cpath(p, cb, sizeof cb)) cp = cb;
-  long fd = sc(56, AT_FDCWD, (long)cp, 0x80000 /* O_RDONLY|O_CLOEXEC */, 0, 0, 0);
-  if ((fd < 0 || !lock_ex(fd)) && d < 0) { if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0); return; } /* no lock: never delete. A count that is too high only leaves a file in the store */
-  char v[2]; long c = l2s_get(p);
-  if (c >= 1 && sc(8, (long)cp, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
-    if (d > 0) l2s_set(p, c + d); /* also from 1: ln a b; rm b; ln a c. Without it: the count stayed 1, and rm c deleted the file (LTP linkat01) */
-    else if (c <= 1) { sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0); if (cp != p) sc(35, AT_FDCWD, (long)cp, 0, 0, 0, 0); }
-    else l2s_set(p, c - 1);
-  }
-  if (fd >= 0) sc(57, fd, 0, 0, 0, 0, 0);
-}
 static int same_path(const char *a, const char *b) { size_t i = 0; while (a[i] && a[i] == b[i]) i++; return !a[i] && !b[i]; }
 static void l2s_nlink(const char *p, uint32_t *nl);
 /* fstat of an open file has no name: ask the file itself. Only a regular file or a symbolic link (an O_PATH fd) with one link can be a
@@ -1002,6 +1093,10 @@ static void l2s_nlink_fd(long fd, uint32_t mode, uint32_t *nl) {
   }
   char v2[16]; long n = sc(8, (long)p, (long)"user.fr.nlink", (long)v2, sizeof v2 - 1, 0, 0); /* only a count that fastroot keeps */
   long c = n > 0 ? l2s_parse(v2, n) : 0; /* getxattr: /proc/self/fd/N must be followed */
+  if (c > 1) { /* cp -a and tar --xattrs copy the count to a file with one name: only a hidden file has a count */
+    char rp[512]; n = sc(78, AT_FDCWD, (long)p, (long)rp, sizeof rp - 1, 0, 0);
+    if (n > 0) { rp[n] = 0; if (!is_l2s(rp)) return; }
+  }
   if (c > 1) *nl = (uint32_t)c;
 }
 static void l2s_nlink(const char *p, uint32_t *nl) { if (p && *nl == 1 && is_l2s(p)) { long c = l2s_get(p); if (c > 1) *nl = (uint32_t)c; } }
@@ -1017,14 +1112,48 @@ static void relpath(const char *linkp, const char *target, char *out) {
   size_t tl = slen(target + c);
   mcopy(out + k, target + c, tl + 1);
 }
-/* The store lock: flock of the folder /.l2s. emulate_link runs under it, so no process sees a file in the middle of its move. -1: none. */
-static long l2s_lock(void) {
-  if (!fr_rootlen) return -1;
+/* The store lock: flock of the folder /.l2s. Each change of a hard link runs under it: the move of a file to the store, and each count. The
+   signals wait until it is free: a handler that calls link or unlink while its thread holds the lock would wait for itself. LOCK_UN: a fork child
+   of another thread can hold a copy of the fd. fd -1: no lock. */
+typedef struct { long fd; uint64_t mask; } l2slk;
+static l2slk l2s_lock(void) {
+  l2slk k = {-1, 0}; uint64_t all = ~(1UL << 30); /* not SIGSYS */
   char p[sizeof fr_root + 8]; mcopy(p, fr_root, fr_rootlen); mcopy(p + fr_rootlen, "/.l2s", 6);
-  long fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
-  if (fd == -2) { sc(34, AT_FDCWD, (long)p, 0700, 0, 0, 0); fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000, 0, 0, 0); }
-  if (fd >= 0) lock_ex(fd);
-  return fd;
+  sc(135, 2 /* SIG_SETMASK */, (long)&all, (long)&k.mask, 8, 0, 0);
+  if (!fr_rootlen) return k;
+  k.fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
+  if (k.fd == -2) { sc(34, AT_FDCWD, (long)p, 0700, 0, 0, 0); k.fd = sc(56, AT_FDCWD, (long)p, 040000 | 0x80000, 0, 0, 0); }
+  if (k.fd >= 0 && !lock_ex(k.fd)) { sc(57, k.fd, 0, 0, 0, 0, 0); k.fd = -1; }
+  return k;
+}
+static void l2s_unlock(l2slk k) {
+  if (k.fd >= 0) { sc(32, k.fd, 8 /* LOCK_UN */, 0, 0, 0, 0); sc(57, k.fd, 0, 0, 0, 0, 0); }
+  sc(135, 2, (long)&k.mask, 0, 8, 0, 0);
+}
+/* Change the link count of the hidden file [p] by [d] under the store lock ([locked]: the caller has it): parallel ln and rm (npm, uv, dpkg) lose no
+   update. d > 0: add, only when a count is kept. d < 0: subtract; the last name removes the file. Without it: flock of the hidden file itself; it is
+   the file of the program, so rm of a name waited for ever when the program held its own flock. */
+static void l2s_count(const char *p, long d, int locked) {
+  l2slk lk = {0, 0}; if (!locked) lk = l2s_lock();
+  if (lk.fd >= 0 || d > 0) { /* no lock: never delete. A count that is too high only leaves a file in the store */
+    char t, v[2], cb[512]; const char *cp = p; /* a hidden symbolic link: the file "<p>.n" holds the count */
+    if (sc(78, AT_FDCWD, (long)p, (long)&t, 1, 0, 0) > 0 && l2s_cpath(p, cb, sizeof cb)) cp = cb;
+    long c = l2s_get(p);
+    if (c >= 1 && sc(8, (long)cp, (long)"user.fr.nlink", (long)v, 0, 0, 0) > 0) { /* only a count that fastroot keeps (the xattr) */
+      if (d > 0) l2s_set(p, c + d); /* also from 1: ln a b; rm b; ln a c. Without it: the count stayed 1, and rm c deleted the file (LTP linkat01) */
+      else if (c <= 1) { sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0); if (cp != p) sc(35, AT_FDCWD, (long)cp, 0, 0, 0, 0); }
+      else l2s_set(p, c - 1);
+    }
+  }
+  if (!locked) l2s_unlock(lk);
+}
+/* The file [oldp] goes to [hid], and its name becomes the link to it, in one step: the link is made at [hid], then the two change places. Without
+   it: a rename and then a symlink; an open between the two got ENOENT, and a kill left the file with no name. */
+static long l2s_swap(const char *oldp, const char *hid, char *lnk) {
+  relpath(oldp, hid, lnk);
+  long r = sc(36, (long)lnk, AT_FDCWD, (long)hid, 0, 0, 0);
+  if (r == 0 && (r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)hid, 2 /* RENAME_EXCHANGE */, 0)) < 0) sc(35, AT_FDCWD, (long)hid, 0, 0, 0, 0);
+  return r;
 }
 static long emulate_link(const char *oldp, const char *newp, char *rest, char *lnk) {
   long n = sc(78, AT_FDCWD, (long)oldp, (long)lnk, PATHMAX - 1, 0, 0);
@@ -1039,7 +1168,7 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
                      cut the new name from its file (git receive-pack: the move of the objects from the quarantine folder). */
       relpath(newp, rest, lnk);
       long r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
-      if (r == 0) l2s_count(rest, 1);
+      if (r == 0) l2s_count(rest, 1, 1);
       return r;
     }
     /* An ordinary symbolic link (link and linkat with no AT_SYMLINK_FOLLOW): as on Linux, a second name of the same inode. The link
@@ -1062,8 +1191,8 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
     uint64_t v = st[1]; char d[20]; int dn = 0; do { d[dn++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
     while (dn) rest[k++] = d[--dn];
     rest[k] = 0;
-    r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)rest, 1 /* RENAME_NOREPLACE */, 0);
-    if (r == -17) { rest[k] = '_'; for (int c = 1; c < 100 && r == -17; c++) { rest[k + 1] = '0' + c / 10; rest[k + 2] = '0' + c % 10; rest[k + 3] = 0; r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)rest, 1, 0); } }
+    r = l2s_swap(oldp, rest, lnk);
+    if (r == -17) { rest[k] = '_'; for (int c = 1; c < 100 && r == -17; c++) { rest[k + 1] = '0' + c / 10; rest[k + 2] = '0' + c % 10; rest[k + 3] = 0; r = l2s_swap(oldp, rest, lnk); } }
   }
   if (r < 0) { /* EXDEV, or no store: next to the old name, as proot does */
     mcopy(rest, oldp, b); mcopy(rest + b, ".l2s.", 5); mcopy(rest + b + 5, oldp + b, ol - b);
@@ -1071,20 +1200,17 @@ static long emulate_link(const char *oldp, const char *newp, char *rest, char *l
     rest[k] = '.';
     for (int c = 1; c < 10000; c++) {
       rest[k + 1] = '0' + c / 1000; rest[k + 2] = '0' + c / 100 % 10; rest[k + 3] = '0' + c / 10 % 10; rest[k + 4] = '0' + c % 10; rest[k + 5] = 0;
-      r = sc(276, AT_FDCWD, (long)oldp, AT_FDCWD, (long)rest, 1 /* RENAME_NOREPLACE */, 0);
+      r = l2s_swap(oldp, rest, lnk);
       if (r != -17) break; /* EEXIST: try the next number */
     }
   }
   if (r < 0) return r;
-  tnum("rename", r);
+  tnum("swap", r);
   relpath(newp, rest, lnk);
   r = sc(36, (long)lnk, AT_FDCWD, (long)newp, 0, 0, 0);
   tnum("symlink new", r);
-  if (r < 0) { sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 1, 0); return r; }
-  relpath(oldp, rest, lnk);
-  r = sc(36, (long)lnk, AT_FDCWD, (long)oldp, 0, 0, 0); /* the old name: a relative path too (only the name, next to it) */
-  if (r < 0) { sc(35, AT_FDCWD, (long)newp, 0, 0, 0, 0); sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 1, 0); }
-  else l2s_set(rest, 2);
+  if (r == 0) l2s_set(rest, 2);
+  else if (sc(276, AT_FDCWD, (long)rest, AT_FDCWD, (long)oldp, 2, 0) == 0) sc(35, AT_FDCWD, (long)rest, 0, 0, 0, 0); /* the file back to its name */
   return r;
 }
 /* The folder of [p] (from [dfd]), absolute and with its last slash, in [b]: its length, or 0. "." and ".." go away. */
@@ -1326,7 +1452,8 @@ static long do_chown(long dfd, const char *p, int follow, uint32_t u, uint32_t g
 // ---- Fake netlink (NETLINK_ROUTE). Android blocks it for apps, so getifaddrs fails. A socketpair stands in: a request sent on the
 // fake socket gets its answer written into the other end. Only the dumps of links and addresses are answered: lo and one interface.
 #define MAXFAKE 32
-static struct { int fd, peer; unsigned long ino, pino; } fake[MAXFAKE];
+typedef struct { int fd, peer; unsigned long ino, pino; } fakent;
+static fakent fake[MAXFAKE];
 static int nfake;
 static unsigned wl_ip; /* the address of the phone (network order), 0 when not known */
 
@@ -1347,18 +1474,20 @@ static void drop_fake(int i) {
   if (n <= 0 || n > MAXFAKE || i < 0 || i >= n) return;
   if (ino_of(fake[i].peer) == fake[i].pino) sc(57, fake[i].peer, 0, 0, 0, 0, 0); /* not an fd that took the number later */
   fake[i] = fake[n - 1]; nfake = n - 1;
+  if (n == 1 && !fr_errs) fr_tab[64] = 0; /* the last one: write needs no hook again */
 }
 static void purge_fake(void) { /* entries whose fd was closed (or reused by another file) go, with their peer fd */
   fake_lock();
   for (int i = 0; i < nfake && i < MAXFAKE;) { if (ino_of(fake[i].fd) == fake[i].ino) i++; else drop_fake(i); }
   fake_unlock();
 }
-static int is_fake(long fd) { /* a closed fd that was reused is dropped from the table; the entry of the new socket can follow it */
+/* e: a copy of the entry. Another thread can close a fake socket at any time, so an index is good only under the lock. */
+static int is_fake(long fd, fakent *e) { /* a closed fd that was reused is dropped from the table; the entry of the new socket can follow it */
   int found = 0;
   fake_lock();
   for (int i = 0; i < nfake && i < MAXFAKE;) {
     if (fake[i].fd != (int)fd) { i++; continue; }
-    if (ino_of(fake[i].fd) == fake[i].ino) { found = i + 1; break; }
+    if (ino_of(fake[i].fd) == fake[i].ino) { found = 1; *e = fake[i]; break; }
     drop_fake(i); /* the entry that took its place is checked next */
   }
   fake_unlock();
@@ -1394,8 +1523,8 @@ static unsigned char *add_addr(unsigned char *w, unsigned seq, unsigned pid, int
 
 /* The peer end of a fake netlink socket sits in the fd table of the program. A program that closed it, and opened a file that got the same number,
    would get the next answer in that file. The inode of the peer is checked before each write. */
-static long peer_write(int i, const void *p, long n) { return ino_of(fake[i].peer) == fake[i].pino ? sc(64, fake[i].peer, (long)p, n, 0, 0, 0) : -9; }
-static long fake_request(int i, const unsigned char *req, long n, unsigned char *out) { /* out: 2048 bytes of the scratch of the call (threads must not share it) */
+static long peer_write(const fakent *i, const void *p, long n) { return ino_of(i->peer) == i->pino ? sc(64, i->peer, (long)p, n, 0, 0, 0) : -9; }
+static long fake_request(const fakent *i, const unsigned char *req, long n, unsigned char *out) { /* out: 2048 bytes of the scratch of the call (threads must not share it) */
   if (n < 16) return -22;
   unsigned type = req[4] | req[5] << 8, seq = req[8] | req[9] << 8 | req[10] << 16 | (unsigned)req[11] << 24;
   unsigned pid = (unsigned)sc(172, 0, 0, 0, 0, 0, 0);
@@ -1557,7 +1686,7 @@ static long sys_uname(const char *p, long flags, char *lnk) {
   if (f < 0 || sc(160, (long)lnk, 0, 0, 0, 0, 0) < 0) return NOFAKE;
   char *v = lnk + f * 65; size_t vl = 0; while (vl < 64 && v[vl]) vl++;
   v[vl++] = '\n';
-  long mf = sc(279, (long)q, (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0);
+  long mf = sc(279, (long)un[f], (flags & 0x80000) ? 1 : 0, 0, 0, 0, 0); /* p can be in lnk */
   if (mf < 0) return NOFAKE;
   sc(64, mf, (long)v, vl, 0, 0, 0); sc(62, mf, 0, 0, 0, 0, 0);
   return mf;
@@ -1565,9 +1694,10 @@ static long sys_uname(const char *p, long flags, char *lnk) {
 /* A line of maps with an image of static.c (<root>/var/cache/fastroot/t<key>) at b[p]: the path of the original goes there, at the end of the
    field, and the bytes to skip come back. The mapping of the stubs gets no path. line: the start of the line. */
 static long maps_img(char *b, long p, long n, const char *line) {
-  long l = fr_rootlen + 21, e = p; /* "/var/cache/fastroot/t" */
+  const char *c0 = fr_cache[0] ? fr_cache : fr_root, *c1 = fr_cache[0] ? "/t" : "/var/cache/fastroot/t";
+  long l = slen(c0) + slen(c1), e = p;
   while (e < n && b[e] != '\n') e++;
-  if (e - p != l + 16 || !pre(b + p, fr_root) || !pre(b + p + fr_rootlen, "/var/cache/fastroot/t")) return 0;
+  if (e - p != l + 16 || !pre(b + p, c0) || !pre(b + p + slen(c0), c1)) return 0;
   if (e == n) return 0;
   struct { unsigned long stubs; char path[248]; } t;
   b[e] = 0; long fd = sc(56, AT_FDCWD, (long)b + p, O_RDONLY_CLOEXEC, 0, 0, 0); b[e] = '\n';
@@ -1583,7 +1713,21 @@ static long maps_img(char *b, long p, long n, const char *line) {
   mcopy(b + e - tl, t.path, tl); b[e - tl - 1] = ' ';
   return e - tl - p;
 }
+static long fd_path(long fd, char *b);
+/* A relative path from the folder of dfd as an absolute one in [lnk], when that lies in /proc and the last name is one of the files that
+   fastroot makes ("cd /proc; cat self/status"). Else 0. */
+static const char *proc_abs(long dfd, const char *p, char *lnk) {
+  static const char *const nm[] = {"cmdline", "maps", "environ", "status", "auxv", "mounts", "mountinfo", "ostype", "hostname", "osrelease", "version", "domainname", 0};
+  size_t n = slen(p), b = n; while (b && p[b - 1] != '/') b--;
+  int i = 0; while (nm[i] && !streq(p + b, nm[i])) i++;
+  if (!nm[i]) return 0;
+  long m = fd_path(dfd, lnk);
+  if (m < 5 || !pre(lnk, "/proc") || (lnk[5] && lnk[5] != '/') || (size_t)m + n + 2 > PATHMAX) return 0;
+  lnk[m] = '/'; mcopy(lnk + m + 1, p, n + 1); fold(lnk);
+  return lnk;
+}
 static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
+  if (p[0] != '/') { p = proc_abs(dfd, p, lnk); if (!p) return NOFAKE; dfd = AT_FDCWD; }
   int kind = 0, self = 0; /* 1 cmdline, 2 maps, 3 environ, 4 status, 5 auxv */
   long pid = 0;
   const char *q;
@@ -1595,15 +1739,7 @@ static long fake_cmdline(long dfd, const char *p, long flags, char *lnk) {
     else { const char *d = q; long v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); if (q == d || *q++ != '/') return NOFAKE;
            self = v == sc(172, 0, 0, 0, 0, 0, 0); pid = v;
            if (pre(q, "task/")) { q += 5; d = q; while (*q >= '0' && *q <= '9') q++; if (q == d || *q++ != '/') return NOFAKE; } }
-  } else {
-    if (dfd == AT_FDCWD) return NOFAKE;
-    char ln[32]; fdlink(ln, dfd);
-    long m = sc(78, AT_FDCWD, (long)ln, (long)lnk, 64, 0, 0);
-    if (m < 7 || !pre(lnk, "/proc/")) return NOFAKE;
-    lnk[m] = 0; const char *t = lnk + 6; long v = 0; while (*t >= '0' && *t <= '9') v = v * 10 + (*t++ - '0');
-    self = v == sc(172, 0, 0, 0, 0, 0, 0); pid = v;
-    q = p;
-  }
+  } else return NOFAKE;
   if (streq(q, "cmdline")) kind = 1; else if (streq(q, "maps")) kind = 2; else if (streq(q, "environ")) kind = 3; else if (streq(q, "status") && self) kind = 4;
   else if (streq(q, "auxv") && (self ? fr_auxv || fr_exe[0] : pid > 0)) kind = 5;
   else if (streq(q, "mounts")) kind = 6; else if (streq(q, "mountinfo")) kind = 7;
@@ -1756,7 +1892,7 @@ static long pty_chmod(long n, long dfd, const char *p) {
 static long run_root(long nr, long *r, char *b1, char *b2) {
   long n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
   if (n != -13 || fid[0][1] != 0) return n;
-  uint32_t o1 = 0, o2 = 0; int l1 = 0, l2 = 0, kind1 = 0; long d1 = AT_FDCWD, d2 = AT_FDCWD; const char *p1 = 0, *p2 = 0;
+  uint32_t o1 = 0, o2 = 0, o3 = 0; int l1 = 0, l2 = 0, l3 = 0, kind1 = 0; long d1 = AT_FDCWD, d2 = AT_FDCWD; const char *p1 = 0, *p2 = 0;
   switch (nr) {
   case 56: {
     long f = r[2]; uint32_t bits = ((f & 3) != 1 ? 0400 : 0) | ((f & 3) || (f & 01000) ? 0200 : 0) | ((f & 040000) ? 0100 : 0);
@@ -1770,9 +1906,17 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
     }
     break;
   }
+  case 45: case 49: case 5: case 6: case 7: case 8: case 9: case 10: case 14: case 15: case 16: { /* truncate and the xattr writes: w; the xattr reads: r; chdir: x. Else x on the folder */
+    int fdc = nr == 7 || nr == 10 || nr == 16;
+    if (fdc) { fdlink(b2, r[0]); p1 = b2; } else p1 = (const char *)r[0];
+    l1 = lend(d1, p1, nr != 6 && nr != 9 && nr != 15, nr == 49 ? 0100 : nr >= 8 && nr <= 10 ? 0400 : 0200, &o1); kind1 = 1;
+    if (!l1 && !fdc) { kind1 = 0; l1 = lend_dir(d1, p1, b1, 0100, &o1); }
+    break;
+  }
+  case 43: case 11: case 12: p1 = (const char *)r[0]; l1 = lend_dir(d1, p1, b1, 0100, &o1); break; /* statfs listxattr */
   case 33: case 34: case 35: d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1); break;
   case 36: d1 = r[1]; p1 = (const char *)r[2]; l1 = lend_parent(d1, p1, b1, &o1); break;
-  case 53: case 79: case 88: case 291: { /* chmod, stat, utimes of a name in a folder with mode 0. Not "dir/." or "dir/..": the chmod would be undone */
+  case 53: case 78: case 79: case 88: case 291: { /* chmod, readlink, stat, utimes of a name in a folder with mode 0. Not "dir/." or "dir/..": the chmod would be undone */
     d1 = r[0]; p1 = (const char *)r[1];
     if (!p1 || !p1[0]) break;
     size_t k = slen(p1); while (k > 1 && p1[k - 1] == '/') k--; size_t b = k; while (b && p1[b - 1] != '/') b--;
@@ -1781,10 +1925,14 @@ static long run_root(long nr, long *r, char *b1, char *b2) {
   }
   case 38: case 276:
     d1 = r[0]; p1 = (const char *)r[1]; l1 = lend_parent(d1, p1, b1, &o1);
-    d2 = r[2]; p2 = (const char *)r[3]; l2 = lend_parent(d2, p2, b2, &o2); break;
+    d2 = r[2]; p2 = (const char *)r[3]; l2 = lend_parent(d2, p2, b2, &o2);
+    /* a folder that gets a new parent: w on the folder itself (mv of a folder 0555: the Go module cache) */
+    { kst st; if (sc(79, d1, (long)p1, (long)&st, 0x100, 0, 0) == 0 && (st.mode & 0170000) == 0040000) l3 = lend(d1, p1, 0, 0200, &o3); }
+    break;
   }
-  if (!l1 && !l2) return n;
+  if (!l1 && !l2 && !l3) return n;
   n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+  if (l3) { if (n == 0) sc(53, d2, (long)p2, o3, 0, 0, 0); else sc(53, d1, (long)p1, o3, 0, 0, 0); }
   if (l2) sc(53, d2, (long)b2, o2, 0, 0, 0);
   if (l1) sc(53, d1, (long)(kind1 ? p1 : b1), o1, 0, 0, 0);
   return n;
@@ -1833,7 +1981,7 @@ static const char *absp(long dfd, const char *p, char *b) {
 }
 /* The last folder whose path passed the walk: the next call in the same folder (du, find, ls -l) needs no walk. A chmod,
    chown, rename or unlink of this process empties it; a change by another process is seen at the next folder. */
-static char walk_ok[PATHMAX]; static volatile long walk_ok_len;
+static char walk_ok[PATHMAX]; static volatile long walk_ok_len; static volatile uint32_t walk_ok_id; /* the uid that passed */
 static void walk_forget(void) { walk_ok_len = 0; }
 /* x on each folder of the path inside the root, the root itself too. Not the last name. The store /.l2s (mode 0700) is not a folder of
    the path: a hard link is a second name on Linux. Without it: a fake user could not run a program with a hard link (uutils id: su nobody
@@ -1849,7 +1997,7 @@ static long walk(const char *a, size_t from, char *t, char *buf) {
   mcopy(t, a, n + 1);
   size_t last = n; while (last > fr_rootlen && t[last - 1] == '/') last--; while (last > fr_rootlen && t[last - 1] != '/') last--;
   long cl = walk_ok_len;
-  if (cl && (size_t)cl == last && pre(t, walk_ok) && cl == (long)slen(walk_ok)) return 0;
+  if (cl && walk_ok_id == fid[0][1] && (size_t)cl == last && pre(t, walk_ok) && cl == (long)slen(walk_ok)) return 0;
   long e = 0;
   if (!from) { char c = t[fr_rootlen]; t[fr_rootlen] = 0; e = check(AT_FDCWD, fr_rootlen ? t : "/", 1, 1, buf); t[fr_rootlen] = c; }
   if (e) return e;
@@ -1861,7 +2009,7 @@ static long walk(const char *a, size_t from, char *t, char *buf) {
     t[i] = '/';
     if (e) return e;
   }
-  if (!from && last < PATHMAX) { walk_ok_len = 0; mcopy(walk_ok, t, last); walk_ok[last] = 0; walk_ok_len = last; } /* a full walk only */
+  if (!from && last < PATHMAX) { walk_ok_len = 0; mcopy(walk_ok, t, last); walk_ok[last] = 0; walk_ok_id = fid[0][1]; walk_ok_len = last; } /* a full walk only */
   return 0;
 }
 /* The folder of a path: w and x for a new or removed name. A removed name in a sticky folder: the caller must own the file or
@@ -2054,6 +2202,11 @@ void fr_log_init(const char *v) {
   size_t n = slen(v); mcopy(fr_log_file, v, n + 1);
   mcopy(fr_env_log, "FR_LOG=", 7); mcopy(fr_env_log + 7, v, n + 1);
 }
+void fr_cache_init(const char *v) {
+  if (!v || v[0] != '/' || slen(v) >= sizeof fr_cache) return;
+  size_t n = slen(v); mcopy(fr_cache, v, n + 1);
+  mcopy(fr_env_cache, "FR_CACHE=", 9); mcopy(fr_env_cache + 9, v, n + 1);
+}
 static void put_2(char *m, size_t *k, long v) { m[(*k)++] = '0' + v / 10 % 10; m[(*k)++] = '0' + v % 10; }
 void fr_log(const char *text) {
   if (!fr_log_file[0] || fr_log_n >= 20) return;
@@ -2098,9 +2251,11 @@ void fr_errlog(long nr, long res, long a0, const char *path) {
 /* The address of a unix socket with a path: the real path, as a new sockaddr in [a], and its length. 0: the address stays as it is.
    < 0: -errno. A real path of 108 bytes or more is named by an O_PATH fd of its folder ("/proc/self/fd/N/name", as proot does):
    [*fdc] is that fd, to close after the call; -1 otherwise. proot does the same. */
+static int mem_ok(long p, unsigned long n);
 static long unix_addr(const char *sa, long len, int follow, char *a, int *fdc, char *out, char *rest, char *lnk) {
   *fdc = -1;
-  if (!(sa && len > 3 && *(uint16_t *)sa == 1 && sa[2] == '/')) return 0;
+  if (len > 110) len = 110;
+  if (!(sa && len > 3 && mem_ok((long)sa, (unsigned long)len) && *(uint16_t *)sa == 1 && sa[2] == '/')) return 0;
   size_t n = len - 2; if (n > 108) n = 108;
   mcopy(a, sa + 2, n); a[n] = 0;
   long e = resolve(AT_FDCWD, a, follow, out, rest, lnk);
@@ -2157,21 +2312,23 @@ static long other_exe(const char *p, char *dst, char *chunk) {
   mcopy(env + k, "/environ", 9);
   long fd = sc(56, AT_FDCWD, (long)env, 0x80000, 0, 0, 0);
   if (fd < 0) return 0;
-  long found = 0, carry = 0, off = 0;
+  long found = 0, carry = 0, off = 0; int at = 1; /* at: chunk[0] is the start of a string */
   for (int it = 0; it < 512 && !found; it++) { /* up to 2 MB of environment */
     long n = sc(67, fd, (long)(chunk + carry), PATHMAX - 1 - carry, off, 0, 0); /* pread64 */
     if (n <= 0) break;
-    long tot = carry + n; chunk[tot] = 0;
-    for (long i = 0; i + 7 < tot && !found; i++) {
-      if ((i == 0 ? off == 0 : chunk[i - 1] == 0) && pre(chunk + i, "FR_EXE=")) {
-        long l = slen(chunk + i + 7);
-        if (i + 7 + l < tot && l < 1024) { mcopy(dst, chunk + i + 7, l + 1); found = l; }
-      }
+    long tot = carry + n, i = 0; off += n;
+    if (!at) { while (i < tot && chunk[i]) i++; i++; } /* the rest of a long string */
+    while (i < tot) {
+      long l = i; while (l < tot && chunk[l]) l++;
+      if (l == tot) break;
+      if (l - i < 1024 && pre(chunk + i, "FR_EXE=")) { found = l - i - 7; mcopy(dst, chunk + i + 7, found + 1); break; }
+      i = l + 1;
     }
-    if (found) break;
-    off += n;
-    carry = tot > 8 ? 8 : tot; /* the tail can hold the start of the name */
-    for (long i = 0; i < carry; i++) chunk[i] = chunk[tot - carry + i];
+    /* The string that the chunk cuts comes again with the next one. Without it: only its last 8 bytes; an FR_EXE on the edge of a chunk was
+       not found, and the exe link showed the launcher (gdb -p had no program). A string over 1 KB is no FR_EXE. */
+    carry = i < tot ? tot - i : 0; at = i <= tot && carry < 1100;
+    if (!at) carry = 0;
+    for (long k = 0; k < carry; k++) chunk[k] = chunk[i + k];
   }
   sc(57, fd, 0, 0, 0, 0, 0);
   return found;
@@ -2192,7 +2349,7 @@ static void peer_fix(char *sa, int *lp) {
 static void cred_fix(const long *mh, int recv) {
   unsigned char *c = (unsigned char *)mh[4];
   long clen = (long)mh[5];                                 /* msg_controllen; the kernel sets it on receive */
-  if (!c || clen < 16) return;
+  if (!c || clen < 16 || clen > (1 << 20) || !mem_ok((long)c, (unsigned long)clen)) return;
   for (long off = 0; off + 16 <= clen; ) {
     unsigned long len = *(unsigned long *)(c + off);
     int level = *(int *)(c + off + 8), type = *(int *)(c + off + 12);
@@ -2258,6 +2415,41 @@ static long open_beneath(long dfd, const char *p, const uint64_t *how, char *bas
   if (!res) res = sc(56, d, (long)last, flags, (long)how[1], 0, 0);
   sc(57, d, 0, 0, 0, 0, 0);
   return res;
+}
+static long open2(long dfd, const char *p, const uint64_t *how, long size, char *b1, char *b2) { return no_openat2() ? open_beneath(dfd, p, how, b1, b2) : sc(437, dfd, (long)p, (long)how, size, 0, 0); }
+/* BENEATH and IN_ROOT: the path stays as it is, and the kernel resolves it. A hard link is a link to the store on disk, so it leads out of the
+   folder: EXDEV, ENOENT, or ELOOP with O_NOFOLLOW. Then the folder of the name opens under the same rules, and the file of the store opens. The hard
+   link of a symbolic link keeps the error. */
+static long open2_l2s(long dfd, const char *p, const uint64_t *how, long size, char *b1, char *b2, char *lnk) {
+  long res = open2(dfd, p, how, size, b1, b2);
+  if (res != -18 && res != -2 && res != -40) return res;
+  size_t n = slen(p), i = n; while (i && p[i - 1] != '/') i--;
+  const char *last = p + i;
+  if (i == n || n >= PATHMAX) return res;
+  uint64_t dh[3] = {012040000 /* O_PATH | O_CLOEXEC | O_DIRECTORY */, 0, how[2]};
+  char d1[PATHMAX]; if (i) mcopy(d1, p, i); else d1[i++] = '.';
+  d1[i] = 0;
+  long d = open2(dfd, d1, dh, sizeof dh, b1, b2);
+  if (d < 0) return res;
+  long m = sc(78, d, (long)last, (long)lnk, PATHMAX - 1, 0, 0);
+  sc(57, d, 0, 0, 0, 0, 0);
+  if (m <= 0) return res;
+  lnk[m] = 0;
+  if (!is_l2s(lnk) || (l2s_store(lnk, m), lnk[0] != '/')) return res;
+  char t; if (sc(78, AT_FDCWD, (long)lnk, (long)&t, 1, 0, 0) > 0) return res;
+  return sc(56, AT_FDCWD, (long)lnk, (long)how[0], (long)how[1], 0, 0);
+}
+/* openat2 with a translated path r[1] (in [out] when the walk made it). */
+static long open2_tr(const long *r, const uint64_t *how, const char *out) {
+  if (no_openat2()) return sc(56, r[0], r[1], (long)how[0], (long)how[1], 0, 0);
+  if (!(how[2] & 1) || r[1] != (long)out || !underroot(out)) return sc(437, r[0], r[1], r[2], r[3], 0, 0);
+  /* NO_XDEV: from the folder of the root. Without it: EXDEV always, the path from "/" of the phone goes through /data. */
+  long rf = sc(56, AT_FDCWD, (long)fr_root, 012040000, 0, 0, 0);
+  if (rf < 0) return rf;
+  const char *t = out + fr_rootlen; while (*t == '/') t++;
+  long e = sc(437, rf, (long)(*t ? t : "."), r[2], r[3], 0, 0);
+  sc(57, rf, 0, 0, 0, 0, 0);
+  return e;
 }
 static int tslash(const char *p) { size_t n = slen(p); return n > 1 && p[n - 1] == '/'; }
 /* FR_KEXEC: the file mappings with no PROT_EXEC, so that an mprotect with PROT_EXEC on anonymous memory (a JIT: V8 changes the rights of its
@@ -2430,13 +2622,12 @@ static long sysvipc_kind(const long *r) {
 }
 /* A path pointer that the program cannot read gives EFAULT, as the kernel does. Without it: the hook read it and the program died with SIGSEGV
    (LTP: 14 tests with tst_get_bad_addr, a PROT_NONE page). rt_sigprocmask with a bad "how" reads 8 bytes of the set and changes
-   nothing: EFAULT when the page cannot be read, else EINVAL. The 8 bytes are aligned, so they never cross into the next page. A page
-   that was readable goes into a small cache: a path on the stack or the heap costs no call the next time. */
-static unsigned long ok_page[8]; static unsigned ok_next;
-static int page_ok(unsigned long pg) {
-  for (int i = 0; i < 8; i++) if (ok_page[i] == pg) return 1;
-  if (sc(135, 99, (long)pg, 0, 8, 0, 0) == -14) return 0;
-  ok_page[ok_next++ & 7] = pg;
+   nothing: EFAULT when the page cannot be read, else EINVAL. The 8 bytes are aligned, so they never cross into the next page. One call for
+   each path (0.2 us of a stat of 6 us). No cache of good pages: after munmap or mprotect the hook read a bad page (SIGSEGV). */
+static int page_ok(unsigned long pg) { return pg && sc(135, 99, (long)pg, 0, 8, 0, 0) != -14; }
+/* The program can read [p, p + n). For a struct that the hook reads itself: when not, the kernel runs the call and gives its error. */
+static int mem_ok(long p, unsigned long n) {
+  for (unsigned long g = (unsigned long)p & ~4095UL; g < (unsigned long)p + n; g += 4096) if (!page_ok(g)) return 0;
   return 1;
 }
 /* The kernel copies a path up to its NUL, at most 4096 bytes (PATH_MAX): no NUL in them is ENAMETOOLONG, a bad page before the NUL is
@@ -2478,6 +2669,7 @@ static int hook(long *r, char *scr) {
     m[k++] = '\n';
     tw(m, k);
   }
+  if (__atomic_load_n(&fr_nroot, __ATOMIC_ACQUIRE)) roots_sweep();
   if ((e = bad_path_args(nr, r))) { r[0] = e; return 1; } /* EFAULT or ENAMETOOLONG, as the kernel */
 #define TR(pi, dfd, follow, buf) do { if (r[pi]) { e = resolve(dfd, (const char *)r[pi], follow, buf, rest, lnk); \
     if (e < 0) { r[0] = e; return 1; } if (e == 0) r[pi] = (long)buf; } } while (0)
@@ -2485,7 +2677,7 @@ static int hook(long *r, char *scr) {
      -100 in many places (resolve did, the owner code did not: "cp -a" of a folder said "failed to preserve ownership: No such file"). One place
      makes the dirfd of the path calls a long again. Without it: only resolve did it. */
   switch (nr) {
-  case 33: case 34: case 35: case 48: case 53: case 54: case 56: case 78: case 79: case 88: case 281: case 291: case 437: case 439: case 452:
+  case 33: case 34: case 35: case 48: case 53: case 54: case 56: case 78: case 79: case 88: case 281: case 291: case 437: case 439: case 452: case 463: case 464: case 465: case 466: case 467:
     if ((r[0] & 0xffffffff) == 0xffffff9c) r[0] = -100;
     break;
   case 37: case 38: case 276:
@@ -2534,6 +2726,8 @@ static int hook(long *r, char *scr) {
     lnk[n] = 0;
     while (n > 1 && lnk[n - 1] == '/') lnk[--n] = 0;
     if (n == 1) { r[0] = 0; return 1; }                           /* chroot("/") of the phone: not inside a root, nothing to do */
+    if (!root_prepare()) { r[0] = -ENOMEM_; return 1; }
+    root_known[0] = root_known[1] = 0;
     mcopy(fr_root, lnk, n + 1); fr_rootlen = n;
     mcopy(fr_env_root, "FR_ROOT=", 8); mcopy(fr_env_root + 8, fr_root, n + 1);
     static const char *const libs[] = {"/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/aarch64-linux-gnu", "/lib64", "/lib", 0};
@@ -2559,6 +2753,7 @@ static int hook(long *r, char *scr) {
     long n = r[0] & 0xffffffff;
     if (!n) { r[0] = nfgrp; return 1; }
     if (n < nfgrp) { r[0] = -22; return 1; }
+    if (nfgrp && !mem_ok(r[1], (unsigned long)nfgrp * 4)) { r[0] = -14; return 1; }
     for (int i = 0; i < nfgrp; i++) ((uint32_t *)r[1])[i] = fgrp[i];
     r[0] = nfgrp; return 1;
   }
@@ -2567,6 +2762,7 @@ static int hook(long *r, char *scr) {
     long n = r[0] & 0xffffffff;
     if (!capok(CAP_SETGID)) { r[0] = -1; return 1; }           /* EPERM */
     if (n > NGRP) { r[0] = -22; return 1; }
+    if (n && !mem_ok(r[1], (unsigned long)n * 4)) { r[0] = -14; return 1; }
     for (long i = 0; i < n; i++) fgrp[i] = ((uint32_t *)r[1])[i];
     nfgrp = (int)n; r[0] = 0; return 1;
   }
@@ -2608,7 +2804,7 @@ static int hook(long *r, char *scr) {
     for (int i = 0; i < 3; i++) if ((r[i] & 0xffffffff) != 0xffffffff) f[i] = r[i] & 0xffffffff;
     if (!k) cap_setxuid(o);
     r[0] = 0; return 1; }
-  case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
+  case 148: case 150: { int k = nr == 150; for (int i = 0; i < 3; i++) if (!mem_ok(r[i], 4)) { r[0] = -14; return 1; } for (int i = 0; i < 3; i++) ((uint32_t *)r[i])[0] = fid[k][i]; r[0] = 0; return 1; } /* getresuid getresgid */
   case 54: {                                                    /* fchownat(dfd, path, uid, gid, flags) */
     if ((int)r[4] & ~(0x100 | 0x1000)) { r[0] = -22; return 1; } /* EINVAL, as the kernel (LTP fchownat03) */
     if (r[1] && !((const char *)r[1])[0] && (r[4] & 0x1000)) { /* AT_EMPTY_PATH */
@@ -2639,13 +2835,7 @@ static int hook(long *r, char *scr) {
       /* A hard link of --link2symlink is a symbolic link on disk: the entry says DT_LNK. Linux says DT_REG, and find, fd, Python
          scandir and Node readdir trust it (find -type f found 0 of 2 files). One readlinkat for each DT_LNK entry; other entries cost nothing.
          The store /.l2s is an engine file: the listing of the root of the Linux system leaves it out (ls -a /, du, tar and find of / counted it). */
-      int in_root = 0;
-      if (n > 0 && fr_rootlen) {
-        static uint64_t rdev, rino; static int rknown;
-        if (!rknown) { uint64_t rs[16]; if (sc(79, AT_FDCWD, (long)fr_root, (long)rs, 0, 0, 0) == 0) { rdev = rs[0]; rino = rs[1]; rknown = 1; } else rknown = -1; }
-        uint64_t fs[16];
-        in_root = rknown == 1 && sc(80, fd, (long)fs, 0, 0, 0, 0) == 0 && fs[0] == rdev && fs[1] == rino;
-      }
+      int in_root = n > 0 && fr_rootlen && is_root_dir(fd, "", 0, out);
       long total = n;
       for (long off = 0; off < n;) {
         unsigned char *d = (unsigned char *)r[1] + off; unsigned short rl = *(unsigned short *)(d + 16);
@@ -2671,13 +2861,11 @@ static int hook(long *r, char *scr) {
       if (n == 0 && total > 0) again = 1; /* the buffer held only ".l2s": 0 would mean the end of the listing */
     }
     { /* the folder dev of the Linux system, opened for /dev: after its own entries, the device nodes of the phone that work */
-      static unsigned char dev_done[1024]; static uint64_t ddev, dino; static int dknown;
+      static unsigned char dev_done[1024];
       if (fd >= 0 && fd < 1024) {
         if (n > 0) dev_done[fd] = 0;
         else if (n == 0 && !dev_done[fd] && r[2] >= 1024 && fr_rootlen + 5 < PATHMAX) {
-          if (!dknown) { mcopy(out, fr_root, fr_rootlen); mcopy(out + fr_rootlen, "/dev", 5); uint64_t ds[16]; if (sc(79, AT_FDCWD, (long)out, (long)ds, 0, 0, 0) == 0) { ddev = ds[0]; dino = ds[1]; dknown = 1; } else dknown = -1; }
-          uint64_t fs[16];
-          if (dknown == 1 && sc(80, fd, (long)fs, 0, 0, 0, 0) == 0 && fs[0] == ddev && fs[1] == dino) {
+          if (is_root_dir(fd, "/dev", 1, out)) {
             static const char *const nm[] = {"null", "zero", "full", "random", "urandom", "tty", "ptmx", "shm", "fd", "stdin", "stdout", "stderr", 0};
             static const unsigned char ty[] = {2, 2, 2, 2, 2, 2, 2, 4, 10, 10, 10, 10};
             long off = 0;
@@ -2733,7 +2921,7 @@ static int hook(long *r, char *scr) {
     if (n == 0) { l2s_nlink_fd(r[0], *(uint32_t *)((char *)r[1] + 16), (uint32_t *)((char *)r[1] + 20)); stat_owner(r[0], 0, 1, *(uint32_t *)((char *)r[1] + 16), (uint32_t *)((char *)r[1] + 24), out2); }
     r[0] = n; return 1;
   }
-  case 56:                                                      /* openat */
+  case 56: openat_:                                             /* openat */
     if ((r[2] & 0x404000) == 0x404000) { r[0] = -95; return 1; }   /* O_TMPFILE: Qt then makes a named temp file; linkat of /proc/self/fd/N would make a dangling link */
     if ((e = sysvipc_kind(r)) >= 0) { r[0] = fr_sysv_proc((int)e, r[2]); return 1; } /* ipcs: the SysV objects of sysv.c */
     if (r[1] && (e = fake_cmdline(r[0], (const char *)r[1], r[2], lnk)) != NOFAKE) { r[0] = e; return 1; }
@@ -2748,6 +2936,7 @@ static int hook(long *r, char *scr) {
     /* O_CREAT|O_EXCL does not follow a last symbolic link: EEXIST from the kernel. Without it: the walk followed it and made the target
        (git apply --reject wrote through a .rej link: t4115). */
     TR(1, r[0], !(r[2] & 0x8000) && (r[2] & 0300) != 0300, out);
+    if (r[1] == (long)out && pre(out, "/proc/") && (e = fake_cmdline(AT_FDCWD, out, r[2], lnk)) != NOFAKE) { r[0] = e; return 1; } /* a link led there: /etc/mtab */
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     if (fid[0][1] && fr_dac && (r[2] & 01000000) && r[1]) { /* O_NOATIME: only the owner (Linux). Without it: 0 for a fake user (LTP open02) */
       uint32_t u, g, md; if (fowner(r[0], (const char *)r[1], !(r[2] & 0100000), &u, &g, &md, rest) > 0 && u != fid[0][1]) { r[0] = -1; return 1; }
@@ -2781,14 +2970,36 @@ static int hook(long *r, char *scr) {
     /* A resolve flag (RESOLVE_BENEATH, RESOLVE_IN_ROOT, ...) keeps the path inside the folder of the dirfd, a host folder already.
        A translated path is absolute and fails (GNU tar 1.35: "Cannot open: Invalid cross-device link"). So the path stays as it is.
        Without it: ENOSYS; tar has no fallback for it. */
-    if (no_openat2()) {
-      uint64_t *how = (uint64_t *)r[2];
-      if (how[2] & 0x18) { r[0] = open_beneath(r[0], (const char *)r[1], how, out, out2); return 1; }
-      TR(1, r[0], !(how[0] & 0x8000), out);
-      r[0] = sc(56, r[0], r[1], (long)how[0], (long)how[1], 0, 0); return 1;
+    if (!mem_ok(r[2], 24)) break; /* the kernel gives the error */
+    const uint64_t *how = (const uint64_t *)r[2];
+    if (!how[2] && r[3] == 24 && !(how[0] & ~037777703UL) && !(how[1] & ~07777UL) && (!how[1] || (how[0] & 020000100)) && !((how[0] & 010000000) && (how[0] & ~012140000UL))) {
+      r[2] = (long)how[0]; r[3] = (long)how[1]; nr = 56; goto openat_; /* no resolve flag: openat, with all its rules. Bad flags: EINVAL from the kernel */
     }
-    if (((uint64_t *)r[2])[2] & 0x18) break; /* BENEATH, IN_ROOT: the path is relative to a folder of the host. The others (NO_SYMLINKS, NO_MAGICLINKS, NO_XDEV, CACHED): translate. Without it: no resolve flag got a translation. */
-    TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
+    long a[4] = {r[0], r[1], (long)how[0], (long)how[1]}; const int inr = !!(how[2] & 0x10);
+    if (r[1] && fid[0][1]) { /* a fake user with a resolve flag: its rights, and its new file */
+      if (!(how[2] & 0x18)) { TR(1, r[0], !(how[0] & 0x8000), out); a[1] = r[1]; }
+      while (inr && *(const char *)a[1] == '/') a[1]++;
+      if (!*(const char *)a[1]) a[1] = (long)".";
+      if ((e = dac(56, a)) < 0) { r[0] = e; return 1; }
+      int had = !(how[0] & 0100) || sc(48, a[0], a[1], 0, 0, 0, 0) == 0;
+      long fd = how[2] & 0x18 ? open2_l2s(r[0], (const char *)r[1], how, r[3], out2, rest, lnk) : open2_tr(r, how, out);
+      if (fd >= 0 && !had) new_owner(a[0], (const char *)a[1], fd, 0, rest, out2);
+      r[0] = fd; return 1;
+    }
+    /* BENEATH, IN_ROOT: the path is relative to a folder of the host. The others (NO_SYMLINKS, NO_MAGICLINKS, NO_XDEV, CACHED): translate. Without
+       it: no resolve flag got a translation. EACCES of the fake root: again with the bits it needs, as run_root does for openat. */
+    if (!r[1]) break;
+    const int raw = !!(how[2] & 0x18);
+    if (!raw) TR(1, r[0], !(how[0] & 0x8000), out);
+    long fd = raw ? open2_l2s(r[0], (const char *)r[1], how, r[3], out, out2, lnk) : open2_tr(r, how, out);
+    if (fd == -13 && !fid[0][1]) {
+      const long f = (long)how[0]; uint32_t old; const char *lp = (const char *)r[1];
+      while (inr && *lp == '/') lp++;
+      int l = lend(r[0], lp, !(f & 0100000), ((f & 3) != 1 ? 0400 : 0) | ((f & 3) || (f & 01000) ? 0200 : 0) | ((f & 040000) ? 0100 : 0), &old);
+      if (!l && (l = lend_dir(r[0], lp, rest, (f & 0100) ? 0300 : 0100, &old))) lp = rest;
+      if (l) { fd = raw ? open2_l2s(r[0], (const char *)r[1], how, r[3], out, out2, lnk) : open2_tr(r, how, out); sc(53, r[0], (long)lp, old, 0, 0, 0); }
+    }
+    r[0] = fd; return 1;
   case 79: case 291: case 48: case 439:
     if ((e = sysvipc_kind(r)) >= 0) { /* stat and access of a /proc/sysvipc file: a stat of the made file, mode 0444 (uutils cat stats first).
                                          Without it: ENOENT. */
@@ -2800,7 +3011,8 @@ static int hook(long *r, char *scr) {
       if (n == 0) { if (nr == 79) *(uint32_t *)((char *)r[2] + 16) = 0100444; else *(uint16_t *)((char *)r[4] + 28) = 0100444; }
       r[0] = n; return 1;
     }
-    if (r[1] && pre((const char *)r[1], "/proc/sys/kernel/") && (e = sys_uname((const char *)r[1], 0x80000, lnk)) != NOFAKE) {
+    const char *pp = (const char *)r[1]; if (pp && pp[0] && pp[0] != '/') pp = proc_abs(r[0], pp, lnk);
+    if (pp && pre(pp, "/proc/sys/kernel/") && (e = sys_uname(pp, 0x80000, lnk)) != NOFAKE) {
       /* stat and access of a uname file: the made file, mode 0644 of root (uutils cat stats first) */
       if (nr == 48 || nr == 439) { sc(57, e, 0, 0, 0, 0, 0); r[0] = (r[2] & 1) || ((r[2] & 2) && fid[0][1]) ? -13 : 0; return 1; }
       long n = nr == 79 ? sc(79, e, (long)"", r[2], 0x1000, 0, 0) : sc(291, e, (long)"", 0x1000, r[3], r[4], 0);
@@ -2843,7 +3055,7 @@ static int hook(long *r, char *scr) {
       const char *q = (const char *)r[1]; size_t k = slen(q); while (k > 1 && q[k - 1] == '/') k--;
       if (k && q[k - 1] == '.' && (k == 1 || q[k - 2] == '/')) { r[0] = -22; return 1; }
     }
-    TR(1, r[0], KEEP_L2S, out);
+    TR(1, r[0], KEEP_L2S | KEEP_SLASH, out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long m = (r[2] & 0x200) ? 0 : sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0); /* not for AT_REMOVEDIR */
     if (m > 0) lnk[m] = 0;
@@ -2854,11 +3066,11 @@ static int hook(long *r, char *scr) {
       if (nm[0] == '/' && d + t + 1 < PATHMAX) { mcopy(out2, nm, d); mcopy(out2 + d, lnk, t + 1); mcopy(lnk, out2, d + t + 1); }
     }
     long n = run_root(35, r, rest, out2);
-    if (n == 0) l2s_count(lnk, -1); /* only a count that fastroot keeps (the xattr): the last name deletes the file */
+    if (n == 0) l2s_count(lnk, -1, 0); /* only a count that fastroot keeps (the xattr): the last name deletes the file */
     r[0] = n; return 1;
   }
   case 34: {                                                    /* mkdirat */
-    TR(1, r[0], 0, out);
+    TR(1, r[0], KEEP_SLASH, out);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     long n = run_root(34, r, rest, lnk);
     if (n == 0) new_owner(r[0], (const char *)r[1], -1, 0, rest, out2);
@@ -2893,17 +3105,17 @@ static int hook(long *r, char *scr) {
        count is not set yet. The move holds the store lock, so ENOENT asks again under that lock. uv and pnpm link one cache file
        from many workers. Without it: 5 waits of 0.1 ms; 8 parallel ln lost 1 link in 40 rounds (ENOENT). */
     if (n == -2 || n == -13 || n == -1) {
-      long lk = l2s_lock();
+      l2slk lk = l2s_lock();
       if (n == -2) n = sc(37, r[0], r[1], r[2], r[3], r[4], 0);
       tnum("linkat", n);
       if ((n == -13 || n == -1) && r[1] && r[3] && ((const char *)r[1])[0] == '/' && ((const char *)r[3])[0] == '/')
         n = emulate_link((const char *)r[1], (const char *)r[3], rest, lnk);
-      if (lk >= 0) sc(57, lk, 0, 0, 0, 0, 0);
+      l2s_unlock(lk);
     }
     r[0] = n; return 1;
   }
   case 38: case 276: {                                          /* renameat renameat2: the names move */
-    TR(1, r[0], KEEP_L2S, out); TR(3, r[2], KEEP_L2S, out2);
+    TR(1, r[0], KEEP_L2S | KEEP_SLASH, out); TR(3, r[2], KEEP_L2S | KEEP_SLASH, out2);
     if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; }
     /* A name that this rename replaces can be a link of --link2symlink: its hidden file loses one name. Linux lowers the count of the
        replaced inode. Without it: the count stayed, and the old data stayed in /.l2s with no name (dpkg replaces each file this way). The
@@ -2920,11 +3132,19 @@ static int hook(long *r, char *scr) {
       }
     }
     long n;
+    if (hid && !(nr == 276 && (r[4] & 1))) { /* two names of one file: Linux does nothing. Without it: the old name was gone. NOREPLACE: EEXIST from the kernel */
+      long m = sc(78, r[0], r[1], (long)rest, PATHMAX - 1, 0, 0); uint64_t a[16], b[16];
+      if (m > 0) rest[m] = 0;
+      if (m > 0 && is_l2s(rest) && sc(79, AT_FDCWD, (long)lnk, (long)a, 0x100, 0, 0) == 0) {
+        m = l2s_store(rest, m); int sym = (((uint32_t *)a)[4] & 0170000) == 0120000; /* a hidden symbolic link: by its name in the store */
+        if (sym ? streq(rest, lnk) : sc(79, r[0], r[1], (long)b, 0, 0, 0) == 0 && a[0] == b[0] && a[1] == b[1]) { r[0] = 0; return 1; }
+      }
+    }
     if (hid) { /* run_root writes into its buffers when the call fails with EACCES: then the path is lost, and the count stays as before */
       n = sc(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
       if (n == -13 && fid[0][1] == 0) { hid = 0; n = run_root(nr, r, rest, lnk); }
     } else n = run_root(nr, r, rest, lnk);
-    if (n == 0 && hid) l2s_count(lnk, -1);
+    if (n == 0 && hid) l2s_count(lnk, -1, 0);
     if (n == 0 && r[1] && r[3] && !(nr == 276 && (r[4] & 2))) l2s_moved(r[0], (const char *)r[1], r[2], (const char *)r[3], out, rest, lnk); /* not RENAME_EXCHANGE */
     r[0] = n; return 1;
   }
@@ -2932,21 +3152,22 @@ static int hook(long *r, char *scr) {
     if (nr != 7) TR(0, AT_FDCWD, nr == 5, out);
     const char *nm = (const char *)r[1]; const char *o = OWNX; int i = 0;
     while (nm && o[i] && nm[i] == o[i]) i++;
-    if (!nm || o[i] || nm[i]) return 0;
+    if (!nm || o[i] || nm[i]) { r[0] = run_root(nr, r, rest, lnk); return 1; }
     /* a copy of a stored owner (cp -a, tar --xattrs, rsync -X): the file gets the mark too */
     long n = sc(nr, r[0], r[1], r[2], r[3], r[4], 0), m = mark();
     if (n == 0 && m >= 0) { if (nr == 7) sc(55, r[0], -1, m, 0, 0, 0); else sc(54, AT_FDCWD, r[0], -1, m, nr == 6 ? 0x100 : 0, 0); }
     r[0] = n; return 1;
   }
-  case 45: case 49: TR(0, AT_FDCWD, 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } break; /* truncate chdir */
-  case 43: case 8: case 11: case 14: TR(0, AT_FDCWD, 1, out); break; /* statfs truncate chdir xattr */
-  case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); break; /* lsetxattr lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
+  case 45: case 49: TR(0, AT_FDCWD, 1, out); if (fid[0][1] && (e = dac(nr, r)) < 0) { r[0] = e; return 1; } r[0] = run_root(nr, r, rest, lnk); return 1; /* truncate chdir */
+  case 10: case 16: r[0] = run_root(nr, r, rest, lnk); return 1; /* fgetxattr fremovexattr */
+  case 8: case 11: case 14: case 43: TR(0, AT_FDCWD, 1, out); r[0] = run_root(nr, r, rest, lnk); return 1; /* getxattr listxattr removexattr statfs */
+  case 9: case 12: case 15: TR(0, AT_FDCWD, 0, out); r[0] = run_root(nr, r, rest, lnk); return 1; /* lgetxattr llistxattr lremovexattr: the link itself (cp -a on a folder uses them) */
   case 27: TR(1, AT_FDCWD, 1, out); break;                      /* inotify_add_watch */
   /* Path calls of newer kernels; glibc 2.42 uses none of them yet. Without it: not translated. */
   case 263: TR(4, r[3], !(r[1] & 0x4), out); break;              /* fanotify_mark: FAN_MARK_DONT_FOLLOW */
   case 264: TR(1, r[0], !!(r[4] & 0x400), out); break;           /* name_to_handle_at: AT_SYMLINK_FOLLOW */
   case 428: TR(1, r[0], !(r[2] & 0x100), out); break;            /* open_tree */
-  case 464: case 465: case 466: case 467: TR(1, r[0], !(r[2] & 0x100), out); break; /* getxattrat setxattrat listxattrat removexattrat (6.13) */
+  case 463: case 464: case 465: case 466: case 467: TR(1, r[0], !(r[2] & 0x100), out); break; /* setxattrat getxattrat listxattrat removexattrat (6.13) open_tree_attr (6.15) */
   case 468: case 469: TR(1, r[0], !(r[4] & 0x100), out); break;  /* file_getattr file_setattr (6.17) */
   /* Capabilities of the fake root. The app has none: setpriv, su and daemons that drop them got EPERM. */
   case 167: {                                                    /* prctl */
@@ -2981,16 +3202,16 @@ static int hook(long *r, char *scr) {
       if (el > 0) { if (el > r[3]) el = r[3]; mcopy((char *)r[2], out2, el); r[0] = el; return 1; } }
     TR(1, r[0], 0, out);
     if (r[3] > 0 && r[3] < PATHMAX) { /* a small buffer: strip the root from all of the link, then cut it */
-      long n = sc(78, r[0], r[1], (long)lnk, PATHMAX - 1, 0, 0);
+      long a[6] = {r[0], r[1], (long)lnk, PATHMAX - 1}, n = run_root(78, a, rest, out2);
       if (n > 0) { strip_root(lnk, &n); if (n > r[3]) n = r[3]; mcopy((char *)r[2], lnk, n); }
       r[0] = n; return 1;
     }
-    long n = sc(78, r[0], r[1], r[2], r[3], 0, 0);
+    long n = run_root(78, r, rest, out2);
     if (n > 0) strip_root((char *)r[2], &n);
     r[0] = n; return 1;
   }
   case 200: case 203: {                                         /* bind connect: the path of a unix socket */
-    if (nfake && is_fake(r[0] & 0xffffffff)) { r[0] = 0; return 1; } /* the fake netlink socket: nothing to bind */
+    fakent fe; if (nfake && is_fake(r[0] & 0xffffffff, &fe)) { r[0] = 0; return 1; } /* the fake netlink socket: nothing to bind */
     int fdc; long nl = unix_addr((const char *)r[1], r[2], nr == 203, out2, &fdc, out, rest, lnk);
     if (nl < 0) { r[0] = nl; return 1; }
     if (nl > 0) {
@@ -3068,8 +3289,7 @@ static int hook(long *r, char *scr) {
       int slot = nfake;
       if (e2 < 0 || slot < 0 || slot >= MAXFAKE) { fake_unlock(); if (e2 >= 0) { sc(57, sv[0], 0, 0, 0, 0, 0); sc(57, sv[1], 0, 0, 0, 0, 0); } r[0] = e2 < 0 ? e2 : -24; return 1; }
       fake[slot].fd = sv[0]; fake[slot].peer = sv[1]; fake[slot].ino = ino_of(sv[0]); fake[slot].pino = ino_of(sv[1]); nfake = slot + 1;
-      fake_unlock();
-      fr_tab[64] = 1; /* write goes through the hook from now on: Firefox writes its requests to the netlink socket */
+      fr_tab[64] = 1; fake_unlock(); /* write goes through the hook from now on: Firefox writes its requests to the netlink socket */
       r[0] = sv[0]; return 1;
     }
     if ((r[0] & 0xffffffff) == 16) { /* another netlink protocol: SELinux says EACCES. libaudit (groupadd, useradd, su) goes on
@@ -3078,12 +3298,15 @@ static int hook(long *r, char *scr) {
     }
     return 0;
   case 64: { /* write: only to a fake netlink socket */
-    if (!nfake || !is_fake(r[0] & 0xffffffff)) return 0;
-    r[0] = fake_request(is_fake(r[0] & 0xffffffff) - 1, (const unsigned char *)r[1], r[2], (unsigned char *)out2); return 1;
+    static unsigned nw; fakent fe;
+    if (!nfake) return 0;
+    if (!is_fake(r[0] & 0xffffffff, &fe)) { if (!(++nw & 63)) purge_fake(); return 0; } /* a closed socket: write leaves the hook. Without it: each write of the process went through it for ever */
+    r[0] = fake_request(&fe, (const unsigned char *)r[1], r[2], (unsigned char *)out2); return 1;
   }
   case 204: case 208: case 207: case 212: case 206: case 211: case 209: {
-    if (!nfake || !is_fake(r[0] & 0xffffffff)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; if (nr == 211) cred_fix((long *)r[1], 0); if (nr == 206 || nr == 211) return send_xlate(nr, r, out, out2, rest, lnk); if (nr == 207 || nr == 212) goto recvfix; return 0; }
-    int i = is_fake(r[0] & 0xffffffff) - 1;
+    if ((nr == 211 || nr == 212) && !mem_ok(r[1], 56)) return 0; /* a bad msghdr */
+    fakent fe; const fakent *i = &fe;
+    if (!nfake || !is_fake(r[0] & 0xffffffff, &fe)) { if (nr == 209) goto peercred; if (nr == 204) goto sockname; if (nr == 211) cred_fix((long *)r[1], 0); if (nr == 206 || nr == 211) return send_xlate(nr, r, out, out2, rest, lnk); if (nr == 207 || nr == 212) goto recvfix; return 0; }
     if (nr == 204) { /* getsockname: nl_family, pad, nl_pid, nl_groups */
       unsigned char *sa = (unsigned char *)r[1]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, (unsigned)sc(172, 0, 0, 0, 0, 0, 0)); put32(sa + 8, 0);
       if (r[2]) *(int *)r[2] = 12;
@@ -3096,13 +3319,13 @@ static int hook(long *r, char *scr) {
       r[0] = fake_request(i, (const unsigned char *)iov[0], iov[1], (unsigned char *)out2); return 1;
     }
     if (nr == 207) { /* recvfrom: the reply comes from the kernel (pid 0) */
-      long n = sc(207, fake[i].fd, r[1], r[2], r[3], 0, 0);
+      long n = sc(207, i->fd, r[1], r[2], r[3], 0, 0);
       if (n >= 0 && r[4] && r[5]) { unsigned char *sa = (unsigned char *)r[4]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, 0); put32(sa + 8, 0); *(int *)r[5] = 12; }
       r[0] = n; return 1;
     }
     { /* recvmsg */
       long *mh = (long *)r[1];
-      long n = sc(212, fake[i].fd, r[1], r[2], 0, 0, 0);
+      long n = sc(212, i->fd, r[1], r[2], 0, 0, 0);
       if (n >= 0 && mh[0]) { /* the kernel set msg_namelen to 0 for the unnamed peer: the caller gave room for 12 bytes */ unsigned char *sa = (unsigned char *)mh[0]; put16(sa, 16); put16(sa + 2, 0); put32(sa + 4, 0); put32(sa + 8, 0); *(int *)((char *)mh + 8) = 12; }
       r[0] = n; return 1;
     }

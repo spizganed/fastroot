@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # The known suspects of the gap hunt: calls where fastroot and proot can give different answers. Licence: Apache-2.0.
-# Run it under proot and under fastroot, then compare the two outputs (bench/suspects.sh does both through adb):
+# Run it under proot and under fastroot, then compare the two outputs (bench/run-in.sh runs one command under either):
 #   python3 suspects.py    one line for each probe: "name: answer". An answer that differs is a gap or a fix.
 import ctypes, errno, os, socket, struct, subprocess, sys, tempfile
 

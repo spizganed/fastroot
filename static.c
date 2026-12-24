@@ -12,7 +12,7 @@ typedef uint32_t u32;
 
 extern char fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096], fr_env_trace[320], fr_errs, fr_errs_file[300], fr_env_errs[320];
 extern char fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256], fr_exe[512], fr_trace_file[300];
-extern char fr_trace, fr_switch;
+extern char fr_trace, fr_switch, fr_cache[300]; void fr_cache_init(const char *);
 extern size_t fr_rootlen;
 extern int fr_nbind;
 extern long fr_uid;
@@ -74,6 +74,7 @@ void fr_static_setup(char **envp, int kexec) {
     }
     bi = *end ? end + 1 : end;
   }
+  fr_cache_init(genv(envp, "FR_CACHE"));
   const char *la = genv(envp, "FR_LAUNCH");
   if (la && sl(la) < sizeof fr_launch) { put(fr_launch, sizeof fr_launch, la); cat(fr_env_launch, sizeof fr_env_launch, "FR_LAUNCH=", la); }
   const char *exe = genv(envp, "FR_EXE");
@@ -262,34 +263,54 @@ static int patch_sites(int first, int n, u64 lo, u64 hi) {
 static int scan(u64 lo, u64 hi, int n) {
   u32 *code = (u32 *)lo;
   for (u64 j = 0; j < (hi - lo) / 4 && n < MAXSITES; j++)
-    if (code[j] == FR_SVC0 && want_nr(fr_site_nr(code, j))) sites[n++] = &code[j];
+    if (code[j] == FR_SVC0) { long nr = fr_site_nr(code, j); if (want_nr(nr) || fr_site_merged(code, (hi - lo) / 4, j, nr)) sites[n++] = &code[j]; }
   if (n >= MAXSITES && dbg) { static const char m[] = "launch: more call sites than MAXSITES, the rest is not patched\n"; sc(64, 2, (long)m, sizeof m - 1, 0, 0, 0); }
   return n;
 }
 int fr_patch_text(u64 lo, u64 hi) { int n = scan(lo, hi, 0); return n ? patch_sites(0, n, lo, hi) : 0; }
 
 // ---- the patch of a file mapping: the launcher (program and loader) and, with FR_KEXEC, each mmap with PROT_EXEC (translate.c) ----
-// The site cache: one file for each mapping of a text that is 128 KB or more, in <root>/var/cache/fastroot/m<key>. The key is the file
+// The site cache: one file for each mapping of a text that is 128 KB or more (with 1 MB, curl starts 2 ms slower), in <root>/var/cache/fastroot/m<key>. The key is the file
 // (device, inode, size, mtime), the mapped range and the table of call numbers: a 100 MB library costs one open and one read, not a scan.
 // A site that is no longer a "svc #0" drops the cache, and the scan runs.
-#define CACHE_MAGIC 0x32435246u /* "FRC2" */
+#define CACHE_MAGIC 0x34435246u /* "FRC4": in the keys too. Change it when scan.h finds other sites */
 static u64 fnv(u64 h, const void *p, u64 n) { const unsigned char *b = p; for (u64 i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ULL; return h; }
 static u32 cbuf[2 + MAXSITES];
 static int cache_name(char *path, char kind, u64 key) {
-  static const char dir[] = "/var/cache/fastroot/";
-  if (fr_rootlen + sizeof dir + 17 > 400) return 0;
-  for (u64 i = 0; i < fr_rootlen; i++) path[i] = fr_root[i];
-  u64 k = fr_rootlen;
-  for (u64 i = 0; i < sizeof dir - 1; i++) path[k++] = dir[i];
+  if (fr_cache[0]) cat(path, 380, fr_cache, "/"); else cat(path, 380, fr_root, "/var/cache/fastroot/");
+  u64 k = sl(path);
+  if (k >= 379) return 0;
   path[k++] = kind;
   for (int sh = 60; sh >= 0; sh -= 4) path[k++] = "0123456789abcdef"[(key >> sh) & 15];
   path[k] = 0;
   return 1;
 }
+/* The key holds the inode and the time of a file, so each update and each build of a program leaves its old cache file. Once a day a start that
+   makes a new one deletes the files that nobody used for 7 days. A use of a file older than 2 days renews its time (cache_used). */
+#define DAY 86400L
+typedef struct { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; long size; int blksize, pad2; long blocks, at, atn, mt, mtn, ct, ctn; u32 unused[2]; } fst;
+static long now(void) { long ts[2] = {0, 0}; sc(113, 0, (long)ts, 0, 0, 0, 0); return ts[0]; } /* clock_gettime(CLOCK_REALTIME) */
+static void cache_used(long fd) { fst st; if (!sc(80, fd, (long)&st, 0, 0, 0, 0) && now() - st.mt > 2 * DAY) sc(88, fd, 0, 0, 0, 0, 0); } /* utimensat: now */
+static void cache_sweep(const char *dir) {
+  static u64 ents[1024]; fst st; long t = now(), n;
+  long d = sc(56, -100, (long)dir, 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
+  if (d < 0) return;
+  if (sc(79, d, (long)".swept", (long)&st, 0x100, 0, 0) || t - st.mt > DAY || st.mt > t + DAY) {
+    long f = sc(56, d, (long)".swept", 01 | 0100 | 0100000 | 0x80000 /* O_WRONLY|O_CREAT|O_NOFOLLOW|O_CLOEXEC */, 0644, 0, 0);
+    if (f >= 0) { sc(88, f, 0, 0, 0, 0, 0); sc(57, f, 0, 0, 0, 0, 0); } /* first: another start does not sweep too */
+    while (f >= 0 && (n = sc(61, d, (long)ents, sizeof ents, 0, 0, 0)) > 0)
+      for (long o = 0; o < n;) {
+        char *e = (char *)ents + o; o += *(uint16_t *)(e + 16);
+        if (e[19] != '.' && !sc(79, d, (long)(e + 19), (long)&st, 0x100, 0, 0) && (st.mode & 0170000) == 0100000 && t - st.mt > 7 * DAY) sc(35, d, (long)(e + 19), 0, 0, 0, 0);
+      }
+  }
+  sc(57, d, 0, 0, 0, 0, 0);
+}
 static int cache_load(const char *path, u64 base, const u64 *rlo, const u64 *rhi, int nr) {
   long fd = sc(56, -100, (long)path, 0x80000, 0, 0, 0);
   if (fd < 0) return -1;
   long got = sc(63, fd, (long)cbuf, sizeof cbuf, 0, 0, 0);
+  cache_used(fd);
   sc(57, fd, 0, 0, 0, 0, 0);
   if (got < 8 || cbuf[0] != CACHE_MAGIC || cbuf[1] > MAXSITES || got != (long)(8 + 4 * (u64)cbuf[1])) return -1;
   for (u32 i = 0; i < cbuf[1]; i++) {
@@ -302,13 +323,11 @@ static int cache_load(const char *path, u64 base, const u64 *rlo, const u64 *rhi
 }
 /* A new cache file: tmp gets its name. cache_done gives it the real name: the file appears whole or not. */
 static long cache_new(const char *path, char *tmp) {
-  char dir[420]; u64 k = 0;
-  for (; k < fr_rootlen; k++) dir[k] = fr_root[k];
-  static const char d1[] = "/var/cache", d2[] = "/fastroot";
-  for (u64 i = 0; i < sizeof d1; i++) dir[k + i] = d1[i];
+  char dir[420];
+  if (fr_cache[0]) put(dir, sizeof dir, fr_cache);
+  else { cat(dir, sizeof dir, fr_root, "/var/cache"); sc(34, -100, (long)dir, 0755, 0, 0, 0); cat(dir, sizeof dir, fr_root, "/var/cache/fastroot"); }
   sc(34, -100, (long)dir, 0755, 0, 0, 0);
-  for (u64 i = 0; i < sizeof d2; i++) dir[k + sizeof d1 - 1 + i] = d2[i];
-  sc(34, -100, (long)dir, 0755, 0, 0, 0);
+  cache_sweep(dir);
   u64 pl = sl(path);
   for (u64 i = 0; i < pl; i++) tmp[i] = path[i];
   long tid = sc(178, 0, 0, 0, 0, 0, 0); tmp[pl++] = '.';
@@ -351,6 +370,7 @@ static int img_load(const char *path, u64 tlo, u64 tlen, u64 off) {
       else sc(215, p, h.len, 0, 0, 0, 0);
     } else if (p > 0) sc(215, p, h.len, 0, 0, 0, 0);
   }
+  if (n >= 0) cache_used(fd);
   sc(57, fd, 0, 0, 0, 0, 0);
   return n;
 }
@@ -404,7 +424,6 @@ static void map_lock(void) {
 }
 static void map_unlock(void) { __atomic_store_n(&map_lk, 0, __ATOMIC_RELEASE); }
 
-typedef struct { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; long size; int blksize, pad2; long blocks, at, atn, mt, mtn, ct, ctn; u32 unused[2]; } fst;
 static unsigned char hb[64 + 64 * 56];
 static struct { u64 lo, hi, base, dev, ino; } lastp; /* the last file mapping that map_patch patched; base = addr - off */
 static int map_sites(u64 addr, u64 len, long fd, u64 off);
@@ -436,7 +455,7 @@ static int map_sites(u64 addr, u64 len, long fd, u64 off) {
   u64 tlo = rlo[0] & ~(fr_pg - 1), tlen = ((rhi[0] + fr_pg - 1) & ~(fr_pg - 1)) - tlo;
   ip[0] = 0; img_at = 0;
   if (nr == 1 && total >= (64UL << 10) && total <= IMG_MAX && !want_all && tlo > 2 * IMG_GAP && img_ok()) {
-    u64 v[] = {st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, (u64)st.ct, (u64)st.ctn, off, len, (u64)fr_common};
+    u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, (u64)st.ct, (u64)st.ctn, off, len, (u64)fr_common};
     u64 key = fnv(fnv(fnv(0xcbf29ce484222325ULL, v, sizeof v), want, sizeof want), fr_stub_tmpl, (u64)(fr_stub_end - fr_stub_tmpl));
     if (cache_name(ip, 't', key)) {
       if ((n = img_load(ip, tlo, tlen, off + (tlo - addr))) >= 0) return n;
@@ -444,7 +463,7 @@ static int map_sites(u64 addr, u64 len, long fd, u64 off) {
     }
   }
   if (total >= (128UL << 10) && !want_all) {
-    u64 v[7] = {st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, off, len};
+    u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, off, len};
     u64 key = fnv(fnv(0xcbf29ce484222325ULL, v, sizeof v), want, sizeof want);
     use = cache_name(path, 'm', key);
     if (use) n = cache_load(path, addr, rlo, rhi, nr);

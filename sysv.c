@@ -10,6 +10,7 @@
 // A header has a lock (a futex word) and a sequence number. A process that must wait (semop, msgsnd, msgrcv) waits on the
 // sequence with FUTEX_WAIT; a change bumps it and wakes all. Futexes on a shared file mapping work across processes.
 // The root user owns all: no permission checks. SEM_UNDO is undone at exit_group (not after a kill by a signal, not after exec).
+// A removed segment that a killed process left behind goes when the next object is made.
 // /proc/sysvipc/{shm,sem,msg} are made from the files (ipcs). The header lock holds the pid of its owner, and a segment keeps the pids
 // that attached: a killed process leaves no lock and no attach. nattch comes from the mappings in /proc/<pid>/maps (fork, exec, kill
 // as on Linux). Not done: MSG_COPY.
@@ -43,7 +44,7 @@ typedef struct {
   int64_t atime, dtime, ctime;  /* shm: at, dt, change; sem: op, -, change; msg: snd, rcv, change */
   int32_t cpid, lpid;           /* shm: creator, last at/dt; sem: -, last op; msg: last snd, last rcv */
   uint64_t nattch;              /* shm: attaches; msg: number of messages */
-  uint64_t used;                /* msg: bytes in the file (with the entry headers) */
+  uint64_t used;                /* msg: bytes in the file (with the entry headers); sem: a random stamp of the set (SEM_UNDO) */
   uint64_t cbytes;              /* msg: bytes of text in the queue */
 } hdr;
 #define MSGCAP 65536UL /* the room for messages in a queue file: qbytes is at most this */
@@ -55,35 +56,45 @@ static int gone_pid(int p) { return p > 0 && sc(129, p, 0, 0, 0, 0, 0) == -3; }
    does not block the object for ever: a waiter checks the owner every second and takes the lock of a dead owner. Without it: 0, 1, 2 (no
    owner), and PostgreSQL hung on the old semaphores after a kill. Values 1 and 2 of an old version count as an owner that is gone. */
 #define WAITERS 0x80000000u
-static void lock(hdr *h) {
-  uint32_t me = (uint32_t)pid(), c = 0;
-  if (__atomic_compare_exchange_n(&h->lock, &c, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+/* Signals are blocked while a lock is held (not SIGSYS: the seccomp filter of Android sends it). A handler that called semop or
+   _exit inside the lock of its own thread waited for itself for ever. */
+static uint64_t block(void) { uint64_t all = ~(1ULL << (31 - 1)), old = 0; sc(135, 0 /* SIG_BLOCK */, (long)&all, (long)&old, 8, 0, 0); return old; }
+static void restore(uint64_t m) { sc(135, 2 /* SIG_SETMASK */, (long)&m, 0, 8, 0, 0); }
+/* Returns the signal mask for unlock. */
+static uint64_t lock(hdr *h) {
+  uint64_t m = block(); uint32_t me = (uint32_t)pid(), c = 0;
+  if (__atomic_compare_exchange_n(&h->lock, &c, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return m;
   for (;;) {
-    if (!c) { if (__atomic_compare_exchange_n(&h->lock, &c, me | WAITERS, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return; continue; }
+    if (!c) { if (__atomic_compare_exchange_n(&h->lock, &c, me | WAITERS, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return m; continue; }
     if (!(c & WAITERS) && !__atomic_compare_exchange_n(&h->lock, &c, c | WAITERS, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
     c |= WAITERS;
     long ts[2] = {1, 0};
     if (sc(98, (long)&h->lock, 0 /* FUTEX_WAIT */, c, (long)ts, 0, 0) == E(ETIMEDOUT_)) {
       uint32_t o = c & ~WAITERS;
-      if ((o <= 2 || gone_pid((int)o)) && __atomic_compare_exchange_n(&h->lock, &c, me | WAITERS, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+      if ((o <= 2 || gone_pid((int)o)) && __atomic_compare_exchange_n(&h->lock, &c, me | WAITERS, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return m;
     }
     c = __atomic_load_n(&h->lock, __ATOMIC_RELAXED);
   }
 }
-static void unlock(hdr *h) { if (__atomic_exchange_n(&h->lock, 0, __ATOMIC_RELEASE) & WAITERS) sc(98, (long)&h->lock, 1 /* FUTEX_WAKE */, 1, 0, 0, 0); }
+static void unlock(hdr *h, uint64_t m) {
+  if (__atomic_exchange_n(&h->lock, 0, __ATOMIC_RELEASE) & WAITERS) sc(98, (long)&h->lock, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+  restore(m);
+}
 static void changed(hdr *h) { __atomic_add_fetch(&h->seq, 1, __ATOMIC_RELEASE); sc(98, (long)&h->seq, 1, 0x7fffffff, 0, 0, 0); }
-/* Waits until seq changes from s (the lock is not held). deadline: 0 = none, else CLOCK_MONOTONIC in ns. */
+/* Waits until seq changes from s (the lock is not held). deadline: 0 = none, else CLOCK_MONOTONIC in ns.
+   The wait always has a timeout: the kernel restarts a FUTEX_WAIT without one after a handler with SA_RESTART, and Linux never
+   restarts semop, msgsnd and msgrcv. Without it: a program with signal() and alarm() as its timeout hung. */
 static long wait_seq(hdr *h, uint32_t s, long deadline) {
-  long ts[2], *tp = 0;
+  long ts[2] = {3600, 0};
   if (deadline) {
     long t[2]; sc(113, 1, (long)t, 0, 0, 0, 0);
     long left = deadline - (t[0] * 1000000000L + t[1]);
     if (left <= 0) return E(EAGAIN_);
-    ts[0] = left / 1000000000L; ts[1] = left % 1000000000L; tp = ts;
+    ts[0] = left / 1000000000L; ts[1] = left % 1000000000L;
   }
-  long r = sc(98, (long)&h->seq, 0, s, (long)tp, 0, 0);
+  long r = sc(98, (long)&h->seq, 0, s, (long)ts, 0, 0);
   if (r == E(EINTR_)) return r;
-  if (r == E(ETIMEDOUT_)) return E(EAGAIN_);
+  if (r == E(ETIMEDOUT_) && deadline) return E(EAGAIN_);
   return 0;
 }
 
@@ -120,8 +131,8 @@ static struct { long id; hdr *h; size_t len; } cache[3][NC];
 static const char *const KIND[3] = {"shm", "sem", "msg"};
 static uint32_t cache_lk;
 static struct { hdr *h; size_t len; } dead[32]; static unsigned ndead;
-static void cache_lock(void) { for (int n = 0; n < 200000 && __atomic_exchange_n(&cache_lk, 1, __ATOMIC_ACQUIRE); n++) if (n > 100) sc(124, 0, 0, 0, 0, 0, 0); }
-static void cache_unlock(void) { __atomic_store_n(&cache_lk, 0, __ATOMIC_RELEASE); }
+static uint64_t cache_lock(void) { uint64_t m = block(); for (int n = 0; n < 200000 && __atomic_exchange_n(&cache_lk, 1, __ATOMIC_ACQUIRE); n++) if (n > 100) sc(124, 0, 0, 0, 0, 0, 0); return m; }
+static void cache_unlock(uint64_t m) { __atomic_store_n(&cache_lk, 0, __ATOMIC_RELEASE); restore(m); }
 static void bury(hdr *h, size_t len) { /* [cache_lk] is held */
   unsigned i = ndead++ % 32;
   if (dead[i].h) sc(215, (long)dead[i].h, dead[i].len, 0, 0, 0, 0);
@@ -130,38 +141,60 @@ static void bury(hdr *h, size_t len) { /* [cache_lk] is held */
 
 static size_t flen(int kind, int64_t size) {
   if (kind == 0) return PG;
-  if (kind == 1) return (sizeof(hdr) + (size_t)size * 16 + PG - 1) & ~(PG - 1);
+  if (kind == 1) return (sizeof(hdr) + (size_t)size * 20 + PG - 1) & ~(PG - 1); /* 16 bytes of sem, then 4 of its SETVAL count */
   return (sizeof(hdr) + MSGCAP + PG - 1) & ~(PG - 1);
 }
 /* The header of object id, mapped; or an error. A removed object is dropped from the cache (its id can come back). A removed
-   segment of shared memory is mapped again as long as its file is there: it stays valid until its last detach, as on Linux. */
-static long get(int kind, long id, hdr **out) {
+   segment of shared memory is mapped again as long as its file is there: it stays valid until its last detach, as on Linux.
+   ENOENT: there is no such object. Other errors (EMFILE, ENOMEM) say nothing about it. */
+static long find(int kind, long id, hdr **out) {
   if (id < 0) return E(EINVAL_);
   long res;
-  cache_lock();
+  uint64_t sm = cache_lock();
   for (int i = 0; i < NC; i++) if (cache[kind][i].h && cache[kind][i].id == id) {
     hdr *h = cache[kind][i].h;
-    if (!__atomic_load_n(&h->removed, __ATOMIC_ACQUIRE)) { *out = h; cache_unlock(); return 0; }
+    if (!__atomic_load_n(&h->removed, __ATOMIC_ACQUIRE)) { *out = h; cache_unlock(sm); return 0; }
     bury(h, cache[kind][i].len); cache[kind][i].h = 0;
   }
   char p[440]; name(p, KIND[kind], id);
   long fd = sc(56, AT_FDCWD, (long)p, 2 | 0x80000, 0, 0, 0);
-  if (fd < 0) { cache_unlock(); return E(EINVAL_); }
+  if (fd < 0) { cache_unlock(sm); return fd; }
   hdr t; long n = sc(67, fd, (long)&t, sizeof t, 0, 0, 0);
-  if (n != sizeof t || t.magic != MAGIC) { sc(57, fd, 0, 0, 0, 0, 0); cache_unlock(); return E(EINVAL_); }
+  if (n != sizeof t || t.magic != MAGIC) { sc(57, fd, 0, 0, 0, 0, 0); cache_unlock(sm); return n < 0 ? n : E(ENOENT_); }
   size_t len = flen(kind, t.size);
+  if (kind == 1) sc(46, fd, len, 0, 0, 0, 0); /* a set of an older build is shorter: room for the SETVAL counts (it only grows) */
   long m = mapfile(fd, len, 0);
   sc(57, fd, 0, 0, 0, 0, 0);
-  if (m < 0 && m > -4096) { cache_unlock(); return m; }
+  if (m < 0 && m > -4096) { cache_unlock(sm); return m; }
   hdr *h = (hdr *)m;
-  if (kind != 0 && h->removed) { sc(215, m, len, 0, 0, 0, 0); cache_unlock(); return E(EIDRM_); }
+  if (kind != 0 && h->removed) { sc(215, m, len, 0, 0, 0, 0); cache_unlock(sm); return E(EIDRM_); }
   int slot = -1;
   for (int i = 0; i < NC && slot < 0; i++) if (!cache[kind][i].h) slot = i;
   if (slot < 0) { slot = (int)(id % NC); bury(cache[kind][slot].h, cache[kind][slot].len); }
   cache[kind][slot].id = id; cache[kind][slot].h = h; cache[kind][slot].len = len;
-  *out = h; res = 0; cache_unlock();
+  *out = h; res = 0; cache_unlock(sm);
   return res;
 }
+/* find for a call with an id: no such object is EINVAL. */
+static long get(int kind, long id, hdr **out) { long e = find(kind, id, out); return e == E(ENOENT_) ? E(EINVAL_) : e; }
+
+/* The key link goes when it still points to id. It is read again: another process can have made a new one. */
+static void unkey(int kind, int32_t key, long id) {
+  if (!key) return;
+  char kp[440], t[32]; keyname(kp, KIND[kind], key);
+  long n = sc(78, AT_FDCWD, (long)kp, (long)t, sizeof t - 1, 0, 0);
+  long v = 0; for (long i = 0; i < n; i++) v = v * 10 + (t[i] - '0');
+  if (n > 0 && v == id) sc(35, AT_FDCWD, (long)kp, 0, 0, 0, 0);
+}
+static void rmfile(int kind, long id) { char p[440]; name(p, KIND[kind], id); sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0); }
+/* The id of the file name "<kind>.<id>", else -1. */
+static long idof(const char *nm, int kind) {
+  const char *p = KIND[kind]; while (*p) if (*nm++ != *p++) return -1;
+  if (*nm++ != '.' || !*nm) return -1;
+  long id = 0; while (*nm >= '0' && *nm <= '9') id = id * 10 + (*nm++ - '0');
+  return *nm ? -1 : id;
+}
+static void sweep(void);
 
 /* shmget semget msgget. size: shm bytes, sem nsems, msg 0. */
 static long xget(int kind, int32_t key, int64_t size, long flg) {
@@ -171,22 +204,25 @@ static long xget(int kind, int32_t key, int64_t size, long flg) {
     if (key != 0) {
       keyname(kp, KIND[kind], key);
       long n = sc(78, AT_FDCWD, (long)kp, (long)t, sizeof t - 1, 0, 0); /* readlinkat */
+      if (n < 0 && n != E(ENOENT_)) return n;
       if (n > 0) {
         t[n] = 0; long id = 0; for (long i = 0; i < n; i++) id = id * 10 + (t[i] - '0');
-        hdr *h; long e = get(kind, id, &h);
+        hdr *h; long e = find(kind, id, &h);
         if (e == 0) {
           if ((flg & IPC_CREAT) && (flg & IPC_EXCL)) return E(EEXIST_);
           if (kind == 0 && size > h->size) return E(EINVAL_);
           if (kind == 1 && size > h->size) return E(EINVAL_);
           return id;
         }
-        sc(35, AT_FDCWD, (long)kp, 0, 0, 0, 0); /* a key of an object that is gone */
+        if (e != E(ENOENT_) && e != E(EIDRM_)) return e; /* EMFILE, ENOMEM: the object lives, its key stays */
+        unkey(kind, key, id); /* a key of an object that is gone */
         continue;
       }
       if (!(flg & IPC_CREAT)) return E(ENOENT_);
     }
     if (kind == 0 && (size < 1 || size > (1L << 40))) return E(EINVAL_);
     if (kind == 1 && (size < 1 || size > 32000)) return E(EINVAL_);
+    sweep();
     /* a new id: a file made with O_EXCL */
     long id = -1, fd = -1, start = (pid() * 7919) % 30000;
     for (long i = 0; i < 32768 && fd < 0; i++) {
@@ -199,6 +235,7 @@ static long xget(int kind, int32_t key, int64_t size, long flg) {
     long total = kind == 0 ? (long)(PG + ((size + PG - 1) & ~(PG - 1))) : (long)len;
     long e = sc(46, fd, total, 0, 0, 0, 0); /* ftruncate */
     hdr h; zero(&h, sizeof h);
+    if (kind == 1) sc(278, (long)&h.used, sizeof h.used, 1 /* GRND_NONBLOCK */, 0, 0, 0); /* the stamp of SEM_UNDO */
     h.magic = MAGIC; h.key = key; h.mode = flg & 0777; h.size = kind == 2 ? 16384 : size; h.ctime = now(); h.cpid = (int32_t)pid();
     if (e == 0) e = sc(68, fd, (long)&h, sizeof h, 0, 0, 0) == sizeof h ? 0 : E(ENOSPC_); /* pwrite64 */
     sc(57, fd, 0, 0, 0, 0, 0);
@@ -214,16 +251,6 @@ static long xget(int kind, int32_t key, int64_t size, long flg) {
   return E(EAGAIN_);
 }
 
-/* The key link of an object goes when it is removed: the key is free again (as IPC_PRIVATE on Linux). */
-static void unkey(int kind, hdr *h, long id) {
-  if (!h->key) return;
-  char kp[440], t[32]; keyname(kp, KIND[kind], h->key);
-  long n = sc(78, AT_FDCWD, (long)kp, (long)t, sizeof t - 1, 0, 0);
-  long v = 0; for (long i = 0; i < n; i++) v = v * 10 + (t[i] - '0');
-  if (n > 0 && v == id) sc(35, AT_FDCWD, (long)kp, 0, 0, 0, 0);
-}
-static void rmfile(int kind, long id) { char p[440]; name(p, KIND[kind], id); sc(35, AT_FDCWD, (long)p, 0, 0, 0, 0); }
-
 static void perm_out(char *b, hdr *h, long id) { /* struct ipc64_perm: key uid gid cuid cgid mode, seq at 24 */
   zero(b, 48); *(int32_t *)b = h->key; *(uint32_t *)(b + 20) = h->mode; *(uint16_t *)(b + 24) = (uint16_t)(id >> 15);
 }
@@ -231,7 +258,18 @@ static void perm_out(char *b, hdr *h, long id) { /* struct ipc64_perm: key uid g
 /* ---- shared memory ---- */
 #define NATT 256
 static struct { unsigned long addr, len; long id; int pid; } att[NATT]; /* pid: the process that attached (a fork child inherits the entry and the mapping) */
-static uint32_t att_lock;
+static uint32_t att_lock; /* the pid of the owner */
+/* The lock is memory of this process: another pid in it was copied by a fork while a thread held it. Without it: the child
+   spun for ever on a full core. */
+static uint64_t att_take(void) {
+  uint64_t m = block(); uint32_t me = (uint32_t)pid(), c = 0;
+  while (!__atomic_compare_exchange_n(&att_lock, &c, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (c != me && __atomic_compare_exchange_n(&att_lock, &c, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+    sc(124, 0, 0, 0, 0, 0, 0); c = 0;
+  }
+  return m;
+}
+static void att_drop(uint64_t m) { __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE); restore(m); }
 
 /* The attaches of each process, in the header page of a segment (offset 1024; the old header page has zeros there). nattch counts
    them; prune drops the attaches of a process that is gone (a kill: no exit_group). Without it: a killed process kept its attaches, and
@@ -296,15 +334,16 @@ static long users(long id, int skip) {
 }
 /* nattch from the scan; the pids of the header when there is no scan. The scan runs before the lock: it reads many files. */
 static void recount(hdr *h, long id, int skip) {
+  uint64_t sm;
   long n = users(id, skip);
-  lock(h); if (n >= 0) h->nattch = (uint64_t)n; else prune(h); unlock(h);
+  sm = lock(h); if (n >= 0) h->nattch = (uint64_t)n; else prune(h); unlock(h, sm);
 }
 static long x_shmat(long id, unsigned long addr, long flg) {
   hdr *h; long e = get(0, id, &h); if (e) return e;
   if (setdir()) return E(ENOMEM_);
   char p[440]; name(p, "shm", id);
   long fd = sc(56, AT_FDCWD, (long)p, ((flg & 010000) ? 0 : 2) | 0x80000, 0, 0, 0);
-  if (fd < 0) return E(EIDRM_);
+  if (fd < 0) return fd == E(ENOENT_) ? E(EIDRM_) : fd; /* EMFILE: the segment is not gone */
   if (flg & 020000) addr &= ~(4 * PG - 1); /* SHM_RND, SHMLBA */
   else if (addr & (PG - 1)) { sc(57, fd, 0, 0, 0, 0, 0); return E(EINVAL_); }
   size_t len = ((size_t)h->size + PG - 1) & ~(PG - 1);
@@ -313,32 +352,33 @@ static long x_shmat(long id, unsigned long addr, long flg) {
   long m = sc(222, addr, len, prot, mf, fd, PG);
   sc(57, fd, 0, 0, 0, 0, 0);
   if (m < 0 && m > -4096) return m == E(EEXIST_) ? E(EINVAL_) : m;
-  while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
+  uint64_t sm = att_take();
   int ok = 0;
   for (int i = 0; i < NATT && !ok; i++) if (!att[i].addr) { att[i].addr = m; att[i].len = len; att[i].id = id; att[i].pid = (int)pid(); ok = 1; }
-  __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
+  att_drop(sm);
   if (!ok) { sc(215, m, len, 0, 0, 0, 0); return E(ENOMEM_); }
-  lock(h); h->nattch++; att_count(h, (int)pid(), 1); h->atime = now(); h->lpid = (int32_t)pid(); unlock(h);
+  sm = lock(h); h->nattch++; att_count(h, (int)pid(), 1); h->atime = now(); h->lpid = (int32_t)pid(); unlock(h, sm);
   return m;
 }
 /* One attach less: the header of segment id, and the file goes when the segment is removed and the last attach is gone. */
 static void shm_detach_hdr(long id, int skip) {
+  uint64_t sm;
   char p[440]; name(p, "shm", id);
   long fd = sc(56, AT_FDCWD, (long)p, 2 | 0x80000, 0, 0, 0);
   if (fd < 0) return;
   long m = mapfile(fd, PG, 0); sc(57, fd, 0, 0, 0, 0, 0);
   if (m < 0 && m > -4096) return;
   hdr *h = (hdr *)m; int gone = 0;
-  lock(h); if (h->nattch) h->nattch--; att_count(h, (int)pid(), -1); h->dtime = now(); h->lpid = (int32_t)pid(); gone = h->removed && !h->nattch; unlock(h);
+  sm = lock(h); if (h->nattch) h->nattch--; att_count(h, (int)pid(), -1); h->dtime = now(); h->lpid = (int32_t)pid(); gone = h->removed && !h->nattch; unlock(h, sm);
   if (h->removed) { recount(h, id, skip); gone = !h->nattch; } /* a fork child can still map it */
   sc(215, m, PG, 0, 0, 0, 0);
   if (gone) rmfile(0, id);
 }
 static long x_shmdt(unsigned long addr) {
   long id = -1; unsigned long len = 0; int mine = 0, me = (int)pid();
-  while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
+  uint64_t sm = att_take();
   for (int i = 0; i < NATT; i++) if (att[i].addr == addr) { id = att[i].id; len = att[i].len; mine = att[i].pid == me; att[i].addr = 0; break; }
-  __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
+  att_drop(sm);
   if (id < 0) return E(EINVAL_);
   sc(215, addr, len, 0, 0, 0, 0);
   /* An attach that a fork child inherited was counted by its parent only: no change of the count. Without it: the child's detach
@@ -352,13 +392,38 @@ static void shm_exit(void) {
   int me = (int)pid();
   for (int i = 0; i < NATT; i++) {
     long id = -1;
-    while (__atomic_exchange_n(&att_lock, 1, __ATOMIC_ACQUIRE)) ;
+    uint64_t sm = att_take();
     if (att[i].addr && att[i].pid == me) { id = att[i].id; att[i].addr = 0; }
-    __atomic_store_n(&att_lock, 0, __ATOMIC_RELEASE);
+    att_drop(sm);
     if (id >= 0) shm_detach_hdr(id, 1);
   }
 }
+/* A segment that was removed while attached goes at its last detach. A process that is killed has none: its file stayed for ever.
+   So before a new object is made, removed segments with no user go. Cheap first: no /proc scan while a pid that attached lives. */
+static void sweep(void) {
+  long dfd = sc(56, AT_FDCWD, (long)dir, 040000 | 0x80000, 0, 0, 0);
+  if (dfd < 0) return;
+  char buf[1024];
+  for (long n; (n = sc(61, dfd, (long)buf, sizeof buf, 0, 0, 0)) > 0;)
+    for (long o = 0; o < n;) {
+      long id = idof(buf + o + 19, 0); o += *(uint16_t *)(buf + o + 16);
+      if (id < 0) continue;
+      char p[440]; name(p, "shm", id);
+      long fd = sc(56, AT_FDCWD, (long)p, 2 | 0x80000, 0, 0, 0);
+      if (fd < 0) continue;
+      hdr t; long m = -1; /* read before the map: a file that another process makes now is still empty */
+      if (sc(67, fd, (long)&t, sizeof t, 0, 0, 0) == sizeof t && t.magic == MAGIC && t.removed) m = mapfile(fd, PG, 0);
+      sc(57, fd, 0, 0, 0, 0, 0);
+      if (m < 0 && m > -4096) continue;
+      hdr *h = (hdr *)m; int live = 0;
+      for (int i = 0; i < NAP; i++) { int q = APIDS(h)[i].pid; if (q && !gone_pid(q)) live = 1; }
+      if (!live) { recount(h, id, 0); if (!h->nattch) rmfile(0, id); } /* a fork child can still map it */
+      sc(215, m, PG, 0, 0, 0, 0);
+    }
+  sc(57, dfd, 0, 0, 0, 0, 0);
+}
 static long x_shmctl(long id, long cmd, char *buf) {
+  uint64_t sm;
   cmd &= ~0x100L; /* IPC_64 */
   if (setdir()) return E(ENOMEM_);
   if (cmd == IPC_INFO || cmd == 14 /* SHM_INFO */) {
@@ -376,10 +441,10 @@ static long x_shmctl(long id, long cmd, char *buf) {
     *(int64_t *)(buf + 48) = h->size; *(int64_t *)(buf + 56) = h->atime; *(int64_t *)(buf + 64) = h->dtime; *(int64_t *)(buf + 72) = h->ctime;
     *(int32_t *)(buf + 80) = h->cpid; *(int32_t *)(buf + 84) = h->lpid; *(uint64_t *)(buf + 88) = h->nattch;
     return cmd == IPC_STAT ? 0 : id;
-  case IPC_SET: if (!buf) return E(EFAULT_); lock(h); h->mode = *(uint32_t *)(buf + 20) & 0777; h->ctime = now(); unlock(h); return 0;
+  case IPC_SET: if (!buf) return E(EFAULT_); sm = lock(h); h->mode = *(uint32_t *)(buf + 20) & 0777; h->ctime = now(); unlock(h, sm); return 0;
   case IPC_RMID: {
     recount(h, id, 0);
-    lock(h); int gone = !h->nattch; h->removed = 1; unkey(0, h, id); unlock(h);
+    sm = lock(h); int gone = !h->nattch; h->removed = 1; unkey(0, h->key, id); unlock(h, sm);
     if (gone) rmfile(0, id);
     return 0;
   }
@@ -392,31 +457,42 @@ static long x_shmctl(long id, long cmd, char *buf) {
 typedef struct { int32_t val, pid, ncnt, zcnt; } sem;
 #define SEMS(h) ((sem *)((char *)(h) + sizeof(hdr)))
 
+/* The SETVAL and SETALL count of each semaphore, after the semaphores. With the random stamp of the set it says whether an undo
+   entry is still valid: SETVAL drops the undo of all processes, and an id comes back at once after IPC_RMID. Without it: the undo of
+   an old value or of an old set changed the new one. */
+#define SETS(h) ((uint32_t *)(SEMS(h) + (h)->size))
+static uint64_t stamp(hdr *h, int num) { return h->used + SETS(h)[num]; }
+
 /* SEM_UNDO: the changes of this process, undone at its exit. pid: the process that made the entry (a fork child has none). */
 #define NUNDO 256
-static struct { long id; int num, adj, pid; } undo[NUNDO];
-static void undo_add(long id, int num, int op) {
-  int me = (int)pid(), free = -1;
+static struct { long id; int num, adj, pid; uint64_t stamp; } undo[NUNDO];
+static void undo_add(hdr *h, long id, int num, int op) {
+  int me = (int)pid(), free = -1; uint64_t st = stamp(h, num);
   for (int i = 0; i < NUNDO; i++) {
-    if (undo[i].pid == me && undo[i].id == id && undo[i].num == num) { undo[i].adj -= op; return; }
+    if (undo[i].pid == me && undo[i].id == id && undo[i].num == num) {
+      if (undo[i].stamp != st) { undo[i].stamp = st; undo[i].adj = 0; }
+      undo[i].adj -= op; return;
+    }
     if (free < 0 && undo[i].pid != me) free = i;
   }
-  if (free >= 0) { undo[free].id = id; undo[free].num = num; undo[free].adj = -op; undo[free].pid = me; }
+  if (free >= 0) { undo[free].id = id; undo[free].num = num; undo[free].adj = -op; undo[free].pid = me; undo[free].stamp = st; }
 }
 void fr_sysv_exit(void) {
+  uint64_t sm;
   shm_exit();
   int me = (int)pid();
   for (int i = 0; i < NUNDO; i++) {
     if (undo[i].pid != me || !undo[i].adj) continue;
     hdr *h; if (get(1, undo[i].id, &h)) continue;
-    lock(h);
-    if (!h->removed && undo[i].num < h->size) { sem *s = (sem *)((char *)h + sizeof(hdr)) + undo[i].num; int v = s->val + undo[i].adj; s->val = v < 0 ? 0 : v > 32767 ? 32767 : v; changed(h); }
-    unlock(h);
+    sm = lock(h);
+    if (!h->removed && undo[i].num < h->size && stamp(h, undo[i].num) == undo[i].stamp) { sem *s = SEMS(h) + undo[i].num; int v = s->val + undo[i].adj; s->val = v < 0 ? 0 : v > 32767 ? 32767 : v; changed(h); }
+    unlock(h, sm);
     undo[i].adj = 0;
   }
 }
 
 static long x_semop(long id, const uint16_t *ops, long nops, const long *timeout) {
+  uint64_t sm;
   if (nops < 1 || nops > 500) return nops < 1 ? E(EINVAL_) : E(E2BIG_S);
   if (!ops) return E(EFAULT_);
   hdr *h; long e = get(1, id, &h); if (e) return e;
@@ -428,31 +504,35 @@ static long x_semop(long id, const uint16_t *ops, long nops, const long *timeout
   }
   for (long i = 0; i < nops; i++) if (ops[i * 3] >= h->size) return E(EFBIG_);
   for (;;) {
-    lock(h);
-    if (h->removed) { unlock(h); return E(EIDRM_); }
-    sem *s = SEMS(h); long block = -1;
-    for (long i = 0; i < nops && block < 0; i++) {
-      int n = ops[i * 3]; int16_t op = (int16_t)ops[i * 3 + 1];
-      if (op < 0 && s[n].val + op < 0) block = i;
-      if (op == 0 && s[n].val != 0) block = i;
-      if (op > 0 && s[n].val + op > 32767) { unlock(h); return E(ERANGE_); }
+    sm = lock(h);
+    if (h->removed) { unlock(h, sm); return E(EIDRM_); }
+    sem *s = SEMS(h); long block = -1, done = 0, err = 0;
+    /* One after the other, each on the result of those before it; when one cannot go on, those before it are taken back. */
+    for (; done < nops; done++) {
+      int n = ops[done * 3]; int16_t op = (int16_t)ops[done * 3 + 1];
+      if (op ? s[n].val + op < 0 : s[n].val != 0) { block = done; break; }
+      if (s[n].val + op > 32767) { err = E(ERANGE_); break; }
+      s[n].val += op;
     }
+    if (done < nops) for (long i = done; i--;) s[ops[i * 3]].val -= (int16_t)ops[i * 3 + 1];
+    if (err) { unlock(h, sm); return err; }
     if (block < 0) {
-      for (long i = 0; i < nops; i++) { int n = ops[i * 3]; s[n].val += (int16_t)ops[i * 3 + 1]; s[n].pid = (int32_t)pid(); }
-      for (long i = 0; i < nops; i++) if ((ops[i * 3 + 2] & 0x1000) && (int16_t)ops[i * 3 + 1]) undo_add(id, ops[i * 3], (int16_t)ops[i * 3 + 1]);
-      h->atime = now(); changed(h); unlock(h);
+      for (long i = 0; i < nops; i++) s[ops[i * 3]].pid = (int32_t)pid();
+      for (long i = 0; i < nops; i++) if ((ops[i * 3 + 2] & 0x1000) && (int16_t)ops[i * 3 + 1]) undo_add(h, id, ops[i * 3], (int16_t)ops[i * 3 + 1]);
+      h->atime = now(); changed(h); unlock(h, sm);
       return 0;
     }
-    if (ops[block * 3 + 2] & IPC_NOWAIT) { unlock(h); return E(EAGAIN_); }
+    if (ops[block * 3 + 2] & IPC_NOWAIT) { unlock(h, sm); return E(EAGAIN_); }
     int n = ops[block * 3]; int z = (int16_t)ops[block * 3 + 1] == 0;
     if (z) s[n].zcnt++; else s[n].ncnt++;
-    uint32_t q = h->seq; unlock(h);
+    uint32_t q = h->seq; unlock(h, sm);
     long w = wait_seq(h, q, deadline);
-    lock(h); if (z) s[n].zcnt--; else s[n].ncnt--; unlock(h);
+    sm = lock(h); if (z) s[n].zcnt--; else s[n].ncnt--; unlock(h, sm);
     if (w) return w;
   }
 }
 static long x_semctl(long id, long n, long cmd, long arg) {
+  uint64_t sm;
   cmd &= ~0x100L;
   if (setdir()) return E(ENOMEM_);
   if (cmd == IPC_INFO || cmd == 19 /* SEM_INFO */) {
@@ -465,7 +545,7 @@ static long x_semctl(long id, long n, long cmd, long arg) {
   sem *s = SEMS(h); long r = 0;
   int one = cmd == 11 || cmd == 12 || cmd == 14 || cmd == 15 || cmd == 16;
   if (one && (n < 0 || n >= h->size)) return E(EINVAL_);
-  lock(h);
+  sm = lock(h);
   switch (cmd) {
   case 11: r = s[n].pid; break;                                   /* GETPID */
   case 12: r = s[n].val; break;                                   /* GETVAL */
@@ -473,12 +553,12 @@ static long x_semctl(long id, long n, long cmd, long arg) {
   case 15: r = s[n].zcnt; break;                                  /* GETZCNT */
   case 16:                                                        /* SETVAL */
     if ((int)arg < 0 || (int)arg > 32767) { r = E(ERANGE_); break; }
-    s[n].val = (int)arg; s[n].pid = (int32_t)pid(); h->ctime = now(); changed(h); break;
+    s[n].val = (int)arg; SETS(h)[n]++; s[n].pid = (int32_t)pid(); h->ctime = now(); changed(h); break;
   case 13: if (!arg) { r = E(EFAULT_); break; } for (long i = 0; i < h->size; i++) ((uint16_t *)arg)[i] = (uint16_t)s[i].val; break; /* GETALL */
   case 17:                                                        /* SETALL */
     if (!arg) { r = E(EFAULT_); break; }
     for (long i = 0; i < h->size; i++) if (((uint16_t *)arg)[i] > 32767) r = E(ERANGE_);
-    if (!r) { for (long i = 0; i < h->size; i++) s[i].val = ((uint16_t *)arg)[i]; h->ctime = now(); changed(h); }
+    if (!r) { for (long i = 0; i < h->size; i++) { s[i].val = ((uint16_t *)arg)[i]; SETS(h)[i]++; } h->ctime = now(); changed(h); }
     break;
   case IPC_STAT: case 18: case 20: {                              /* IPC_STAT SEM_STAT SEM_STAT_ANY */
     char *b = (char *)arg; if (!b) { r = E(EFAULT_); break; }
@@ -486,42 +566,44 @@ static long x_semctl(long id, long n, long cmd, long arg) {
     r = cmd == IPC_STAT ? 0 : id; break;
   }
   case IPC_SET: if (!arg) { r = E(EFAULT_); break; } h->mode = *(uint32_t *)((char *)arg + 20) & 0777; h->ctime = now(); break;
-  case IPC_RMID: h->removed = 1; unkey(1, h, id); changed(h); unlock(h); rmfile(1, id); return 0;
+  case IPC_RMID: h->removed = 1; unkey(1, h->key, id); changed(h); unlock(h, sm); rmfile(1, id); return 0;
   default: r = E(EINVAL_);
   }
-  unlock(h);
+  unlock(h, sm);
   return r;
 }
 
 /* ---- message queues: entries of [mtype 8][length 8][text, padded to 8] ---- */
 #define MSGS(h) ((char *)(h) + sizeof(hdr))
 static long x_msgsnd(long id, const char *mp, long sz, long flg) {
+  uint64_t sm;
   if (sz < 0 || sz > 8192) return E(EINVAL_);
   if (!mp) return E(EFAULT_);
   long type = *(const long *)mp; if (type < 1) return E(EINVAL_);
   hdr *h; long e = get(2, id, &h); if (e) return e;
   size_t need = MSGHDR + (((size_t)sz + 7) & ~7UL);
   for (;;) {
-    lock(h);
-    if (h->removed) { unlock(h); return E(EIDRM_); }
+    sm = lock(h);
+    if (h->removed) { unlock(h, sm); return E(EIDRM_); }
     if (h->used + need <= MSGCAP && h->cbytes + (uint64_t)sz <= (uint64_t)h->size) {
       char *q = MSGS(h) + h->used; *(long *)q = type; *(long *)(q + 8) = sz; cp(q + 16, mp + 8, sz);
-      h->used += need; h->cbytes += sz; h->nattch++; h->atime = now(); h->cpid = (int32_t)pid(); changed(h); unlock(h);
+      h->used += need; h->cbytes += sz; h->nattch++; h->atime = now(); h->cpid = (int32_t)pid(); changed(h); unlock(h, sm);
       return 0;
     }
-    if (flg & IPC_NOWAIT) { unlock(h); return E(EAGAIN_); }
-    uint32_t s = h->seq; unlock(h);
+    if (flg & IPC_NOWAIT) { unlock(h, sm); return E(EAGAIN_); }
+    uint32_t s = h->seq; unlock(h, sm);
     long w = wait_seq(h, s, 0); if (w) return w;
   }
 }
 static long x_msgrcv(long id, char *mp, long sz, long type, long flg) {
+  uint64_t sm;
   if (sz < 0) return E(EINVAL_);
   if (!mp) return E(EFAULT_);
   if (flg & 040000) return E(EINVAL_); /* MSG_COPY: not done */
   hdr *h; long e = get(2, id, &h); if (e) return e;
   for (;;) {
-    lock(h);
-    if (h->removed) { unlock(h); return E(EIDRM_); }
+    sm = lock(h);
+    if (h->removed) { unlock(h, sm); return E(EIDRM_); }
     char *base = MSGS(h), *pick = 0; long best = 0;
     for (char *q = base; q < base + h->used; q += MSGHDR + ((*(long *)(q + 8) + 7) & ~7L)) {
       long t = *(long *)q;
@@ -531,20 +613,21 @@ static long x_msgrcv(long id, char *mp, long sz, long type, long flg) {
     }
     if (pick) {
       long l = *(long *)(pick + 8);
-      if (l > sz && !(flg & 010000)) { unlock(h); return E(E2BIG_S); }
+      if (l > sz && !(flg & 010000)) { unlock(h, sm); return E(E2BIG_S); }
       long n = l > sz ? sz : l;
       *(long *)mp = *(long *)pick; cp(mp + 8, pick + 16, n);
       size_t ent = MSGHDR + ((l + 7) & ~7L);
       cp(pick, pick + ent, (base + h->used) - (pick + ent));
-      h->used -= ent; h->cbytes -= l; h->nattch--; h->dtime = now(); h->lpid = (int32_t)pid(); changed(h); unlock(h);
+      h->used -= ent; h->cbytes -= l; h->nattch--; h->dtime = now(); h->lpid = (int32_t)pid(); changed(h); unlock(h, sm);
       return n;
     }
-    if (flg & IPC_NOWAIT) { unlock(h); return E(ENOMSG_); }
-    uint32_t s = h->seq; unlock(h);
+    if (flg & IPC_NOWAIT) { unlock(h, sm); return E(ENOMSG_); }
+    uint32_t s = h->seq; unlock(h, sm);
     long w = wait_seq(h, s, 0); if (w) return w;
   }
 }
 static long x_msgctl(long id, long cmd, char *buf) {
+  uint64_t sm;
   cmd &= ~0x100L;
   if (setdir()) return E(ENOMEM_);
   if (cmd == IPC_INFO || cmd == 12 /* MSG_INFO */) {
@@ -556,7 +639,7 @@ static long x_msgctl(long id, long cmd, char *buf) {
   }
   hdr *h; long e = get(2, id, &h); if (e) return e;
   long r = 0;
-  lock(h);
+  sm = lock(h);
   switch (cmd) {
   case IPC_STAT: case 11: case 13: {                              /* IPC_STAT MSG_STAT MSG_STAT_ANY */
     if (!buf) { r = E(EFAULT_); break; }
@@ -572,10 +655,10 @@ static long x_msgctl(long id, long cmd, char *buf) {
     if (qb > MSGCAP / 2) { r = E(EPERM_); break; } /* room for the entry headers too */
     h->mode = *(uint32_t *)(buf + 20) & 0777; if (qb) h->size = qb; h->ctime = now(); changed(h); break;
   }
-  case IPC_RMID: h->removed = 1; unkey(2, h, id); changed(h); unlock(h); rmfile(2, id); return 0;
+  case IPC_RMID: h->removed = 1; unkey(2, h->key, id); changed(h); unlock(h, sm); rmfile(2, id); return 0;
   default: r = E(EINVAL_);
   }
-  unlock(h);
+  unlock(h, sm);
   return r;
 }
 
@@ -601,10 +684,8 @@ long fr_sysv_proc(int kind, long flags) {
   for (long n; dfd >= 0 && (n = sc(61, dfd, (long)buf, sizeof buf, 0, 0, 0)) > 0;) {
     for (long o = 0; o < n;) {
       uint16_t rl = *(uint16_t *)(buf + o + 16); const char *nm = buf + o + 19; o += rl;
-      const char *pfx = KIND[kind]; int i = 0; while (pfx[i] && nm[i] == pfx[i]) i++;
-      if (pfx[i] || nm[i] != '.') continue;
-      long id = 0; const char *q = nm + i + 1; if (!*q) continue; while (*q >= '0' && *q <= '9') id = id * 10 + (*q++ - '0'); if (*q) continue;
-      hdr *h; if (get(kind, id, &h)) continue;
+      long id = idof(nm, kind);
+      hdr *h; if (id < 0 || get(kind, id, &h)) continue;
       size_t k = 0;
       pad(m, &k, h->key, 10, 0); m[k++] = ' '; pad(m, &k, id, 10, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->mode, 4, 1); m[k++] = ' ';
       if (kind == 0) { recount(h, id, 0); pad(m, &k, h->size, 21, 0); m[k++] = ' '; pad(m, &k, h->cpid, 5, 0); m[k++] = ' '; pad(m, &k, h->lpid, 5, 0); m[k++] = ' '; m[k++] = ' '; pad(m, &k, h->nattch, 5, 0); }

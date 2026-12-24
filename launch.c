@@ -91,15 +91,18 @@ static const char *genv(char **envp, const char *name) { /* "NAME=" */
 
 /* One ELF image, mapped as the kernel maps it. */
 typedef struct { u64 base, entry, phdr, lo, hi; u16 phnum, phent; } Img;
-static char hdr[16384];
+static char hdr[64 + 65536]; /* the file header, then the program headers (the kernel takes up to 64 KB of them, at any place of the file) */
 /* patch: 1 the main program (patch, and fr_switch when it has sites), 0 the loader (patch), -1 no patch (the old path). static_ok: ET_EXEC
    is allowed (a static program, or a program that is not PIE). */
 static void map_elf(long fd, int patch, int static_ok, Img *im) {
-  if (sc(67, fd, (long)hdr, sizeof hdr, 0, 0, 0) < (long)sizeof(Ehdr)) die("launch: short read\n"); /* pread64 */
+  long got = sc(67, fd, (long)hdr, 4096, 0, 0, 0);
+  if (got < (long)sizeof(Ehdr)) die("launch: short read\n"); /* pread64 */
   Ehdr *eh = (Ehdr *)hdr;
   if (eh->ident[0] != 0x7f || eh->ident[1] != 'E' || eh->machine != 183 || (eh->type != 3 && !(static_ok && eh->type == 2))) die("launch: not an aarch64 ELF that can run\n");
-  if (eh->phentsize != sizeof(Phdr) || eh->phoff + (u64)eh->phnum * sizeof(Phdr) > sizeof hdr) die("launch: program headers out of reach\n");
-  Phdr *ph = (Phdr *)(hdr + eh->phoff);
+  long tl = (long)eh->phnum * (long)sizeof(Phdr);
+  if (eh->phentsize != sizeof(Phdr) || tl > 65536) die("launch: bad program headers\n");
+  if ((eh->phoff != 64 || 64 + tl > got) && sc(67, fd, (long)(hdr + 64), tl, (long)eh->phoff, 0, 0) != tl) die("launch: short read of the program headers\n");
+  Phdr *ph = (Phdr *)(hdr + 64);
   u64 lo = ~0UL, hi = 0, al = PAGE;
   for (int i = 0; i < eh->phnum; i++) {
     if (ph[i].type != 1) continue;

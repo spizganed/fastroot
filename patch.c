@@ -170,14 +170,14 @@ static uint32_t br(uint32_t op, const void *from, const void *to) {
 // One file for each program, in <root>/var/cache/fastroot. The key comes from the program itself, not from its path (the shim
 // does not know the real file): the layout of the text, the build id and 64 words spread over the text. All calls are raw:
 // the shim runs before libc is patched, and a call of libc here would go through its own hook.
-#define CACHE_MAGIC 0x31435246u /* "FRC1" */
+#define CACHE_MAGIC 0x33435246u /* "FRC3": in the key too. Change it when scan.h finds other sites */
 #define CACHE_DIR "/var/cache/fastroot"
 static uint64_t fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ULL; return h; }
 
 static int cache_key(struct dl_phdr_info *info, char *path, size_t len) {
   if (getenv("FR_ALL") || getenv("FR_ERRS") || getenv("FR_ONLY") || getenv("FR_NOUNK") || getenv("FR_NOCACHE")) return 0;
   uint64_t h = 0xcbf29ce484222325ULL;
-  uint64_t table = NPATH; for (size_t i = 0; i < NPATH; i++) table = table * 131 + (uint64_t)PATHNR[i];
+  uint64_t table = NPATH + CACHE_MAGIC; for (size_t i = 0; i < NPATH; i++) table = table * 131 + (uint64_t)PATHNR[i];
   h = fnv(h, &table, sizeof table);
   size_t text = 0;
   for (int i = 0; i < info->dlpi_phnum; i++) {
@@ -204,9 +204,10 @@ static int cache_key(struct dl_phdr_info *info, char *path, size_t len) {
     for (int k = 0; k < 64; k++) h = fnv(h, &code[(words - 1) * (size_t)k / 63], 4);
   }
   const char *hx = "0123456789abcdef";
-  size_t rl = fr_rootlen, cl = sizeof CACHE_DIR - 1;
+  extern char fr_cache[300]; const char *root = fr_cache[0] ? fr_cache : fr_root, *sub = fr_cache[0] ? "" : CACHE_DIR;
+  size_t rl = strlen(root), cl = strlen(sub);
   if (rl + cl + 24 > len) return 0;
-  memcpy(path, fr_root, rl); memcpy(path + rl, CACHE_DIR, cl);
+  memcpy(path, root, rl); memcpy(path + rl, sub, cl);
   size_t k = rl + cl; path[k++] = '/';
   for (int sh = 60; sh >= 0; sh -= 4) path[k++] = hx[(h >> sh) & 15];
   path[k] = 0;
@@ -244,11 +245,11 @@ static void cache_save(struct dl_phdr_info *info, uint32_t **sites, int n, const
     if (off > 0xffffffffUL) return;
     buf[2 + i] = (uint32_t)off;
   }
-  char dir[400]; size_t dl = fr_rootlen + sizeof "/var/cache" - 1;
+  extern char fr_cache[300]; char dir[400]; size_t dl = fr_rootlen + sizeof "/var/cache" - 1;
   memcpy(dir, fr_root, fr_rootlen); memcpy(dir + fr_rootlen, "/var/cache", sizeof "/var/cache");
-  raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
+  if (!fr_cache[0]) raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
   memcpy(dir + dl, "/fastroot", sizeof "/fastroot");
-  raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
+  raw_sc(34, -100, (long)(fr_cache[0] ? fr_cache : dir), 0755, 0, 0, 0);
   char tmp[420]; size_t pl = strlen(path);
   /* The temp file has the pid in its name: two starts of one binary on a cold cache do not touch each other's file. Both write the same
      content, so the last renameat wins. */
@@ -292,7 +293,7 @@ static void patch_obj_(struct dl_phdr_info *info) {
       if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
       uint32_t *code = (uint32_t *)(info->dlpi_addr + ph->p_vaddr);
       for (size_t j = 0; j < ph->p_filesz / 4 && n < MAXSITES; j++)
-        if (code[j] == FR_SVC0 && is_path(fr_site_nr(code, j))) sites[n++] = &code[j];
+        if (code[j] == FR_SVC0) { long nr = fr_site_nr(code, j); if (is_path(nr) || fr_site_merged(code, ph->p_filesz / 4, j, nr)) sites[n++] = &code[j]; }
     }
     if (n >= MAXSITES) fprintf(stderr, "fastroot: %s: more than %d call sites, the rest is not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", MAXSITES);
     if (cache_path[0] && n < MAXSITES) cache_save(info, sites, n, cache_path);
@@ -432,6 +433,7 @@ __attribute__((constructor)) static void fr_init(void) {
   if (fr_trace) { const char *tv = getenv("FR_TRACE"); snprintf(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof fr_trace_file) strcpy(fr_trace_file, tv); }
   sys_debug = getenv("FR_DEBUG") != NULL;
   { void fr_log_init(const char *v); fr_log_init(getenv("FR_LOG")); }
+  { void fr_cache_init(const char *); fr_cache_init(getenv("FR_CACHE")); }
   const char *ev = getenv("FR_ERRS");
   if (ev) { fr_errs = 1; snprintf(fr_env_errs, sizeof fr_env_errs, "FR_ERRS=%s", ev); if (ev[0] == '/' && strlen(ev) < sizeof fr_errs_file) strcpy(fr_errs_file, ev); }
   struct sigaction sa; memset(&sa, 0, sizeof sa);

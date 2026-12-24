@@ -7,6 +7,8 @@ export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 D=$(cd "$(dirname "$0")" && pwd); SYSV=$D/bench/sysv-test.py; [ -f "$SYSV" ] || SYSV=$D/sysv-test.py; export SYSV
 export W=/tmp/compat.$$
 mkdir -p "$W" && cd "$W" || exit 1
+# The patch cache of the programs of this run goes to a folder of its own, not to the /var/cache/fastroot of the system.
+[ -n "${FR_ROOT:-}" ] && export FR_CACHE="$FR_ROOT$W/cache"
 FILTER=${1:-}
 pass=0; fail=0
 
@@ -98,6 +100,56 @@ int main(void) {
 }
 EOF
 rm -f hla hlk hlw?; gcc -w -o hls hls.c && ./hls' '^0 0 2'
+# The first ln of a file, with a reader: the name always exists. Without it: 1 open of 5 to 20 got ENOENT.
+check hardlink-first-reader gcc 'cat > hfr.c <<EOF
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+int main(void) {
+  volatile int *stop = mmap(0, 4096, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0); int bad = 0, n = 0;
+  close(open("fr1", O_CREAT | O_WRONLY, 0644));
+  if (!fork()) { for (int i = 0; i < 300; i++) { close(open("frn", O_CREAT | O_WRONLY, 0644)); rename("frn", "fr1"); unlink("fr2"); link("fr1", "fr2"); } *stop = 1; _exit(0); }
+  while (!*stop) { int f = open("fr1", O_RDONLY); n++; if (f < 0) bad++; else close(f); }
+  wait(0); printf("%d %d", bad, n > 100); return 0;
+}
+EOF
+gcc -w -o hfr hfr.c && ./hfr' '^0 1'
+# rename of one name of a file over another name of it does nothing (Linux). Without it: the old name was gone.
+check hardlink-rename-same python3 'echo a > sa; ln sa sb; python3 -c "import os; os.rename(\"sa\", \"sb\"); print(os.stat(\"sa\").st_nlink, os.path.exists(\"sb\"))"' '^2 True'
+# cp -a copies the xattr with the link count: the copy has one name. Without it: fstat said 2, lstat 1.
+check hardlink-copy-count python3 'echo a > ca; ln ca cb; cp -a ca cc; python3 -c "import os
+print(os.fstat(os.open(\"cc\", 0)).st_nlink, os.lstat(\"cc\").st_nlink, os.fstat(os.open(\"cb\", 0)).st_nlink)"' '^1 1 2'
+# "link/" in rmdir, rename and mkdir is the link, not its folder. Without it: the folder was gone.
+check link-slash python3 'mkdir ls1; ln -s ls1 ls2; ln -s nowhere ls3; python3 -c "
+import os
+for f in (lambda: os.rmdir(\"ls2/\"), lambda: os.rename(\"ls2/\", \"ls4\"), lambda: os.mkdir(\"ls3/\")):
+    try: f(); print(0, end=\" \")
+    except OSError as e: print(e.errno, end=\" \")
+print(os.path.isdir(\"ls1\"), os.path.exists(\"nowhere\"))"; mkdir ls5/; rmdir ls5/ && test ! -e ls5 && echo ok' '^20 20 17 True False ok'
+# The program holds a flock of a hard-linked file and removes a name of it. Without it: a hang (the count used the same lock).
+check hardlink-flock python3 'timeout -s KILL 20 python3 -c "
+import fcntl, os
+f = open(\"hf1\", \"w\"); os.link(\"hf1\", \"hf2\"); fcntl.flock(f, fcntl.LOCK_EX); os.unlink(\"hf2\"); print(os.fstat(f.fileno()).st_nlink)"' '^1'
+# A signal handler that links and unlinks while its thread does the same. Without it: the thread waited for its own lock for ever.
+check hardlink-handler gcc 'cat > hha.c <<EOF
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+static volatile int k;
+static void h(int s) { (void)s; if (k++ & 1) unlink("hah"); else link("ha1", "hah"); }
+int main(void) {
+  close(open("ha1", O_CREAT | O_WRONLY, 0644)); link("ha1", "ha2"); signal(SIGPROF, h); alarm(30);
+  struct itimerval t = {{0, 900}, {0, 900}}, z = {{0, 0}, {0, 0}}; setitimer(ITIMER_PROF, &t, 0);
+  for (int i = 0; i < 4000; i++) { link("ha1", "ha3"); unlink("ha3"); }
+  setitimer(ITIMER_PROF, &z, 0); unlink("hah"); struct stat a; stat("ha1", &a); printf("nlink %d", (int)a.st_nlink); return 0;
+}
+EOF
+gcc -w -o hha hha.c && ./hha' '^nlink 2'
 # A rename of a hard link over a hard link, with a reader. Without it: about 1 open of 4 got ENOENT.
 check hardlink-rename-reader gcc 'cat > hrr.c <<EOF
 #include <stdio.h>
@@ -195,6 +247,15 @@ print(uid, gid)
 "' '^0 0'
 # The readlink waits for the exec of sleep: right after the fork it shows the shell (a race, also on Linux).
 check proc-exe - 'sleep 30 & P=$!; for i in 1 2 3 4 5 6 7 8 9 10; do x=$(readlink /proc/$P/exe); case $x in */sleep) break;; esac; sleep 0.2; done; echo $x; kill $P; python3 -c "import os; print(open(\"/proc/self/exe\", \"rb\").read(4) == b\"\\x7fELF\", os.stat(\"/proc/self/exe\").st_size == os.stat(os.path.realpath(\"/usr/bin/python3\")).st_size)"' '^/.*/sleep True True'
+# The exe link of another process, for each place of its FR_EXE in the environment. Without it: the launcher, when a block of 4 KB cut the text.
+check proc-exe-env python3 'python3 -c "
+import os, subprocess
+bad = 0
+for n in list(range(3000, 4200, 7)) + [9000]:
+    e = dict(os.environ, A=\"x\" * n); r, w = os.pipe()
+    p = subprocess.Popen([\"/bin/cat\"], stdin=subprocess.PIPE, stdout=w, env=e); p.stdin.write(b\"a\"); p.stdin.flush(); os.read(r, 1)
+    bad += \"launch\" in os.readlink(\"/proc/%d/exe\" % p.pid); p.stdin.close(); p.wait(); os.close(r); os.close(w)
+print(\"bad\", bad)"' '^bad 0'
 check trailing-slash - 'echo a > tf; test -f tf/ && echo wrong; test -d tf/ && echo wrong2; cat tf/ 2>&1 | head -1; mkdir td; test -d td/ && echo dir-ok' 'Not a directory.*dir-ok|ot a directory dir-ok'
 # open of "name/" with O_CREAT gives EISDIR and makes no file; O_TRUNC of "file/" keeps the data. Without it: a file "name"; an empty file.
 check trailing-slash-open python3 'echo keep > tk; python3 -c "import os
@@ -207,6 +268,16 @@ check root-mode0-dir - 'mkdir m0; echo abc > m0/f; chmod 0 m0; echo $(stat -c %s
 check root-mode0-opendir - 'rm -rf m1; mkdir -p m1/m2; touch m1/m2/f; chmod 0 m1; echo $(ls m1/m2) $(stat -c %a m1); chmod 755 m1; rm -r m1 && echo rm-ok' '^f 0 rm-ok'
 # The owner of a symbolic link (lchown; /.l2s/own.<inode>), and a link of a fake user belongs to that user. Without it: root always
 # (Python test_pathlib test_owner_no_follow_symlinks, tar and cp -a of the files of a user).
+# The fake root and more calls on names with no rights: mv of a folder 0555, truncate and setxattr of a 0444 file, getxattr of a file of mode 0,
+# readlink, statfs and listxattr in a folder of mode 0, chdir to it, fgetxattr and fremovexattr with no r or w. The modes stay. Without it: EACCES.
+check root-more-calls python3 'mkdir rm; python3 -c "
+import os
+os.makedirs(\"rm/a/d\"); os.mkdir(\"rm/b\"); os.chmod(\"rm/a/d\", 0o555); os.rename(\"rm/a/d\", \"rm/b/d\")
+f = open(\"rm/t\", \"w\"); f.write(\"abc\"); f.close(); os.chmod(\"rm/t\", 0o444); os.truncate(\"rm/t\", 1); os.setxattr(\"rm/t\", \"user.a\", b\"1\"); os.chmod(\"rm/t\", 0)
+x = os.getxattr(\"rm/t\", \"user.a\"); os.mkdir(\"rm/z\"); os.symlink(\"q\", \"rm/z/l\"); open(\"rm/z/l2\", \"w\").close(); open(\"rm/w\", \"w\").close(); os.chmod(\"rm/z\", 0); l = os.readlink(\"rm/z/l\"); os.chdir(\"rm/z\")
+os.chdir(\"../..\"); s = os.statvfs(\"rm/z/l2\").f_bsize > 0; ls = os.listxattr(\"rm/z/l2\"); os.setxattr(\"rm/w\", \"user.a\", b\"1\"); os.chmod(\"rm/w\", 0o200)
+f = os.open(\"rm/w\", os.O_WRONLY); g = os.getxattr(f, \"user.a\"); os.chmod(\"rm/w\", 0o400); os.removexattr(f, \"user.a\")
+print(x.decode(), l, s, type(ls).__name__, g.decode())"; echo $(stat -c %a rm/b/d rm/t rm/z rm/w)' '^1 q True list 1 555 0 0 400'
 check symlink-owner - 'rm -f sl; ln -s nowhere sl; chown -h 1:2 sl; a=$(stat -c %u:%g sl); chown -h 3 sl; b=$(stat -c %u:%g sl); chown -h 0:0 sl; echo $a $b $(stat -c %u:%g sl)' '^1:2 3:2 0:0'
 check symlink-owner-user su 'rm -f /tmp/sln; su nobody -s /bin/sh -c "ln -s x /tmp/sln"; stat -c %U /tmp/sln; rm -f /tmp/sln' '^nobody'
 check symlink-owner-opath python3 'rm -f so sl2; echo a > so; ln -s so sl2; python3 -c "
@@ -253,9 +324,36 @@ os.setresuid(0, 1000, 0)
 p = os.posix_spawn(\"/bin/true\", [\"true\"], os.environ, resetids=True); os.waitpid(p, 0)
 print(os.geteuid())
 "' '^1000'
+# The ids and the root belong to a process: a fork child of a child that dropped root stays that user; a vfork child that sets its ids or its root
+# leaves its parent alone. Without it: root again; the parent was uid 1000 and saw the new root.
+check ids-root-processes gcc 'mkdir -p vcr/in; cat > irp.c <<EOF
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <unistd.h>
+#include <grp.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+int main(void) {
+  struct stat s; volatile int in = 9; int c[2]; pipe(c);
+  if (!vfork()) { setresuid(1000, 1000, 1000); _exit(0); } wait(0); int me = getuid();
+  if (!vfork()) { chroot("vcr"); chdir("/"); in = stat("/in", &s); _exit(0); } wait(0); int out = stat("/etc/passwd", &s);
+  gid_t g = 0; setgroups(1, &g);
+  if (!fork()) { setresuid(1000, 1000, 1000); if (!fork()) { usleep(50000); int r[2] = {getuid(), setresuid(0, 0, 0)}; write(c[1], r, sizeof r); _exit(0); } _exit(0); }
+  int r[2]; read(c[0], r, sizeof r); printf("%d %d %d %d %d", me, in, out, r[0], r[1]); return 0;
+}
+EOF
+gcc -w -o irp irp.c && ./irp' '^0 0 0 1000 -1'
+# After a chroot, the listing of the new root hides its own store. Without it: .l2s was in the list.
+check chroot-store-hidden python3 'mkdir -p csr/d; python3 -c "
+import os
+os.listdir(\"/\"); os.chroot(\"csr\"); os.chdir(\"/\"); open(\"a\", \"w\").close(); os.link(\"a\", \"b\"); print(sorted(x for x in os.listdir(\"/\") if len(x) < 5), os.path.isdir(\"/.l2s\"))"' "^\['a', 'b', 'd'\] True"
 check dev-listing - 'ls /dev | grep -cx -e null -e zero -e shm -e fd' '^4'
 check proc-sys-uname - '[ "$(cat /proc/sys/kernel/hostname)" = "$(uname -n)" ] && [ "$(cat /proc/sys/kernel/osrelease)" = "$(uname -r)" ] && [ "$(cat /proc/sys/kernel/ostype)" = Linux ] && test -r /proc/sys/kernel/hostname && stat -c "same %a %U" /proc/sys/kernel/hostname' '^same 644 root'
 check mounts-small - 'wc -l < /proc/self/mountinfo; wc -l < /proc/mounts; df / 2>&1 | tail -1 | cut -c1-20' '^6 6'
+# The made files of /proc by a link (/etc/mtab) and by a relative path. Without it: the 177 mounts of the phone, and the real uid.
+check proc-relative - 'ln -sf /proc/self/mounts mtb; wc -l < mtb; cd /proc; grep -c "^Uid:.0.0" self/status; cd self; wc -l < mounts' '^6 1 6'
+# /proc/self/root is the root of the Linux system, and stat of a relative name in /proc/sys/kernel works. Without it: EACCES.
+check proc-self-root - 'ls /proc/self/root | grep -c "^etc$"; cmp /proc/self/root/etc/passwd /etc/passwd && readlink /proc/self/root; cd /proc/sys/kernel; stat -c %a hostname' '^1 / 644'
 check mounts-root-type - 'head -1 /proc/mounts | cut -d" " -f1,3; df / | tail -1 | cut -d" " -f1' '^/dev/root (f2fs|ext4|btrfs|xfs) /dev/root'
 # A fake /proc file (maps, status) of a process with a closed stdin is fd 0. Without it: the memfd stayed on fd 0 and the real file opened.
 check proc-fake-fd0 python3 'exec 0<&-; python3 -c "import os
@@ -322,7 +420,7 @@ check exec-bare-name gcc 'printf "#include <stdio.h>\nint main(void) { puts(\"ba
 check mknod-dev - 'mknod nd c 1 3 && echo mknod-ok' 'mknod-ok'
 check cp-reflink - 'echo a > rf; cp --reflink=always rf rg 2>&1; cp --reflink=auto rf rh && cat rh' '[Nn]ot supported.*a'
 check groupadd groupadd 'groupadd -g 4242 compatg && getent group compatg; groupdel compatg' 'compatg'
-check sysv-ipc python3 'python3 "$SYSV" 2>&1 | tail -1' '^27 passed, 0 failed'
+check sysv-ipc python3 'python3 "$SYSV" 2>&1 | tail -1' '^34 passed, 0 failed'
 # stat and cat of /proc/sysvipc/shm (uutils cat stats first). Without it: ENOENT.
 check sysvipc-cat - 'cat /proc/sysvipc/shm | head -1 | cut -c1-25; stat -c %A /proc/sysvipc/sem' 'key +shmid.* -r--r--r--'
 check chown-stored - 'echo a > co; chown 1234:5678 co; stat -c %u:%g co; chown 0:0 co; stat -c %u:%g co' '1234:5678 0:0'
@@ -340,6 +438,12 @@ import os
 for f in (lambda: os.mknod(\"/tmp/un.%d\" % os.getpid(), 0o20600, os.makedev(1, 3)), lambda: os.open(\"/etc/hostname\", os.O_RDONLY | os.O_NOATIME)):
   try: f(); print(\"ok\", end=\" \")
   except OSError as e: print(e.errno, end=\" \")"' '^1 1'
+# A folder that one uid passed is not open to the next uid of the process. Without it: uid 2000 read a file in a 0700 folder of uid 1000.
+check user-walk-cache python3 'mkdir -m 700 uwc; echo x > uwc/f; echo y > uwc/g; chmod 644 uwc/f uwc/g; chown 1000 uwc; chmod 755 .; python3 -c "
+import os
+os.setresuid(0, 1000, 0); a = open(\"$W/uwc/f\").read().strip(); os.seteuid(0); os.setresuid(0, 2000, 0)
+try: print(a, open(\"$W/uwc/g\").read())
+except OSError as e: print(a, e.errno)"' '^x 13'
 check user-rights runuser 'runuser -u nobody -- sh -c "(echo x > /etc/compat-no-$$) 2>/dev/null || echo w-no; cat /etc/shadow >/dev/null 2>&1 || echo r-no; ls /root >/dev/null 2>&1 || echo x-no; head -c4 /etc/passwd; echo; touch /tmp/compat-ur.$$ && rm /tmp/compat-ur.$$ && echo own-ok" | tr "\n" " "' 'w-no r-no x-no root own-ok'
 # A relative path needs x on the working folder and after it, not above it (Linux). Without it: EACCES under /root (mode 0700).
 check user-cwd-relative runuser 'rm -rf /root/cr.$$; mkdir -m 755 /root/cr.$$; chown nobody /root/cr.$$; echo hi > /root/cr.$$/f; chmod 644 /root/cr.$$/f; cd /root/cr.$$ && runuser -u nobody -- sh -c "cat f; cat /root/cr.$$/f 2>/dev/null || echo abs-no; touch g 2>/dev/null || echo new-no" | tr "\n" " "; cd /; rm -rf /root/cr.$$' '^hi abs-no $'
@@ -369,6 +473,19 @@ check openat2-beneath python3 'mkdir -p ob/in; echo a > ob/in/f; echo s > obs; l
 L=ctypes.CDLL(None,use_errno=True); d=os.open(\"ob\",0); h=struct.pack(\"QQQ\",0,0,8)
 o=lambda p: L.syscall(437,d,p,h,ctypes.c_size_t(24)) >= 0 or ctypes.get_errno()
 print(o(b\"in/f\"), o(b\"out\"), o(b\"none\"))"' '^True 18 2'
+# The same for a name that is a hard link (a link to the store on disk), and NO_XDEV. Without it: EXDEV, ENOENT, ELOOP, EXDEV.
+check openat2-hardlink python3 'mkdir -p oh/in; echo a > oh/f; ln -f oh/f oh/in/h; python3 -c "import ctypes,os,struct
+L=ctypes.CDLL(None,use_errno=True); d=os.open(\"oh\",0)
+o=lambda p,f,r: L.syscall(437,d,p,struct.pack(\"QQQ\",f,0,r),ctypes.c_size_t(24)) >= 0 or ctypes.get_errno()
+print(o(b\"in/h\",0,8), o(b\"/in/h\",0,16), o(b\"in/h\",0x8000,8), o(b\"in/h\",0,1), o(b\"../oh/f\",0,8))"' '^True True True True 18'
+# openat2 follows the rules of openat: the made files of /proc, the root override, the owner of a new file. Without it: the real uid, EACCES, root.
+check openat2-rules python3 'umask 022; chmod 755 .; echo a > o0; chmod 0 o0; mkdir -m 777 od; python3 -c "import ctypes,os,struct
+L=ctypes.CDLL(None,use_errno=True)
+def o(p,f,m,r):
+    n=L.syscall(437,-100,p,struct.pack(\"QQQ\",f,m,r),ctypes.c_size_t(24)); return n if n >= 0 else -ctypes.get_errno()
+f=o(b\"/proc/self/status\",0,0,0); print([l for l in os.read(f,4096).split(b\"\\n\") if l[:4]==b\"Uid:\"][0].split()[1].decode(), o(b\"o0\",0,0,0) > 0, o(b\"o0\",0,0,8) > 0, o(b\"o0\",0,0,4) > 0, o(b\"o0\",0,1,0), end=\" \")
+os.setresgid(1000,1000,1000); os.setresuid(1000,1000,1000)
+for r in (0,4,8): print(os.fstat(o(b\"od/n%d\" % r,0o102,0o644,r)).st_uid, end=\" \")"; stat -c "%a %u" o0 od/n8 | tr "\n" " "' '^0 True True True -22 1000 1000 1000 0 0 644 1000'
 check tar - 'echo a > f; tar cf a.tar f && tar xf a.tar -C . && tar tf a.tar' '^f'
 check gzip gzip 'echo hello | gzip | gunzip' 'hello'
 check curl-https curl 'curl -sI https://example.com | head -1' 'HTTP'
@@ -391,7 +508,7 @@ check gcc gcc 'printf "int main(){return 7;}" > t.c; gcc t.c -o t && ./t; echo r
 check make make 'make --version | head -1' 'Make'
 # A child of make or of posix_spawn has a small stack: the execve hook must stay small (01509fc)
 check make-child make 'printf "all:\n\t@printf \"int main(){return 0;}\" > m.c; cc m.c -o m && ./m && echo child-ok\n" > Mk; make -f Mk' 'child-ok'
-# A patched svc changes only x0, as the real one: Bun (LLVM) keeps values in x16 and x17 across a syscall. Without it: the stub used
+# A patched svc changes only x0 and no condition flag, as the real one: Bun (LLVM) keeps values in x16 and x17 across a syscall. Without it: the stub used
 # them, and Claude Code read no file above 256 KB (a chat resume or a picture failed with EINTR).
 check svc-regs gcc 'cat > regs.c <<EOF
 #include <stdio.h>
@@ -399,13 +516,34 @@ int main(void) {
   register long x0 __asm__("x0") = -100; register const char *x1 __asm__("x1") = "/etc/hostname";
   register long x2 __asm__("x2") = 0; register long x8 __asm__("x8") = 56;
   register long x16 __asm__("x16") = 0x1616; register long x17 __asm__("x17") = 0x1717;
-  const char *p = x1;
-  __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1), "+r"(x16), "+r"(x17) : "r"(x2), "r"(x8) : "memory");
-  puts(x16 == 0x1616 && x17 == 0x1717 && x1 == p && x0 >= 0 ? "regs-ok" : "regs-bad");
+  const char *p = x1; unsigned long fl = 0xf0000000;
+  __asm__ volatile("msr nzcv, %4\n\tsvc #0\n\tmrs %4, nzcv" : "+r"(x0), "+r"(x1), "+r"(x16), "+r"(x17), "+r"(fl) : "r"(x2), "r"(x8) : "memory", "cc");
+  puts(x16 == 0x1616 && x17 == 0x1717 && x1 == p && x0 >= 0 && fl == 0xf0000000 ? "regs-ok" : "regs-bad");
   return 0;
 }
 EOF
 cc -O1 regs.c -o regs && ./regs' 'regs-ok'
+# A program whose program headers lie at the end of the file, with a loader and static (the old path runs a static program with the launcher of the
+# app). Without it: "launch: program headers out of reach".
+cat > pfar.py <<'EOF'
+import os, struct, sys
+b = bytearray(open(sys.argv[1], "rb").read()); o, = struct.unpack_from("Q", b, 32); n, = struct.unpack_from("H", b, 56)
+t = bytes(b[o:o + 56 * n]); b += bytes(-len(b) % 8 + 20480); struct.pack_into("Q", b, 32, len(b)); open(sys.argv[2], "wb").write(b + t); os.chmod(sys.argv[2], 0o755)
+EOF
+check phdr-far gcc 'printf "#include <stdio.h>\nstatic __thread int t = 7;\nint main(void) { printf(\"far-%%d\", t); return 0; }\n" > pf.c; gcc -o pf2 pf.c && python3 pfar.py pf2 pf2x && ./pf2x' '^far-7'
+[ "${FR_KEXEC:-}" = 0 ] || check phdr-far-static gcc 'printf "void _start(void) { register long a __asm__(\"x0\") = 1, b __asm__(\"x1\") = (long)\"far-ok\", c __asm__(\"x2\") = 6, n __asm__(\"x8\") = 64; __asm__ volatile(\"svc 0\" : \"+r\"(a) : \"r\"(b), \"r\"(c), \"r\"(n)); a = 0; n = 94; __asm__ volatile(\"svc 0\" : : \"r\"(a), \"r\"(n)); }\n" > ps.c; gcc -O1 -static -nostdlib -o ps1 ps.c && python3 pfar.py ps1 ps1x && ./ps1x' '^far-ok'
+# Sites whose call number the scan must not guess (scan.h): two calls that share one svc, ldrsw x8, ldp with x8 second. Without it: a native path.
+check svc-shapes gcc 'cat > shp.c <<EOF
+#include <stdio.h>
+__asm__(".text\n"
+"sa: mov x8,x3\n mov x8,#56\n b 1f\n mov x8,#172\n1: svc #0\n ret\n"
+"sb: mov x8,#172\n adr x9,n1\n ldrsw x8,[x9]\n svc #0\n ret\n"
+"sd: mov x8,#172\n adr x9,n2\n ldp x9,x8,[x9]\n svc #0\n ret\n"
+".align 3\nn1: .word 56,0\nn2: .quad 0,56\n");
+long sa(long, const char *, long), sb(long, const char *, long), sd(long, const char *, long);
+int main(void) { const char *p = "/etc/debian_version"; printf("%d %d %d", sa(-100, p, 0) >= 0, sb(-100, p, 0) >= 0, sd(-100, p, 0) >= 0); return 0; }
+EOF
+gcc -w -o shp shp.c && ./shp' '^1 1 1'
 # The hook stacks of a thread. spin: calls that signal handlers with hooked calls interrupt, 2 signals (Without it: SIGSEGV within a second, the stub
 # gave the stack back while it was still on it). jump: siglongjmp out of a blocked call (Without it: a hang after 3 jumps). dead: threads that end
 # inside the hook (Without it: the next owners of their stacks started at a wrong depth and hung).
@@ -604,6 +742,16 @@ d=s.recv(8192)
 print(\"route-type\",struct.unpack(\"=IH\",d[:6])[1])
 "' 'route-type 24'
 
+# 8 threads that ask the netlink socket at once. Without it: a thread waited for ever (its request went to the entry of another socket).
+check netlink-threads gcc 'cat > nlt.c <<EOF
+#include <ifaddrs.h>
+#include <pthread.h>
+#include <stdio.h>
+static volatile int bad;
+static void *w(void *a) { for (int i = 0; i < 1000; i++) { struct ifaddrs *p = 0; if (getifaddrs(&p) || !p) bad++; else freeifaddrs(p); } return a; }
+int main(void) { pthread_t t[8]; for (int i = 0; i < 8; i++) pthread_create(t + i, 0, w, 0); for (int i = 0; i < 8; i++) pthread_join(t[i], 0); printf("bad %d", bad); return 0; }
+EOF
+gcc -w -pthread -o nlt nlt.c && timeout -s KILL 40 ./nlt' '^bad 0'
 # Pass-through folders and binds: ".." and links lead out of them to the virtual folders, not to the phone
 check dotdot-passthru - 'cd /dev && ls .. | grep -c "^etc$"; ls /proc/../etc | grep -c "^passwd$"; ls //proc/self/fd | grep -c "^0$"' '^1 1 1'
 check link-to-proc - 'ln -s /proc/self/mounts lp; ln -s /dev/null ld; cat lp | head -1 | grep -c "/"; cat ld | wc -c' '^1 0'
@@ -668,6 +816,25 @@ check gdb-crash gdb 'printf "int main(void) { int *p = 0; *p = 1; return 0; }\n"
 # A path pointer that cannot be read gives EFAULT, as on Linux. Without it: SIGSEGV in the hook (LTP: 14 tests with tst_get_bad_addr).
 printf "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(void) { char *b = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); struct stat st; int e[6];\nerrno = 0; open(b, O_RDONLY); e[0] = errno; errno = 0; stat(b, &st); e[1] = errno; errno = 0; mkdir(b, 0755); e[2] = errno;\nerrno = 0; rename(\"/nonexist\", b); e[3] = errno; errno = 0; symlink(\"x\", (char *)-1); e[4] = errno; errno = 0; access(b, F_OK); e[5] = errno;\nprintf(\"%%d %%d %%d %%d %%d %%d\", e[0], e[1], e[2], e[3], e[4], e[5]); return 0; }\n" > ef.c
 check efault-path gcc 'gcc -o ef ef.c && ./ef' '^14 14 14 14 14 14'
+# A struct that cannot be read, and a path in a page that munmap or mprotect took away after a good call. Without it: SIGSEGV in the hook.
+check efault-struct gcc 'cat > eb.c <<EOF
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define E(x) (errno = 0, (x), errno)
+int main(void) {
+  int v[2]; struct stat s; socketpair(AF_UNIX, SOCK_DGRAM, 0, v); char *p = mmap(0, 4096, 3, 0x22, -1, 0), *q = mmap(0, 4096, 3, 0x22, -1, 0);
+  strcpy(p, "/etc"); strcpy(q, "/etc"); int a = stat(p, &s) | stat(q, &s); munmap(p, 4096); mprotect(q, 4096, PROT_NONE);
+  printf("%d ", a); printf("%d ", E(sendmsg(v[0], 0, 0))); printf("%d ", E(sendmsg(-1, 0, 0))); printf("%d ", E(connect(v[0], (void *)q, 110)));
+  printf("%d ", E(syscall(SYS_getresuid, q, q, q))); printf("%d ", E(stat(p, &s))); printf("%d", E(stat(q, &s))); return 0;
+}
+EOF
+gcc -w -o eb eb.c && ./eb' '^0 14 9 14 14 14 14'
 # Bad arguments give the error of the kernel before the path (LTP access04, faccessat202, fchownat03, rmdir02, readlink03, mknod06).
 # Without it: EACCES or 0, ENOTEMPTY for rmdir of "d/.", EACCES for a file fd as the folder, SIGSEGV for a bad readlink buffer and for a
 # path with no NUL before a guard page.
@@ -687,16 +854,20 @@ check gdb-follow-exec gdb 'gcc -g -O0 -o fa fa.c && gcc -g -O0 -o fb fb.c && gdb
 check strace-exec strace 'gcc -O0 -o fa fa.c && gcc -O0 -o fb fb.c && strace -f -e trace=execve,openat -o st ./fa; echo $(grep -c "execve(.*= 0" st) $(grep -c "ld-linux" st)' '^2 0'
 # gdb: a thread that waits in a system call has its pc in the stub code of fastroot; gdb/fastroot-gdb.py (a missing auto-load script
 # that the hook gives) unwinds it back to the program. Without it: the backtrace stopped after frame 0 (gdb -p of a program in sleep).
-check gdb-attach gdb 'printf "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n" > ga.c && gcc -g -O0 -o ga ga.c && ./ga & sleep 1; p=$(pgrep -n -x ga); gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at ga.c"; kill $p' '^1'
+check gdb-attach gdb 'printf "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n" > ga.c && gcc -g -O0 -o ga ga.c && { ./ga & p=$!; sleep 1; gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at ga.c"; kill -9 $p; }' '^1'
 # a thread in the hook itself: the open of a FIFO waits for a writer
-check gdb-attach-hook gdb 'mkfifo gf && printf "#include <fcntl.h>\nint main(void) { return open(\"gf\", O_RDONLY); }\n" > gh.c && gcc -g -O0 -o gh gh.c && ./gh & sleep 1; p=$(pgrep -n -x gh); gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at gh.c"; kill $p' '^1'
+check gdb-attach-hook gdb 'mkfifo gf && printf "#include <fcntl.h>\nint main(void) { return open(\"gf\", O_RDONLY); }\n" > gh.c && gcc -g -O0 -o gh gh.c && { ./gh & p=$!; sleep 1; gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at gh.c"; kill -9 $p; }' '^1'
 # a syscall stop at the svc of a path call (fr_svc_hooked), pc after the svc
 check gdb-catch-syscall gdb 'printf "#include <unistd.h>\nint main(void) { return chdir(\"/tmp\"); }\n" > gs.c && gcc -g -O0 -o gs gs.c && gdb -q -batch -ex "catch syscall chdir" -ex run -ex bt ./gs 2>&1 | grep -c " main () at gs.c"' '^1'
+# The patch cache: a start that makes a new file deletes the files with no use for 7 days, once a day. Not on the old path: its launcher is that of the app.
+[ "${FR_KEXEC:-}" = 0 ] || check cache-sweep gcc 'echo "int main(void) { return 0; }" > cs.c; gcc -static -o cs cs.c; c=${FR_CACHE#$FR_ROOT}; mkdir -p $c; touch -d "9 days ago" $c/mold; touch -d "5 days ago" $c/mnew; rm -f $c/.swept; ./cs; test ! -e $c/mold && test -e $c/mnew && ls $c | grep -c "^m[0-9a-f]"' '^[1-9]'
 # Static programs (the proot fallback)
 check tailscaled tailscaled 'tailscaled --version | head -1' '[0-9]'
 check busybox-like - 'ls /usr/local/bin/headscale >/dev/null && headscale version 2>&1 | head -1' '.'
 check syncthing syncthing 'syncthing --version' 'syncthing'
 check syncthing-gui syncthing 'syncthing --no-browser --home "$W/st" --gui-address 127.0.0.1:28998 >/dev/null 2>&1 & p=$!; for i in 1 2 3 4 5 6 7 8; do sleep 5; c=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:28998/); [ "$c" = 200 ] && break; done; echo "gui=$c"; kill $p' 'gui=200'
 
+# No program of this run stays behind.
+for e in /proc/[0-9]*/exe; do case $(readlink "$e" 2>/dev/null) in "$W"/*) p=${e#/proc/}; kill -9 "${p%/exe}" 2>/dev/null ;; esac; done
 cd / && rm -rf "$W"
 printf '%s passed, %s failed\n' "$pass" "$fail"
