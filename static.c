@@ -180,6 +180,69 @@ static u64 run_of(u32 **S, u64 *SO, int i, int n, int *next, u64 *len) {
   *next = j; *len = e - a;
   return a;
 }
+/* Writes "b TO[i]" at each word W[i] with a target (address order). The text is mapped from the file (read-only). A page that holds such a
+   word is copied into anonymous memory, patched there, and mapped over the file page: SELinux of an app does not let a file page that was
+   written become executable. Only these pages are copied: Codex has a text of 290 MB and a few thousand sites. Neighbour pages go into one
+   run. All runs come out of one mapping (one mmap and one mprotect): with a mapping for each run, they were a fifth of the start of a small
+   program. Returns the number of words, -1 when a call fails. */
+static int patch_words(u32 **W, u64 *TO, int n) {
+  int done = 0;
+  u64 pages = 0, last = ~0UL, t = 0;
+  for (int i = 0; i < n; i++) if (TO[i] && ((u64)W[i] & ~(fr_pg - 1)) != last) { last = (u64)W[i] & ~(fr_pg - 1); pages++; }
+  if (!pages) return 0;
+  long m = sc(222, 0, pages * fr_pg, PROT_RWX, 0x22 | 0x8000 /* PRIVATE|ANON|POPULATE */, -1, 0);
+  if (m < 0 && m > -4096) return -1;
+  t = (u64)m;
+  for (int i = 0; i < n;) {
+    if (!TO[i]) { i++; continue; }
+    int j;
+    u64 tl, a = run_of(W, TO, i, n, &j, &tl), e = a + tl;
+    for (u64 k = 0; k < tl / 8; k++) ((u64 *)t)[k] = ((u64 *)a)[k];
+    for (int k = i; k < j; k++) if (TO[k] && (u64)W[k] < e) { *(u32 *)(t + ((u64)W[k] - a)) = br(0x14000000, W[k], (u32 *)TO[k]); done++; }
+    t += tl; i = j;
+  }
+  t = (u64)m;
+  if (sc(226, t, pages * fr_pg, 5 /* R|X */, 0, 0, 0)) return -1;
+  flush(t, pages * fr_pg);
+  for (int i = 0; i < n;) {
+    if (!TO[i]) { i++; continue; }
+    u64 tl, a = run_of(W, TO, i, n, &i, &tl);
+    if (sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) return -1;
+    t += tl;
+  }
+  return done;
+}
+/* A text of more than 256 MB has a middle that no area outside it reaches (Codex 0.180: 64 sites, statfs with a guest path went to the phone:
+   "failed to open state DB"). Such a site goes in two hops: "b hop", and at the hop "b stub"; the way back goes over a second hop. A hop is a word
+   of the padding between functions: a nop behind another nop, in a run that comes after a b, br or ret. Nothing runs into it, a function or a
+   loop starts after the run, and a nop is never data. (Zero words are not used: a table of constants in the text can start with them.) */
+#define MAXHOP 512 /* sites */
+#define NOP 0xd503201fu
+static u32 *hop_at[2 * MAXHOP]; static u64 hop_to[2 * MAXHOP]; static int hop_of[MAXHOP]; /* 2k: to the stub of site hop_of[k]; 2k + 1: back */
+static const u32 *next_hop(const u32 *c, const u32 *lo, const u32 *end) {
+  for (; c < end; c++) {
+    if (*c != NOP || c < lo + 2 || c[-1] != NOP) continue;
+    const u32 *f = c - 1; while (f > lo && *f == NOP) f--;
+    if (fr_no_fall(*f)) return c;
+  }
+  return 0;
+}
+/* Gives the sites that have no stub yet one in the area [ar, ar + len) with hops in between. used: its stubs so far. Returns how many got one. */
+static int hop_sites(u32 **S, u64 *SO, int n, u64 lo, u64 hi, u64 ar, u64 len, int *used, u64 stub) {
+  u64 a = ar + len > REACH && ar + len - REACH > lo ? ar + len - REACH : lo, b = ar + REACH < hi ? ar + REACH : hi; /* the words in reach of the area */
+  int k = 0;
+  for (int i = 0; i < n && k < MAXHOP; i++) {
+    if (SO[i]) continue;
+    u64 p = (u64)S[i];
+    if (p > REACH && a < p - REACH) a = p - REACH;
+    const u32 *end = (const u32 *)(b < p + REACH ? b : p + REACH), *h = next_hop((const u32 *)a, (const u32 *)lo, end), *g = h ? next_hop(h + 1, (const u32 *)lo, end) : 0;
+    if (!g) continue;
+    a = (u64)(g + 1);
+    SO[i] = ar + 32 + (u64)(*used)++ * stub;
+    hop_at[2 * k] = (u32 *)h; hop_to[2 * k] = SO[i]; hop_at[2 * k + 1] = (u32 *)g; hop_to[2 * k + 1] = p + 4; hop_of[k++] = i;
+  }
+  return k;
+}
 // The sites [first, first + n) of the text [lo, hi) become "b stub". Returns the number of sites patched, -1 when a call fails. A site that no
 // stub area reaches stays as it is (FR_DEBUG tells how many).
 static u64 img_len, img_at; /* patch_sites puts the stubs here when it can (the image of map_patch); 0 after it when it could not */
@@ -207,6 +270,9 @@ static int patch_sites(int first, int n, u64 lo, u64 hi) {
     ar[2] = area_gap(flo, fhi, al[2]);
     if (ar[2]) for (int i = 0; i < n; i++) if (!SO[i]) { SO[i] = ar[2] + 32 + (u64)used[2]++ * stub; far--; }
   }
+  int hops = 0; /* all of them over one area: hop_at is in address order then */
+  for (int w = 0; w < 2 && far && !hops; w++) if (ar[w]) hops = hop_sites(S, SO, n, lo, hi, ar[w], al[w], &used[w], stub);
+  if (hops) { far -= hops; img_at = 0; }
   for (int w = 0; w < 3; w++) {
     if (!ar[w]) continue;
     if (!used[w]) { sc(215, ar[w], al[w], 0, 0, 0, 0); ar[w] = 0; continue; }
@@ -223,39 +289,20 @@ static int patch_sites(int first, int n, u64 lo, u64 hi) {
     st[5] = br(0x14000000, &st[5], S[i] + 1);
     st[7] = br(0x14000000, &st[7], S[i] + 1);
   }
+  for (int k = 0; k < hops; k++) { /* the site goes to its hop, and its stub goes back over the other one */
+    u32 *st = (u32 *)SO[hop_of[k]];
+    st[5] = br(0x14000000, &st[5], hop_at[2 * k + 1]);
+    st[7] = br(0x14000000, &st[7], hop_at[2 * k + 1]);
+  }
   for (int w = 0; w < 3; w++) {
     if (!ar[w]) continue;
     if (sc(226, ar[w], al[w], 5 /* R|X */, 0, 0, 0)) return -1;
     flush(ar[w], al[w]);
   }
-  // The text is mapped from the file (read-only). A page that holds a patched site is copied into anonymous memory, patched there,
-  // and mapped over the file page: SELinux of an app does not let a file page that was written become executable. Only these pages
-  // are copied: Codex has a text of 260 MB and a few thousand sites. Neighbour pages go into one run. All runs come out of one mapping
-  // (one mmap and one mprotect): with a mapping for each run, they were a fifth of the start of a small program.
-  int done = 0;
-  u64 pages = 0, last = ~0UL, t = 0;
-  for (int i = 0; i < n; i++) if (SO[i] && ((u64)S[i] & ~(fr_pg - 1)) != last) { last = (u64)S[i] & ~(fr_pg - 1); pages++; }
-  if (!pages) return 0;
-  long m = sc(222, 0, pages * fr_pg, PROT_RWX, 0x22 | 0x8000 /* PRIVATE|ANON|POPULATE */, -1, 0);
-  if (m < 0 && m > -4096) return -1;
-  t = (u64)m;
-  for (int i = 0; i < n;) {
-    if (!SO[i]) { i++; continue; }
-    int j;
-    u64 tl, a = run_of(S, SO, i, n, &j, &tl), e = a + tl;
-    for (u64 k = 0; k < tl / 8; k++) ((u64 *)t)[k] = ((u64 *)a)[k];
-    for (int k = i; k < j; k++) if (SO[k] && (u64)S[k] < e) { *(u32 *)(t + ((u64)S[k] - a)) = br(0x14000000, S[k], (u32 *)SO[k]); done++; }
-    t += tl; i = j;
-  }
-  t = (u64)m;
-  if (sc(226, t, pages * fr_pg, 5 /* R|X */, 0, 0, 0)) return -1;
-  flush(t, pages * fr_pg);
-  for (int i = 0; i < n;) {
-    if (!SO[i]) { i++; continue; }
-    u64 tl, a = run_of(S, SO, i, n, &i, &tl);
-    if (sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) return -1;
-    t += tl;
-  }
+  if (hops && patch_words(hop_at, hop_to, 2 * hops) < 0) return -1; /* first: a patched site must find its hop */
+  for (int k = 0; k < hops; k++) SO[hop_of[k]] = (u64)hop_at[2 * k];
+  int done = patch_words(S, SO, n);
+  if (done < 0) return -1;
   if (far && dbg) { char m[64] = "launch: sites out of reach: "; u64 k = 28; int v = far; char d[12]; int dn = 0; do { d[dn++] = '0' + v % 10; v /= 10; } while (v); while (dn) m[k++] = d[--dn]; m[k++] = '\n'; sc(64, 2, (long)m, k, 0, 0, 0); }
   return done;
 }

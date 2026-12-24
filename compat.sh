@@ -468,6 +468,9 @@ check netifaces node 'node -e "console.log(Object.keys(require(\"os\").networkIn
 # Tools
 check git git 'git init -q r && cd r && echo a > f && git add f && git -c user.name=t -c user.email=t@t commit -qm m && git log --oneline | wc -l' '^1'
 check git-clone-local git 'git init -q a && cd a && echo a > f && git add f && git -c user.name=t -c user.email=t@t commit -qm m && cd .. && git clone -q a b && ls b' '^f'
+# A text of 300 MB (Codex 0.180): a svc in its middle is out of the reach of every stub area, and goes over two hops in the padding. Without it:
+# the call went to the phone path. The registers and the way back are checked too (x1 to x17 stay).
+check far-sites gcc 'printf "%s\n" ".text" ".globl _start" "_start: adrp x9, mid; add x9, x9, :lo12:mid; blr x9; mov x19, x0; adrp x9, mid2; add x9, x9, :lo12:mid2; blr x9; add x19, x19, x0; mov x0, #1; adr x1, ok; mov x2, #3; cmp x19, #0; b.eq 1f; adr x1, no" "1: mov x8, #64; svc #0; mov x0, #0; mov x8, #94; svc #0" "ok: .ascii \"ok\\n\"" "no: .ascii \"no\\n\"" ".balign 4" "ret" ".skip 150<<20" "path: .asciz \"/etc/os-release\"" ".balign 4" ".macro T" "mov x17, #17" "mov x16, #16" "mov x7, #7" "mov x0, #-100" "adrp x1, path" "add x1, x1, :lo12:path" "mov x2, #4" "mov x3, #0" "mov x8, #48" "svc #0" "sub x17, x17, #17" "sub x16, x16, #16" "sub x7, x7, #7" "orr x0, x0, x17" "orr x0, x0, x16" "orr x0, x0, x7" "ret" ".endm" "mid: T" ".skip 4096" "mid2: T" ".skip 80<<20" "ret" ".rept 9; ret; nop; nop; nop; .endr" ".skip 70<<20" "ret" > far.s; gcc -nostdlib -static -o far far.s && FR_DEBUG=1 ./far 2>&1; rm -f far far.s' '^ok'
 # openat2 with RESOLVE_BENEATH (GNU tar 1.35): a name inside opens, a link that leads out gives EXDEV. On a kernel before 5.6 fastroot does it itself.
 check openat2-beneath python3 'mkdir -p ob/in; echo a > ob/in/f; echo s > obs; ln -sf ../obs ob/out; python3 -c "import ctypes,os,struct
 L=ctypes.CDLL(None,use_errno=True); d=os.open(\"ob\",0); h=struct.pack(\"QQQ\",0,0,8)
