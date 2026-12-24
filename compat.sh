@@ -859,6 +859,20 @@ check gdb-attach gdb 'printf "#include <unistd.h>\nint main(void) { sleep(30); r
 check gdb-attach-hook gdb 'mkfifo gf && printf "#include <fcntl.h>\nint main(void) { return open(\"gf\", O_RDONLY); }\n" > gh.c && gcc -g -O0 -o gh gh.c && { ./gh & p=$!; sleep 1; gdb -q -batch -ex bt -p $p 2>&1 | grep -c " main () at gh.c"; kill -9 $p; }' '^1'
 # a syscall stop at the svc of a path call (fr_svc_hooked), pc after the svc
 check gdb-catch-syscall gdb 'printf "#include <unistd.h>\nint main(void) { return chdir(\"/tmp\"); }\n" > gs.c && gcc -g -O0 -o gs gs.c && gdb -q -batch -ex "catch syscall chdir" -ex run -ex bt ./gs 2>&1 | grep -c " main () at gs.c"' '^1'
+# The guard (FR_GUARD, bench/guard-test.py): a protected folder of the user gives EROFS and stays as it is, everything else works. $G is a test
+# folder of its own: $G/ok is allowed, $G/no is protected.
+GUARD=$D/bench/guard-test.py; [ -f "$GUARD" ] || GUARD=$D/guard-test.py; export GUARD
+check guard-blocked python3 'python3 $GUARD blocked' '^ok [0-9]+ $'
+check guard-allowed python3 'python3 $GUARD allowed' '^ok [0-9]+ $'
+check guard-rm-rf python3 'python3 $GUARD "rm -rf \$G/no 2>&1 | grep -c Read-only; mv \$G/no \$G/ok/ 2>/dev/null || echo kept; (echo x >\$G/no/f) 2>/dev/null || echo kept"' '^[1-9][0-9]* kept kept $'
+# A child cannot take the guard away: env -i, an unset, another value, a session of its own, chroot, sudo, a static program (not on the old
+# path: the launcher of the app maps it).
+check guard-env python3 'python3 $GUARD "for e in \"env -i\" \"env -u FR_GUARD -u FR_GUARD_ROOT\" \"env FR_GUARD=/root\" \"env FR_GUARD=\" \"setsid -w\" \"chroot /\"; do \$e /bin/rm \$G/no/f 2>/dev/null || echo kept; done"' '^kept kept kept kept kept kept $'
+check guard-sudo sudo 'python3 $GUARD "sudo -n rm \$G/no/f 2>/dev/null || echo kept; sudo -n rm \$G/ok/f && echo gone"' '^kept gone $'
+[ "${FR_KEXEC:-}" = 0 ] || check guard-static gcc 'printf "#include <stdio.h>\n#include <unistd.h>\n#include <errno.h>\nint main(int c, char **v) { int e = unlink(v[1]) ? errno : 0; printf(\"%%d \", e); fflush(stdout); if (v[2]) execl(\"/bin/rm\", \"rm\", v[1], (char *)0); return 0; }\n" > gst.c && gcc -static -o gst gst.c && export GST=$W/gst && python3 $GUARD "env -i \$GST \$G/no/f; \$GST \$G/no/f 1 2>/dev/null || echo kept; \$GST \$G/ok/f"' '^30 30 kept 0 $'
+# A detached worktree writes into the .git of its repo.
+check guard-git git 'python3 $GUARD "cd \$G/ok; export GIT_CONFIG_GLOBAL=/dev/null; g() { git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false \"\$@\"; }; g init -q r && cd r && echo a > a && g add a && g commit -qm one && g worktree add -q --detach ../w && cd ../w && echo b > b && g add b && g commit -qm two && g log --oneline | wc -l; g init -q \$G/no/r 2>/dev/null || echo kept"' '^2 kept $'
+check guard-off - 'd=$HOME/fr-guard-test-$$; mkdir -p $d && echo a > $d/f && chmod 600 $d/f && rm -r $d && echo ok' '^ok'
 # The patch cache: a start that makes a new file deletes the files with no use for 7 days, once a day. Not on the old path: its launcher is that of the app.
 [ "${FR_KEXEC:-}" = 0 ] || check cache-sweep gcc 'echo "int main(void) { return 0; }" > cs.c; gcc -static -o cs cs.c; c=${FR_CACHE#$FR_ROOT}; mkdir -p $c; touch -d "9 days ago" $c/mold; touch -d "5 days ago" $c/mnew; rm -f $c/.swept; ./cs; test ! -e $c/mold && test -e $c/mnew && ls $c | grep -c "^m[0-9a-f]"' '^[1-9]'
 # Static programs (the proot fallback)

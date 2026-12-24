@@ -7,7 +7,7 @@ Differences between fastroot and real Linux. The goal is that fastroot covers ev
 - `FR_ERRS=<file>` (or `FR_ERRS=1` for stderr): one line for each call that gets ENOSYS, EPERM or EACCES: `E <program> <pid> <nr> <errno> <a0> <path>`. For `ioctl`, `a0` is the request. The hook then runs every call itself (not `clone`, `clone3`, `rt_sigreturn`, `exit`); a program with small stacks (Go, Bun) logs only the calls that fastroot hooks anyway. A call that the app filter kills (SIGSYS) is logged too.
 - `python3 bench/errs.py <file>...`: counts the lines by call and error.
 - `bench/suspects.py`: 72 probes of known suspects (`name: answer`). Run it under fastroot and under proot (`bench/run-in.sh`) and compare. Real Linux is the reference.
-- `compat.sh`: 204 checks (`user-rights` only with `FR_DAC=1`). Add a check for each fixed gap.
+- `compat.sh`: 212 checks (`user-rights` only with `FR_DAC=1`). Add a check for each fixed gap.
 - `bench/run-in.sh` takes `SHIM=` and `LAUNCH=`: test a new build with `adb run-as` and no app build.
 
 Noise in a log: `set_robust_list` ENOSYS, `ioctl` 0x5413 and 0x802c542a EACCES on the stdin of `adb` (SELinux; ENOTTY in the app), `/proc/sys/vm/overcommit_memory` and the cgroup files (programs fall back).
@@ -37,6 +37,12 @@ Noise in a log: `set_robust_list` ENOSYS, `ioctl` 0x5413 and 0x802c542a EACCES o
 - No device nodes: the app has no `CAP_MKNOD`, so `mknod` of a device by the fake root gives an empty file with `st_rdev` 0 (LTP `statx01`: 2 checks).
 - No mounts, so no read-only file system (LTP: the EROFS, EXDEV and EBUSY cases need a mount of a read-only file system or a loop device: `creat06`, `link08`, `unlink10`, `mkdir03`, `mkdirat02`, `rmdir02`, `chmod06`, `fchmod06`, `chown04`, `fchown04`, `fchownat03`, `lchown02`, `access04`, `utime06`, `utimes01`, `mknod07`, and the TBROK of `tst_device`). The app has no `CAP_SYS_ADMIN`: `unshare -m` gives EPERM, and fastroot answers `mount` of the fake root with 0 and no change (the test then finds no read-only file system).
 - f2fs (the data partition of this phone): a folder has the size 3452, not 4096 (coreutils `du/threshold`), and `fallocate` PUNCH_HOLE of a whole file keeps 8 blocks (coreutils `cp/sparse`; cp makes the calls with no change by the hook).
+- **The guard (`FR_GUARD`) stops accidents, not a program that wants to get out.** What still changes a protected file:
+  - a system call that the scan does not patch (a call number from a register, code made at run time);
+  - an fd that was open to write before, also one that another process sends over a socket, and a shared mapping of it;
+  - a file with a hard link, through an fd (`/proc/self/fd/N`, `fchmod` of an fd that is open to read): the fd shows the store `/.l2s`, not the name. By its names it is protected. The same for a direct path into `/.l2s`;
+  - `ptrace` or a write to the memory of a process with no guard;
+  - a program that someone else starts: a service, mttyd, `mtty-run`, `adb`, a daemon that was there before (`tmux`, a language server). It has no guard.
 - The `FR_` variables are in the environment of each program (`env`, `printenv`; `env -i` gets them again from `do_execve`). They carry the state of fastroot through `execve`. To hide them, the launcher and the shim must take them out of the stack before `main`, and a script that reads `FR_DAC` (compat.sh) would lose it: not done (coreutils `env-null`, `env-S`, `printenv`).
 - ETXTBSY for a running program: fastroot runs the program through the launcher, so the kernel does not know which file runs (LTP `creat07`). Linux gives ETXTBSY only for the file of an `execve`.
 

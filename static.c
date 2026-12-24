@@ -81,6 +81,7 @@ void fr_static_setup(char **envp, int kexec) {
   if (exe && sl(exe) < sizeof fr_exe) put(fr_exe, sizeof fr_exe, exe);
   fr_uid = sc(174, 0, 0, 0, 0, 0, 0);
   { extern void fr_ids_init(const char *); fr_ids_init(genv(envp, "FR_IDS")); }
+  { void fr_guard_init(const char *, const char *); fr_guard_init(genv(envp, "FR_GUARD"), genv(envp, "FR_GUARD_ROOT")); }
   { extern char fr_dac; const char *dv = genv(envp, "FR_DAC"); fr_dac = dv && dv[0] == '1'; }
   for (size_t i = 0; i < FR_NPATH; i++) fr_tab[FR_PATHNR[i]] = want[FR_PATHNR[i]] = 1;
   { const char *kv = genv(envp, "FR_KEXEC"); fr_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); } /* 0v: FR_VIA (do_execve) */

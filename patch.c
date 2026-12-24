@@ -450,6 +450,7 @@ __attribute__((constructor)) static void fr_init(void) {
   { long ps = sysconf(_SC_PAGESIZE); if (ps >= 4096) fr_pg = (unsigned long)ps; }
   fr_uid = getuid();
   { extern void fr_ids_init(const char *); fr_ids_init(getenv("FR_IDS")); }
+  { extern void fr_guard_init(const char *, const char *); fr_guard_init(getenv("FR_GUARD"), getenv("FR_GUARD_ROOT")); }
   { extern char fr_dac; const char *dv = getenv("FR_DAC"); fr_dac = dv && dv[0] == '1'; }
   const char *bi = getenv("FR_BINDS");
   if (bi && strlen(bi) < 8000) snprintf(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=%s", bi);

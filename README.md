@@ -90,6 +90,7 @@ Debug variables:
 
 fastroot is not a security boundary. A program can make raw system calls that the shim does not see, and it runs as your app user with all its rights.
 Use it to run your own tools, not to isolate code that you do not trust.
+`FR_GUARD` keeps a program from changing your other folders by accident (`docs/ARCHITECTURE.md`). It is no protection against a program that wants to get out.
 Report a security problem privately: see `SECURITY.md`.
 
 ## Contributing

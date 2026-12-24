@@ -23,6 +23,7 @@ char fr_errs, fr_errs_file[300], fr_env_errs[320];
 char fr_log_file[300], fr_env_log[320]; /* FR_LOG=<file>: see fr_log */
 char fr_cache[300], fr_env_cache[320]; /* FR_CACHE=<phone path>: tests only. The folder of the patch cache; else <root>/var/cache/fastroot */
 char fr_dac; /* FR_DAC=1: the rights of fake users are checked (the system keeps the modes of its files; dac) */ /* FR_ERRS=<file>: log each call that gets ENOSYS, EPERM or EACCES */
+char fr_env_guard[2100], fr_env_guard_root[320]; /* FR_GUARD=<guest folders, ':' separated>: the only folders of the user that this program may change (guard) */
 char fr_launch[300], fr_env_launch[320]; /* FR_LAUNCH: the launcher (launch.c); an app cannot execve the loader file */
 char fr_kexec; /* on unless FR_KEXEC=0: execve runs "launch --exec <ld.so> <program>": the launcher maps both, and the hook patches each new text */
 char fr_via[300], fr_env_via[320]; /* FR_VIA: tests only. A launcher built as static-PIE that FR_LAUNCH maps (a new launcher with no APK) */
@@ -823,14 +824,14 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
   char *area = (char *)m, *end = area + len - wlen, *work = end; /* work: PATHMAX + 1024 + 2560 bytes */
   char **a = (char **)area;               /* the new argv is the window a[s .. s+na): room in front for 40 words */
   char **e = a + argc + 48;               /* the new env */
-  char *pool = (char *)(e + envc + 16);
+  char *pool = (char *)(e + envc + 20);
   size_t s = 40, na = argc;
   for (size_t i = 0; i < argc; i++) a[s + i] = argv[i];
   size_t ne = 0;
   /* FR_VIA (tests only) under a launcher of the app that has kexec: that launcher reads "<via> --exec ..." as the loader form. With
      FR_KEXEC=0v it maps the via launcher as a plain program; the new hook (static.c, patch.c) reads 0v as kexec on. */
   int via0v = fr_kexec && fr_via[0];
-  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=") && !pre(envp[i], "FR_TRAP=") && !(via0v && pre(envp[i], "FR_KEXEC="))) e[ne++] = envp[i];
+  for (size_t i = 0; i < envc; i++) if (!pre(envp[i], "FR_EXE=") && !pre(envp[i], "FR_COMM=") && !pre(envp[i], "FR_IDS=") && !pre(envp[i], "FR_ROOT=") && !pre(envp[i], "FR_LIBPATH=") && !pre(envp[i], "FR_TRAP=") && !(via0v && pre(envp[i], "FR_KEXEC=")) && !(fr_env_guard[0] && pre(envp[i], "FR_GUARD"))) e[ne++] = envp[i];
   if (via0v) e[ne++] = (char *)"FR_KEXEC=0v";
   /* The ids of the new program. A set-user-ID or set-group-ID file gives its owner as the effective and saved id, as the kernel
      does (sudo, su, passwd): the owner from the xattr, else root. Without it: no setuid exec, so sudo said "must be owned by uid 0". */
@@ -843,12 +844,13 @@ static long do_execve(long *r, char *out, char *out2, char *rest, char *lnk) {
     char *ev = pool; mcopy(ev, "FR_COMM=", 8); size_t k = 8; while (b[k - 8] && b[k - 8] != '/' && k < 8 + 15) { ev[k] = b[k - 8]; k++; }
     ev[k] = 0; pool += k + 1; e[ne++] = ev;
   }
-  const char *want[12] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "" : "FR_KEXEC=0", fr_env_via, fr_env_log, fr_env_cache};
-  for (int k = 0; k < 12; k++) {
+  const char *want[14] = {fr_env_root, fr_env_shim, fr_env_lib, fr_env_binds, fr_env_launch, fr_env_trace, fr_env_errs, fr_dac ? "FR_DAC=1" : "", fr_kexec ? "" : "FR_KEXEC=0", fr_env_via, fr_env_log, fr_env_cache,
+                          fr_env_guard, fr_env_guard_root}; /* always ours too: a program cannot take the guard away from its children */
+  for (int k = 0; k < 14; k++) {
     if (!want[k][0]) continue; /* the env of the child keeps the FR_ variables */
     size_t nl = 0; while (want[k][nl] != '=') nl++;
     int have = 0;
-    if (k != 0 && k != 2) /* FR_ROOT and FR_LIBPATH: always ours (chroot changes them) */
+    if (k != 0 && k != 2 && k < 12) /* FR_ROOT and FR_LIBPATH: always ours (chroot changes them) */
     for (size_t i = 0; i < envc; i++) { size_t j = 0; while (j <= nl && envp[i][j] == want[k][j]) j++; if (j > nl) have = 1; }
     if (!have) e[ne++] = (char *)want[k];
   }
@@ -2653,6 +2655,164 @@ static long bad_path_args(long nr, const long *r) {
   }
   return 0;
 }
+/* The guard (FR_GUARD, docs/ARCHITECTURE.md): a call that changes a file of the user outside the folders of FR_GUARD gets EROFS. It stops
+   accidents of an agent; it is no security boundary. One check for all calls, before the switch of hook. */
+#define EROFS_ 30
+#define G_ROOT (fr_env_guard_root + 14) /* the root of the phone path at the start: chroot does not move the guard */
+void fr_guard_init(const char *v, const char *root) {
+  if (!v || !v[0]) return;
+  if (!root) root = fr_root;
+  size_t n = slen(v), rl = slen(root);
+  if (rl + 15 > sizeof fr_env_guard_root) return;
+  mcopy(fr_env_guard_root, "FR_GUARD_ROOT=", 14); mcopy(fr_env_guard_root + 14, root, rl + 1);
+  if (n + 10 > sizeof fr_env_guard) { n = sizeof fr_env_guard - 10; while (n && v[n] != ':') n--; } /* too long: the last folders are not allowed */
+  mcopy(fr_env_guard, "FR_GUARD=", 9); mcopy(fr_env_guard + 9, v, n); fr_env_guard[9 + n] = 0;
+}
+/* [p] is the folder [d] (n bytes, no last slash) or in it. */
+static int in_dir(const char *p, const char *d, size_t n) { for (size_t i = 0; i < n; i++) if (p[i] != d[i]) return 0; return !p[n] || p[n] == '/'; }
+static long g_open(long dfd, const char *p, long flags, uint64_t res, char *b1, char *b2) {
+  uint64_t how[3] = {(uint64_t)flags | 012000000 /* O_PATH | O_CLOEXEC */, 0, res};
+  return res ? open2(dfd, p, how, sizeof how, b1, b2) : sc(56, dfd, (long)p, (long)how[0], 0, 0, 0);
+}
+/* The phone path of the file that a call names, in [o], with every link, bind and /proc link on the way resolved: the kernel names the folder.
+   The last name stays when it is a hard link (a link to the store on disk): the name decides. [res]: the resolve flags of openat2 that keep the
+   path under dfd. < 0: the folder is not there, so the call fails by itself. [p] can be in [b]. */
+static long g_where(long dfd, const char *p, int follow, uint64_t res, char *o, char *b, char *rest, char *lnk) {
+  if (!res) {
+    long e = resolve(dfd, p, follow | KEEP_L2S, o, rest, lnk);
+    if (e < 0) return e;
+    if (e == 0) { p = o; dfd = AT_FDCWD; }
+  } else if (res & 0x10) while (*p == '/') p++; /* IN_ROOT */
+  const long nof = (follow & 1) ? 0 : 0100000;
+  size_t n = slen(p); while (n > 1 && p[n - 1] == '/') n--;
+  size_t i = n; while (i && p[i - 1] != '/') i--;
+  if (n >= PATHMAX) return -ENAMETOOLONG_;
+  const size_t ll = n - i; const char *last = p + i;
+  long d = -1;
+  if (!ll || (last[0] == '.' && (ll == 1 || (ll == 2 && last[1] == '.')))) { /* a folder: the kernel names all of it */
+    mcopy(rest, p, n); rest[n] = 0; if (!n) { rest[0] = '.'; rest[1] = 0; }
+    d = g_open(dfd, rest, 0, res, b, lnk);
+    if (d < 0) return d;
+    n = (size_t)fd_path(d, o); sc(57, d, 0, 0, 0, 0, 0); return (long)n;
+  }
+  if (i) { mcopy(rest, p, i); rest[i] = 0; } else { rest[0] = '.'; rest[1] = 0; }
+  d = g_open(dfd, rest, 040000 /* O_DIRECTORY */, res, o, lnk); /* with [res] nothing is in o yet */
+  if (d == -2 || d == -20 || d == -40 || d == -18 || d == -9) return d;
+  size_t l;
+  if (d >= 0) { long x = fd_path(d, lnk); if (x < 0) { sc(57, d, 0, 0, 0, 0, 0); return x; } l = (size_t)x; }
+  else { /* a folder with no x: its text */
+    l = 0; if (p[0] != '/') { long x = fd_path(dfd, lnk); if (x < 0) return x; l = (size_t)x; }
+    if (l + i + 1 >= PATHMAX) return -ENAMETOOLONG_;
+    lnk[l++] = '/'; mcopy(lnk + l, p, i); l += i; while (l > 1 && lnk[l - 1] == '/') l--; lnk[l] = 0;
+  }
+  for (size_t k = 0; k < ll; k++) b[k] = last[k]; /* [last] can be in o or b */
+  b[ll] = 0;
+  /* Outside the root the walk above followed no last link (/proc/self/fd/3, /dev/fd/3). */
+  if (d >= 0 && (follow & 1) && (res || !in_dir(lnk, G_ROOT, slen(G_ROOT)))) {
+    long q = sc(56, d, (long)b, 012000000 | nof, 0, 0, 0);
+    if (q >= 0) { long x = fd_path(q, rest); sc(57, q, 0, 0, 0, 0, 0);
+      /* not for a hard link: the file is in the store, and its name decides */
+      if (x > 0 && !is_l2s(rest)) { sc(57, d, 0, 0, 0, 0, 0); mcopy(o, rest, (size_t)x + 1); return x; } }
+  }
+  if (d >= 0) sc(57, d, 0, 0, 0, 0, 0);
+  if (l + ll + 2 > PATHMAX) return -ENAMETOOLONG_;
+  mcopy(o, lnk, l); if (l > 1) o[l++] = '/'; else l = 1;
+  mcopy(o + l, b, ll + 1);
+  return (long)(l + ll);
+}
+/* What the call does to the name. */
+#define G_CHANGE 0 /* the file changes or goes: a missing one gives ENOENT by itself */
+#define G_MAKE 1   /* a new name: one that exists gives EEXIST by itself */
+#define G_MKDIR 2  /* a new folder */
+#define G_OPEN 3   /* write to a file: a device, a FIFO and a folder pass, as on a read-only file system */
+#define G_CREAT 4  /* open with O_CREAT */
+#define G_PUT 5    /* the new name of a rename */
+/* May the call change the file with the phone path [o]? 0, or -EROFS. [b]: PATHMAX bytes. */
+static long g_may(const char *o, int kind, char *b) {
+  const size_t rl = slen(G_ROOT);
+  const char *g = o; /* the path in the Linux system */
+  if (in_dir(o, G_ROOT, rl)) g = o[rl] ? o + rl : "/";
+  else if (vcwd(o, b)) g = b;
+  for (const char *a = fr_env_guard + 9; *a;) {
+    size_t n = 0; while (a[n] && a[n] != ':') n++;
+    size_t m = n; while (m > 1 && a[m - 1] == '/') m--;
+    if (m && a[0] == '/' && (in_dir(g, a, m) || in_dir(o, a, m))) return 0;
+    a += n; if (*a) a++;
+  }
+  int top = 0; /* a name directly in /root */
+  if (!in_dir(g, "/sdcard", 7) && !in_dir(g, "/storage", 8) && !(g == o && in_dir(o, "/mnt", 4))) {
+    if (!in_dir(g, "/root", 5)) return 0;
+    if (!g[5]) return kind == G_PUT ? -EROFS_ : 0;
+    if (g[6] == '.') return 0;
+    size_t k = 6; while (g[k] && g[k] != '/') k++;
+    top = !g[k];
+  }
+  uint64_t st[16]; uint32_t t = 0;
+  long e = sc(79, AT_FDCWD, (long)o, (long)st, top ? 0 : 0x100 /* AT_SYMLINK_NOFOLLOW */, 0, 0);
+  if (!e) t = ((uint32_t *)st)[4] & 0170000;
+  const int there = e != -2 && e != -20;
+  if (top && t != 0040000 && kind != G_MKDIR) return 0; /* a plain file of /root */
+  switch (kind) {
+  case G_CHANGE: return there ? -EROFS_ : 0;
+  case G_MAKE: case G_MKDIR: return there ? 0 : -EROFS_;
+  case G_OPEN: if (!there) return 0; /* fall through */
+  case G_CREAT: return t && t != 0100000 && t != 0120000 ? 0 : -EROFS_; /* 0120000: a hard link */
+  }
+  return -EROFS_;
+}
+static long guard(long nr, const long *r, char *o, char *b, char *rest, char *lnk) {
+  long dfd = AT_FDCWD, dfd2 = 0; const char *p = 0, *p2 = 0; int follow = 0, kind = G_CHANGE, kind2 = G_PUT, isfd = 0; uint64_t res = 0;
+  long fl;
+  switch (nr) {
+  case 56: case 437: {
+    long f = r[2];
+    if (nr == 437) { if (!mem_ok(r[2], 24)) return 0; f = (long)((const uint64_t *)r[2])[0]; res = ((const uint64_t *)r[2])[2] & 0x18; }
+    if ((f & 010000000) || !((f & 3) || (f & 01100))) return 0; /* O_PATH, or a read: no O_CREAT, no O_TRUNC */
+    kind = (f & 0300) == 0300 || !((f & 3) || (f & 01000)) ? G_MAKE : (f & 0100) ? G_CREAT : G_OPEN;
+    dfd = r[0]; p = (const char *)r[1]; follow = !(f & 0100000) && (f & 0300) != 0300; break;
+  }
+  case 33: case 34: dfd = r[0]; p = (const char *)r[1]; kind = nr == 34 ? G_MKDIR : G_MAKE; follow = KEEP_SLASH; break;
+  case 35: dfd = r[0]; p = (const char *)r[1]; follow = KEEP_SLASH; break;
+  case 36: dfd = r[1]; p = (const char *)r[2]; kind = G_MAKE; follow = KEEP_SLASH; break;
+  case 37: dfd = r[0]; p = (const char *)r[1]; follow = !!(r[4] & 0x400); dfd2 = r[2]; p2 = (const char *)r[3]; kind2 = G_MAKE; break; /* the old name too: the file is then in reach by the new one */
+  case 38: case 276: dfd = r[0]; p = (const char *)r[1]; follow = KEEP_SLASH; dfd2 = r[2]; p2 = (const char *)r[3]; break;
+  case 45: case 5: case 14: p = (const char *)r[0]; follow = 1; break; /* truncate setxattr removexattr */
+  case 6: case 15: p = (const char *)r[0]; break;
+  case 53: dfd = r[0]; p = (const char *)r[1]; follow = 1; break;
+  case 452: case 88: dfd = r[0]; p = (const char *)r[1]; follow = !(r[3] & 0x100); isfd = !p; break;
+  case 54: dfd = r[0]; p = (const char *)r[1]; follow = !(r[4] & 0x100); break;
+  case 463: case 466: dfd = r[0]; p = (const char *)r[1]; follow = !(r[2] & 0x100); break;
+  case 469: dfd = r[0]; p = (const char *)r[1]; follow = !(r[4] & 0x100); break;
+  case 48: case 439: if (!(r[2] & 2)) return 0; dfd = r[0]; p = (const char *)r[1]; follow = nr == 48 || !(r[3] & 0x100); break; /* W_OK: as on a read-only file system */
+  case 7: case 16: case 52: case 55: dfd = r[0]; isfd = 1; break;
+  case 200: { /* bind of a unix socket makes a file */
+    long n = r[2] - 2; if (n < 1 || !mem_ok(r[1], (unsigned long)r[2])) return 0;
+    const char *sa = (const char *)r[1]; if (*(const uint16_t *)sa != 1 || !sa[2]) return 0;
+    if (n > 108) n = 108;
+    mcopy(b, sa + 2, (size_t)n); b[n] = 0; p = b; kind = G_MAKE; break;
+  }
+  default: return 0;
+  }
+  if (nr == 37 && p && !p[0]) { dfd = dfd2; p = p2; p2 = 0; kind = G_MAKE; follow = 0; } /* AT_EMPTY_PATH: only the new name is a path */
+  if (isfd || (p && !p[0])) { /* the file of an fd. One that is open to write stays usable */
+    if (p && !p[0] && nr != 54 && nr != 452 && nr != 88 && nr != 463 && nr != 466 && nr != 469) return 0;
+    if ((int)dfd != AT_FDCWD && ((fl = sc(25, dfd, 3 /* F_GETFL */, 0, 0, 0, 0)) < 0 || (!(fl & 010000000) && (fl & 3)))) return 0;
+    return fd_path(dfd, o) > 0 && o[0] == '/' ? g_may(o, G_CHANGE, b) : 0;
+  }
+  if (!p) return 0;
+  if (g_where(dfd, p, follow, res, o, b, rest, lnk) <= 0) return 0;
+  if (nr == 38 || nr == 276) { size_t rl = slen(G_ROOT); if (in_dir(o, G_ROOT, rl) && eqs(o + rl, "/root")) return -EROFS_; } /* /root itself may not move away */
+  long e = g_may(o, kind, b);
+  if (e || !p2) return e;
+  if (nr == 38 || nr == 276) { /* a folder that moves to a new name in /root would be a folder of the user */
+    uint64_t st[16]; e = sc(79, AT_FDCWD, (long)o, (long)st, 0x100, 0, 0);
+    if (e == -2 || e == -20) return 0;
+    if (!e && (((uint32_t *)st)[4] & 0170000) == 0040000) kind2 = G_MKDIR;
+  }
+  if (g_where(dfd2, p2, kind2 == G_MAKE ? 0 : KEEP_SLASH, 0, o, b, rest, lnk) <= 0) return 0;
+  e = g_may(o, kind2, b);
+  return e || kind2 != G_MKDIR ? e : g_may(o, G_PUT, b); /* an empty folder there would be replaced */
+}
 static int hook(long *r, char *scr) {
   char *out = scr, *out2 = scr + PATHMAX, *rest = scr + 2 * PATHMAX, *lnk = scr + 3 * PATHMAX;
   long nr = r[8], e;
@@ -2688,6 +2848,7 @@ static int hook(long *r, char *scr) {
     if ((r[1] & 0xffffffff) == 0xffffff9c) r[1] = -100;
     break;
   }
+  if (fr_env_guard[0] && (e = guard(nr, r, out, out2, rest, lnk))) { r[0] = e; return 1; }
   /* /proc/self/exe as a file (open, stat, access): the file of the program, not the launcher. readlink and execve did this already. */
   if (fr_exe[0] && (nr == 56 || nr == 79 || nr == 291 || nr == 48) && r[1]) {
     long nofollow = nr == 56 ? r[2] & 0x8000 : nr == 79 ? r[3] & 0x100 : nr == 291 ? r[2] & 0x100 : 0;
