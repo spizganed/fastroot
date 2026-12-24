@@ -2210,6 +2210,55 @@ static void cred_fix(const long *mh, int recv) {
   }
 }
 /* A path that ends with a slash names a folder. The walk drops that slash, so a call on a file would succeed (test -f file/ was true). */
+/* openat2 came with Linux 5.6: phones with an older kernel answer ENOSYS, and GNU tar 1.35 has no fallback ("Cannot open: Function not
+   implemented", every unpack fails). An empty call tells it once: a kernel that has it says EINVAL. FR_OLD_KERNEL (a build flag): for the test. */
+static int no_openat2(void) {
+#ifdef FR_OLD_KERNEL
+  return 1;
+#endif
+  static char known; /* 1: has it, 2: has it not */
+  if (!known) known = sc(437, -1, 0, 0, 0, 0, 0) == -38 ? 2 : 1;
+  return known == 2;
+}
+/* The host path of a folder or file fd (AT_FDCWD: the working folder), or an error. */
+static long fd_path(long fd, char *b) {
+  char n[40] = "/proc/self/cwd";
+  if ((int)fd != -100) { size_t k = 14; mcopy(n, "/proc/self/fd/", 14); put_num(n, &k, (int)fd); n[k] = 0; }
+  long l = sc(78, -100, (long)n, (long)b, PATHMAX - 1, 0, 0);
+  if (l >= 0) b[l] = 0;
+  return l;
+}
+static int fd_inside(long fd, const char *base, long bl, char *b) {
+  long l = fd_path(fd, b);
+  if (l < bl) return 0;
+  for (long i = 0; i < bl; i++) if (b[i] != base[i]) return 0;
+  return l == bl || b[bl] == '/' || (bl == 1 && base[0] == '/');
+}
+/* openat2 with RESOLVE_BENEATH or RESOLVE_IN_ROOT on a kernel without it: the folder of the name opens first, and the call goes on only
+   when it is inside the folder of dfd. A link that leads out gives EXDEV, as the kernel does. */
+static long open_beneath(long dfd, const char *p, const uint64_t *how, char *base, char *b) {
+  if (p[0] == '/') { if (!(how[2] & 0x10)) return -18; while (*p == '/') p++; }
+  size_t n = slen(p), i = n;
+  if (n >= PATHMAX) return -36;
+  if (!n) return (how[2] & 0x10) ? sc(56, dfd, (long)".", (long)how[0], (long)how[1], 0, 0) : -2;
+  while (i && p[i - 1] != '/') i--;
+  const char *last = p + i; size_t ln = n - i;
+  if (!ln || (last[0] == '.' && (ln == 1 || (ln == 2 && last[1] == '.')))) { i = n; last = "."; } /* a folder: all of it is checked */
+  long bl = fd_path(dfd, base); if (bl < 0) return bl;
+  if (i) { mcopy(b, p, i); b[i] = 0; } else { b[0] = '.'; b[1] = 0; }
+  long d = sc(56, dfd, (long)b, 012040000 /* O_PATH | O_CLOEXEC | O_DIRECTORY */, 0, 0, 0);
+  if (d < 0) return d;
+  long flags = (long)how[0], res = 0;
+  if (!fd_inside(d, base, bl, b)) res = -18;
+  else if (!(flags & 0100000)) { /* the name can be a link: look where it leads. A name that is not there, or a link to nothing: no follow. */
+    long q = sc(56, d, (long)last, 012000000, 0, 0, 0);
+    if (q >= 0) { if (!fd_inside(q, base, bl, b)) res = -18; sc(57, q, 0, 0, 0, 0, 0); }
+    else flags |= 0100000;
+  }
+  if (!res) res = sc(56, d, (long)last, flags, (long)how[1], 0, 0);
+  sc(57, d, 0, 0, 0, 0, 0);
+  return res;
+}
 static int tslash(const char *p) { size_t n = slen(p); return n > 1 && p[n - 1] == '/'; }
 /* FR_KEXEC: the file mappings with no PROT_EXEC, so that an mprotect with PROT_EXEC on anonymous memory (a JIT: V8 changes the rights of its
    code often) costs no read of /proc/self/maps. A ring: munmap is not followed, so an old entry costs one read of maps at most. */
@@ -2732,6 +2781,12 @@ static int hook(long *r, char *scr) {
     /* A resolve flag (RESOLVE_BENEATH, RESOLVE_IN_ROOT, ...) keeps the path inside the folder of the dirfd, a host folder already.
        A translated path is absolute and fails (GNU tar 1.35: "Cannot open: Invalid cross-device link"). So the path stays as it is.
        Without it: ENOSYS; tar has no fallback for it. */
+    if (no_openat2()) {
+      uint64_t *how = (uint64_t *)r[2];
+      if (how[2] & 0x18) { r[0] = open_beneath(r[0], (const char *)r[1], how, out, out2); return 1; }
+      TR(1, r[0], !(how[0] & 0x8000), out);
+      r[0] = sc(56, r[0], r[1], (long)how[0], (long)how[1], 0, 0); return 1;
+    }
     if (((uint64_t *)r[2])[2] & 0x18) break; /* BENEATH, IN_ROOT: the path is relative to a folder of the host. The others (NO_SYMLINKS, NO_MAGICLINKS, NO_XDEV, CACHED): translate. Without it: no resolve flag got a translation. */
     TR(1, r[0], !(*(uint64_t *)r[2] & 0x8000), out); break;
   case 79: case 291: case 48: case 439:

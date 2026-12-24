@@ -364,6 +364,11 @@ check netifaces node 'node -e "console.log(Object.keys(require(\"os\").networkIn
 # Tools
 check git git 'git init -q r && cd r && echo a > f && git add f && git -c user.name=t -c user.email=t@t commit -qm m && git log --oneline | wc -l' '^1'
 check git-clone-local git 'git init -q a && cd a && echo a > f && git add f && git -c user.name=t -c user.email=t@t commit -qm m && cd .. && git clone -q a b && ls b' '^f'
+# openat2 with RESOLVE_BENEATH (GNU tar 1.35): a name inside opens, a link that leads out gives EXDEV. On a kernel before 5.6 fastroot does it itself.
+check openat2-beneath python3 'mkdir -p ob/in; echo a > ob/in/f; echo s > obs; ln -sf ../obs ob/out; python3 -c "import ctypes,os,struct
+L=ctypes.CDLL(None,use_errno=True); d=os.open(\"ob\",0); h=struct.pack(\"QQQ\",0,0,8)
+o=lambda p: L.syscall(437,d,p,h,ctypes.c_size_t(24)) >= 0 or ctypes.get_errno()
+print(o(b\"in/f\"), o(b\"out\"), o(b\"none\"))"' '^True 18 2'
 check tar - 'echo a > f; tar cf a.tar f && tar xf a.tar -C . && tar tf a.tar' '^f'
 check gzip gzip 'echo hello | gzip | gunzip' 'hello'
 check curl-https curl 'curl -sI https://example.com | head -1' 'HTTP'
