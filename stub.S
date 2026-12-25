@@ -43,27 +43,48 @@ fr_common:
 	adrp x30, fr_tab
 	add x30, x30, :lo12:fr_tab
 	ldrb w30, [x30, x8]
-	cbnz w30, 2f
-8:	sub x30, x8, #220           // clone and clone3 can give the child a new stack: the stub frame must go first
-	cbz x30, 9f
-	sub x30, x8, #435
-	cbz x30, 9f
-	mov x30, x17                // no path: run the call here and return into the stub
+	cbz w30, 8f                 // 0: pass-through
+	sub w30, w30, #1
+	cbz w30, 11f                // 1: hooked syscall
+	sub w30, w30, #1
+	cbz w30, 9f                 // 2: clone / clone3
+	sub w30, w30, #1
+	cbz w30, 10f                // 3: mmap
+	sub w30, w30, #1
+	cbz w30, 13f                // 4: mprotect
+	sub w30, w30, #1
+	cbz w30, 14f                // 5: write (fake netlink mask)
+	adrp x30, fr_ids_multi      // 6: getuid/geteuid/getgid/getegid (174..177)
+	ldrb w30, [x30, :lo12:fr_ids_multi]
+	cbnz w30, 11f
+	sub x16, x8, #174
+	add x16, x16, x16, lsr #1
+	adrp x30, fr_gfid
+	add x30, x30, :lo12:fr_gfid
+	ldr w0, [x30, x16, lsl #2]
+	mov x30, x17
+	ret
+14:	adrp x30, fr_fake_fdmask    // 5: write: pass unless fd bit (or bit 63 for fd >= 63) is set
+	ldr x30, [x30, :lo12:fr_fake_fdmask]
+	cbz x30, 8f
+	lsr x16, x0, #6
+	cbnz x16, 15f
+	lsr x30, x30, x0
+	tbnz x30, #0, 11f
+	b 8f
+15:	tbnz x30, #63, 11f
+8:	mov x30, x17                // no path: run the call here and return into the stub (gdb/fastroot-gdb.py matches MOV_X30_X17; SVC; RET)
 	svc #0
 	ret
-9:	ldr x16, [sp, #16]          // the x30 of the program; x16 and x17 stay changed for these two calls
+9:	ldr x16, [sp, #16]          // clone and clone3: the x30 of the program; x16 and x17 stay changed for these two calls
 	add sp, sp, #32
 	add x30, x17, #12           // return to the clone tail of the stub ([6])
 	svc #0
 	ret
-2:	sub x30, x8, #222           // FR_KEXEC (fr_tab[222], fr_tab[226]): only an mmap with PROT_EXEC or of a file, and an mprotect with
-	cbz x30, 10f                // PROT_EXEC, go to the hook. The rest (malloc, a JIT) runs at once, with no stack use.
-	sub x30, x8, #226
-	cbnz x30, 11f
-	tbnz x2, #2, 11f
+13:	tbnz x2, #2, 11f            // 4: mprotect with PROT_EXEC goes to the hook
 	b 8b
-10:	tbnz x2, #2, 11f            // PROT_EXEC
-	tbz x3, #5, 11f             // no MAP_ANONYMOUS: a file
+10:	tbnz x2, #2, 11f            // 3: mmap with PROT_EXEC
+	tbz x3, #5, 11f             // or no MAP_ANONYMOUS: a file
 	b 8b
 11:	sub sp, sp, #288
 	mrs x16, nzcv               // the condition flags of the program (its x16 is in the stub frame): the hook changes them
@@ -100,8 +121,9 @@ fr_common:
 	add x0, x2, #16
 	add x1, sp, #16
 	bl fr_hook
-	mov x16, x0
+	mov x16, x0                 // gdb/fastroot-gdb.py matches MOV_X16_X0 after bl fr_hook
 	ldr x17, [sp]
+	cbnz x16, 70f               // call is done: only x0 is needed
 	ldp x0, x1, [x17, #16]
 	ldp x2, x3, [x17, #32]
 	ldp x4, x5, [x17, #48]
@@ -110,12 +132,11 @@ fr_common:
 	ldp x10, x11, [x17, #96]
 	ldp x12, x13, [x17, #112]
 	ldp x14, x15, [x17, #128]
-	cbnz x16, 7f
 	.globl fr_svc_hooked
 	.hidden fr_svc_hooked
 fr_svc_hooked:                  // fr_sys_chain (translate.c): a SIGSYS here gets the arguments of the program back from the frame
 	svc #0                      // the scratch of the hook is still on the stack: the arguments point into it
-7:	ldr x2, [sp, #8]           // after the call: give the stack level back (a signal during the svc must not use the stack of the call)
+7:	ldr x2, [sp, #8]           // after the call: give the stack level back (gdb/fastroot-gdb.py matches LDR_X2_SP8 after svc #0)
 	ldr x17, [sp]
 	mov sp, x17                 // leave the hook stack first: a signal handler after the give-back takes the same level and writes over it
 	cbz x2, 6f
@@ -138,6 +159,8 @@ fr_svc_hooked:                  // fr_sys_chain (translate.c): a SIGSYS here get
 	add sp, sp, #288
 	mov x30, x17
 	ret
+70:	ldr x0, [x17, #16]
+	b 7b
 	.globl fr_common_end
 	.hidden fr_common_end
 fr_common_end:

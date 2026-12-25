@@ -22,11 +22,6 @@ extern void fr_common(void);
 
 static size_t sl(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static int has(const char *s, const char *p) { while (*p) if (*s++ != *p++) return 0; return 1; }
-static const char *genv(char **envp, const char *name) {
-  size_t n = sl(name);
-  for (; *envp; envp++) if (has(*envp, name) && (*envp)[n] == '=') return *envp + n + 1;
-  return 0;
-}
 // dst = a + b (when it fits)
 static void cat(char *dst, size_t size, const char *a, const char *b) {
   size_t i = 0, j = 0;
@@ -39,13 +34,38 @@ static void put(char *dst, size_t size, const char *v) { size_t i = 0; while (v[
 int dbg; /* FR_DEBUG */
 static uint8_t want[512];
 static char want_all;
+static u64 fnv_want, fnv_img; /* precomputed FNV bases of want[] and want[]+fr_stub_tmpl */
 extern char fr_kexec, fr_via[300], fr_env_via[320];
 extern int (*fr_exec_map)(u64, u64, long, u64), (*fr_exec_same)(u64, u64, long, u64);
 int fr_patch_map(u64 addr, u64 len, long fd, u64 off); int fr_patched(u64 addr, u64 len, long fd, u64 off);
+static u64 fnv(u64 h, const void *p, u64 n);
 /* kexec: the launcher maps the program and its loader (--exec), and the hook patches each new text (FR_KEXEC). */
 void fr_static_setup(char **envp, int kexec) {
-  if (genv(envp, "FR_DEBUG")) dbg = 1;
-  const char *root = genv(envp, "FR_ROOT"), *shim = genv(envp, "FR_SHIM"), *lib = genv(envp, "FR_LIBPATH");
+  const char *root = 0, *shim = 0, *lib = 0, *tv = 0, *ev = 0, *bi = 0, *ca = 0, *la = 0, *exe = 0;
+  const char *ids = 0, *grd = 0, *grdr = 0, *dv = 0, *kv = 0, *vi = 0, *sw = 0, *nosw = 0;
+  for (char **ep = envp; *ep; ep++) {
+    const char *s = *ep;
+    if (s[0] != 'F' || s[1] != 'R' || s[2] != '_') continue;
+    const char *q = s + 3;
+    if (has(q, "ROOT=")) root = q + 5;
+    else if (has(q, "SHIM=")) shim = q + 5;
+    else if (has(q, "LIBPATH=")) lib = q + 8;
+    else if (has(q, "DEBUG=")) dbg = 1;
+    else if (has(q, "TRACE=")) tv = q + 6;
+    else if (has(q, "ERRS=")) ev = q + 5;
+    else if (has(q, "BINDS=")) bi = q + 6;
+    else if (has(q, "CACHE=")) ca = q + 6;
+    else if (has(q, "LAUNCH=")) la = q + 7;
+    else if (has(q, "EXE=")) exe = q + 4;
+    else if (has(q, "IDS=")) ids = q + 4;
+    else if (has(q, "GUARD=")) grd = q + 6;
+    else if (has(q, "GUARD_ROOT=")) grdr = q + 11;
+    else if (has(q, "DAC=")) dv = q + 4;
+    else if (has(q, "KEXEC=")) kv = q + 6;
+    else if (has(q, "VIA=")) vi = q + 4;
+    else if (has(q, "SWITCH=")) sw = q + 7;
+    else if (has(q, "NOSWITCH=")) nosw = q + 9;
+  }
   if (!root || !shim || !lib) return;
   fr_rootlen = sl(root);
   while (fr_rootlen > 1 && root[fr_rootlen - 1] == '/') fr_rootlen--;
@@ -55,11 +75,8 @@ void fr_static_setup(char **envp, int kexec) {
   cat(fr_env_root, sizeof fr_env_root, "FR_ROOT=", fr_root);
   cat(fr_env_shim, sizeof fr_env_shim, "FR_SHIM=", shim);
   cat(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=", lib);
-  const char *tv = genv(envp, "FR_TRACE");
   if (tv) { fr_trace = 1; cat(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=", tv); if (tv[0] == '/' && sl(tv) < sizeof fr_trace_file) put(fr_trace_file, sizeof fr_trace_file, tv); }
-  const char *ev = genv(envp, "FR_ERRS");
   if (ev) { fr_errs = 1; cat(fr_env_errs, sizeof fr_env_errs, "FR_ERRS=", ev); if (ev[0] == '/' && sl(ev) < sizeof fr_errs_file) put(fr_errs_file, sizeof fr_errs_file, ev); }
-  const char *bi = genv(envp, "FR_BINDS");
   if (bi && sl(bi) < 8000) cat(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=", bi);
   while (bi && *bi && fr_nbind < 48) { /* "virt=host;virt=host" */
     const char *eq = bi, *end = bi;
@@ -74,36 +91,44 @@ void fr_static_setup(char **envp, int kexec) {
     }
     bi = *end ? end + 1 : end;
   }
-  fr_cache_init(genv(envp, "FR_CACHE"));
-  const char *la = genv(envp, "FR_LAUNCH");
+  fr_cache_init(ca);
   if (la && sl(la) < sizeof fr_launch) { put(fr_launch, sizeof fr_launch, la); cat(fr_env_launch, sizeof fr_env_launch, "FR_LAUNCH=", la); }
-  const char *exe = genv(envp, "FR_EXE");
   if (exe && sl(exe) < sizeof fr_exe) put(fr_exe, sizeof fr_exe, exe);
   fr_uid = sc(174, 0, 0, 0, 0, 0, 0);
-  { extern void fr_ids_init(const char *); fr_ids_init(genv(envp, "FR_IDS")); }
-  { void fr_guard_init(const char *, const char *); fr_guard_init(genv(envp, "FR_GUARD"), genv(envp, "FR_GUARD_ROOT")); }
-  { extern char fr_dac; const char *dv = genv(envp, "FR_DAC"); fr_dac = dv && dv[0] == '1'; }
+  { extern void fr_ids_init(const char *); fr_ids_init(ids); }
+  { void fr_guard_init(const char *, const char *); fr_guard_init(grd, grdr); }
+  { extern char fr_dac; fr_dac = dv && dv[0] == '1'; }
   for (size_t i = 0; i < FR_NPATH; i++) fr_tab[FR_PATHNR[i]] = want[FR_PATHNR[i]] = 1;
-  { const char *kv = genv(envp, "FR_KEXEC"); fr_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); } /* 0v: FR_VIA (do_execve) */
-  const char *vi = genv(envp, "FR_VIA");
+  fr_tab[220] = fr_tab[435] = 2; /* clone, clone3 */
+  if (!fr_trace && !fr_errs) fr_tab[174] = fr_tab[175] = fr_tab[176] = fr_tab[177] = 6; /* getuid..getegid inline */
+  fr_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); /* 0v: FR_VIA (do_execve) */
   if (vi && sl(vi) < sizeof fr_via) { put(fr_via, sizeof fr_via, vi); cat(fr_env_via, sizeof fr_env_via, "FR_VIA=", vi); }
   if (kexec) { /* the hook patches each text that a mmap or mprotect makes executable; write for the fake netlink socket, as the shim */
-    want[64] = want[222] = want[226] = fr_tab[222] = fr_tab[226] = 1;
+    want[64] = want[222] = want[226] = 1;
+    fr_tab[222] = 3; fr_tab[226] = 4;
     want_all = fr_errs;
     fr_exec_map = fr_patch_map; fr_exec_same = fr_patched;
-    fr_switch = genv(envp, "FR_SWITCH") ? 1 : 0; /* the launcher sets it when the main program has sites (Go with cgo, Bun) */
+    fr_switch = sw ? 1 : 0; /* the launcher sets it when the main program has sites (Go with cgo, Bun) */
   } else
-  fr_switch = genv(envp, "FR_NOSWITCH") ? 0 : 1; /* Go has stacks of 2 KiB to 16 KiB: the hook needs a stack of its own */
+  fr_switch = nosw ? 0 : 1; /* Go has stacks of 2 KiB to 16 KiB: the hook needs a stack of its own */
+  fnv_want = fnv(0xcbf29ce484222325ULL, want, sizeof want);
+  fnv_img = fnv(fnv_want, fr_stub_tmpl, (u64)(fr_stub_end - fr_stub_tmpl));
 }
 
 static void flush(u64 a, u64 n) { /* the instruction cache sees what the program wrote */
-  u64 ctr, p;
-  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-  u64 dc = 4UL << ((ctr >> 16) & 15), ic = 4UL << (ctr & 15);
-  for (p = a & ~(dc - 1); p < a + n; p += dc) __asm__ volatile("dc cvau, %0" : : "r"(p) : "memory");
-  __asm__ volatile("dsb ish" : : : "memory");
-  for (p = a & ~(ic - 1); p < a + n; p += ic) __asm__ volatile("ic ivau, %0" : : "r"(p) : "memory");
-  __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+  static u64 ctr;
+  if (!ctr) __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  if (!(ctr & (1UL << 28))) { /* IDC == 0: clean D-cache to PoU */
+    u64 dc = 4UL << ((ctr >> 16) & 15);
+    for (u64 p = a & ~(dc - 1); p < a + n; p += dc) __asm__ volatile("dc cvau, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb ish" : : : "memory");
+  }
+  if (!(ctr & (1UL << 29))) { /* DIC == 0: invalidate I-cache to PoU */
+    u64 ic = 4UL << (ctr & 15);
+    for (u64 p = a & ~(ic - 1); p < a + n; p += ic) __asm__ volatile("ic ivau, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb ish" : : : "memory");
+  }
+  __asm__ volatile("isb" : : : "memory");
 }
 
 static u32 br(u32 op, const void *from, const void *to) { return op | ((u32)(((long)to - (long)from) >> 2) & 0x3ffffff); }
@@ -136,7 +161,7 @@ static u64 area_below(u64 lo, u64 len) {
 static u64 hexnum(const char **s) { u64 v = 0; for (;; (*s)++) { char c = **s; if (c >= '0' && c <= '9') v = v * 16 + (u64)(c - '0'); else if (c >= 'a' && c <= 'f') v = v * 16 + (u64)(c - 'a' + 10); else return v; } }
 /* The free gap of /proc/self/maps closest to the text [lo, hi) that holds len bytes in branch range of all of the text. A busy process
    (Node with many addons) has no free 1 MB step near a new library. */
-static u64 area_gap(u64 lo, u64 hi, u64 len) {
+static u64 __attribute__((cold, noinline)) area_gap(u64 lo, u64 hi, u64 len) {
   if (hi - lo + len >= REACH) return 0;
   u64 reach = REACH - len, min = hi > reach ? hi - reach : 0x10000, max = lo + reach, cap = 1UL << 20;
   long b = sc(222, 0, cap, 3, 0x22, -1, 0);
@@ -228,7 +253,7 @@ static const u32 *next_hop(const u32 *c, const u32 *lo, const u32 *end) {
   return 0;
 }
 /* Gives the sites that have no stub yet one in the area [ar, ar + len) with hops in between. used: its stubs so far. Returns how many got one. */
-static int hop_sites(u32 **S, u64 *SO, int n, u64 lo, u64 hi, u64 ar, u64 len, int *used, u64 stub) {
+static int __attribute__((cold, noinline)) hop_sites(u32 **S, u64 *SO, int n, u64 lo, u64 hi, u64 ar, u64 len, int *used, u64 stub) {
   u64 a = ar + len > REACH && ar + len - REACH > lo ? ar + len - REACH : lo, b = ar + REACH < hi ? ar + REACH : hi; /* the words in reach of the area */
   int k = 0;
   for (int i = 0; i < n && k < MAXHOP; i++) {
@@ -338,8 +363,12 @@ static int cache_name(char *path, char kind, u64 key) {
 #define DAY 86400L
 typedef struct { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; long size; int blksize, pad2; long blocks, at, atn, mt, mtn, ct, ctn; u32 unused[2]; } fst;
 static long now(void) { long ts[2] = {0, 0}; sc(113, 0, (long)ts, 0, 0, 0, 0); return ts[0]; } /* clock_gettime(CLOCK_REALTIME) */
-static void cache_used(long fd) { fst st; if (!sc(80, fd, (long)&st, 0, 0, 0, 0) && now() - st.mt > 2 * DAY) sc(88, fd, 0, 0, 0, 0, 0); } /* utimensat: now */
-static void cache_sweep(const char *dir) {
+static void cache_used(long fd) {
+  u64 cnt; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+  if (cnt & 63) return; /* renew on ~1/64 of hits: avoids fstat + clock_gettime on every .so load */
+  fst st; if (!sc(80, fd, (long)&st, 0, 0, 0, 0) && now() - st.mt > 2 * DAY) sc(88, fd, 0, 0, 0, 0, 0);
+}
+static void __attribute__((cold, noinline)) cache_sweep(const char *dir) {
   static u64 ents[1024]; fst st; long t = now(), n;
   long d = sc(56, -100, (long)dir, 040000 | 0x80000 /* O_DIRECTORY|O_CLOEXEC */, 0, 0, 0);
   if (d < 0) return;
@@ -389,7 +418,7 @@ static void cache_done(long fd, const char *tmp, const char *path, int ok) {
   if (ok) sc(38, -100, (long)tmp, -100, (long)path, 0, 0); /* renameat */
   else sc(35, -100, (long)tmp, 0, 0, 0, 0);
 }
-static void cache_save(const char *path, u64 base, int n) {
+static void __attribute__((cold, noinline)) cache_save(const char *path, u64 base, int n) {
   cbuf[0] = CACHE_MAGIC; cbuf[1] = (u32)n;
   for (int i = 0; i < n; i++) { u64 o = (u64)sites[i] - base; if (o > 0xffffffffUL) return; cbuf[2 + i] = (u32)o; }
   char tmp[440];
@@ -427,7 +456,7 @@ static int put_at(long fd, u64 p, u64 len, u64 off) {
   return 1;
 }
 /* src: the fd of the original. The fsync comes before the rename: a phone that dies must not leave a libc full of zeros. */
-static void img_save(const char *path, long src, u64 tlo, u64 tlen, u64 off, int n) {
+static void __attribute__((cold, noinline)) img_save(const char *path, long src, u64 tlo, u64 tlen, u64 off, int n) {
   struct { u64 stubs; char path[248]; } t = {off + tlen, {0}};
   char ln[40] = "/proc/self/fd/"; u64 k = 14; char d[24]; int dn = 0;
   do { d[dn++] = '0' + src % 10; src /= 10; } while (src);
@@ -472,6 +501,53 @@ static void map_lock(void) {
 }
 static void map_unlock(void) { __atomic_store_n(&map_lk, 0, __ATOMIC_RELEASE); }
 
+/* Compact index of < 128 KB texts with 0 syscall sites: one 4 KB read per process avoids scanning small .so files. */
+#define Z0_CAP 512
+static u64 z0_tab[Z0_CAP];
+static int z0_loaded;
+static int z0_path(char *p) {
+  if (fr_cache[0]) cat(p, 380, fr_cache, "/z0"); else cat(p, 380, fr_root, "/var/cache/fastroot/z0");
+  return p[0] != 0;
+}
+static int z0_has(u64 key) {
+  if (!key) return 0;
+  if (!z0_loaded) {
+    z0_loaded = 1;
+    char p[400];
+    if (z0_path(p)) {
+      long fd = sc(56, -100, (long)p, 0x80000, 0, 0, 0);
+      if (fd >= 0) {
+        long got = sc(63, fd, (long)z0_tab, sizeof z0_tab, 0, 0, 0);
+        cache_used(fd);
+        sc(57, fd, 0, 0, 0, 0, 0);
+        if (got != (long)sizeof z0_tab) for (int i = 0; i < Z0_CAP; i++) z0_tab[i] = 0;
+      }
+    }
+  }
+  u64 idx = key & (Z0_CAP - 1);
+  for (int i = 0; i < 8; i++) {
+    u64 v = z0_tab[(idx + i) & (Z0_CAP - 1)];
+    if (v == key) return 1;
+    if (!v) return 0;
+  }
+  return 0;
+}
+static void __attribute__((cold, noinline)) z0_add(u64 key) {
+  if (!key) return;
+  u64 idx = key & (Z0_CAP - 1);
+  int slot = (int)idx;
+  for (int i = 0; i < 8; i++) {
+    int s = (int)((idx + i) & (Z0_CAP - 1));
+    if (z0_tab[s] == key) return;
+    if (!z0_tab[s]) { slot = s; break; }
+  }
+  z0_tab[slot] = key;
+  char p[400], tmp[440];
+  if (!z0_path(p)) return;
+  long fd = cache_new(p, tmp);
+  if (fd >= 0) cache_done(fd, tmp, p, sc(64, fd, (long)z0_tab, sizeof z0_tab, 0, 0, 0) == (long)sizeof z0_tab);
+}
+
 static unsigned char hb[64 + 64 * 56];
 static struct { u64 lo, hi, base, dev, ino; } lastp; /* the last file mapping that map_patch patched; base = addr - off */
 static int map_sites(u64 addr, u64 len, long fd, u64 off);
@@ -484,10 +560,12 @@ static int map_patch(u64 addr, u64 len, long fd, u64 off) {
 static int map_sites(u64 addr, u64 len, long fd, u64 off) {
   fst st;
   if (sc(80, fd, (long)&st, 0, 0, 0, 0) || (st.mode & 0170000) != 0100000) return 0;
-  if (sc(67, fd, (long)hb, 64, 0, 0, 0) != 64 || hb[0] != 0x7f || hb[1] != 'E' || hb[2] != 'L' || hb[3] != 'F' || hb[4] != 2) return 0;
+  long got = sc(67, fd, (long)hb, 2048, 0, 0, 0); /* ELF header + program headers in one read */
+  if (got < 64 || hb[0] != 0x7f || hb[1] != 'E' || hb[2] != 'L' || hb[3] != 'F' || hb[4] != 2) return 0;
   u64 phoff = *(u64 *)(hb + 32); u32 phes = *(uint16_t *)(hb + 54), phn = *(uint16_t *)(hb + 56);
   if (*(uint16_t *)(hb + 18) != 183 || phes != 56 || !phn || phn > 64) return 0;
-  if (sc(67, fd, (long)(hb + 64), (long)(phn * 56), (long)phoff, 0, 0) != (long)(phn * 56)) return 0;
+  long tl = (long)(phn * 56);
+  if ((phoff != 64 || 64 + tl > got) && sc(67, fd, (long)(hb + 64), tl, (long)phoff, 0, 0) != tl) return 0;
   u64 rlo[8], rhi[8], total = 0; int nr = 0;
   for (u32 i = 0; i < phn && nr < 8; i++) {
     const unsigned char *ph = hb + 64 + i * 56;
@@ -504,22 +582,29 @@ static int map_sites(u64 addr, u64 len, long fd, u64 off) {
   ip[0] = 0; img_at = 0;
   if (nr == 1 && total >= (64UL << 10) && total <= IMG_MAX && !want_all && tlo > 2 * IMG_GAP && img_ok()) {
     u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, (u64)st.ct, (u64)st.ctn, off, len, (u64)fr_common};
-    u64 key = fnv(fnv(fnv(0xcbf29ce484222325ULL, v, sizeof v), want, sizeof want), fr_stub_tmpl, (u64)(fr_stub_end - fr_stub_tmpl));
+    u64 key = fnv(fnv_img, v, sizeof v);
     if (cache_name(ip, 't', key)) {
       if ((n = img_load(ip, tlo, tlen, off + (tlo - addr))) >= 0) return n;
       img_at = tlo - IMG_GAP; /* patch_sites puts the stubs where the image has them */
     }
   }
-  if (total >= (128UL << 10) && !want_all) {
+  u64 zkey = 0;
+  if (!want_all) {
     u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, off, len};
-    u64 key = fnv(fnv(0xcbf29ce484222325ULL, v, sizeof v), want, sizeof want);
-    use = cache_name(path, 'm', key);
-    if (use) n = cache_load(path, addr, rlo, rhi, nr);
+    u64 key = fnv(fnv_want, v, sizeof v);
+    if (total >= (128UL << 10)) {
+      use = cache_name(path, 'm', key);
+      if (use) n = cache_load(path, addr, rlo, rhi, nr);
+    } else {
+      zkey = key;
+      if (z0_has(zkey)) return 0;
+    }
   }
   if (n < 0) {
     n = 0;
     for (int k = 0; k < nr; k++) n = scan(rlo[k], rhi[k], n);
     if (use && n < MAXSITES) cache_save(path, addr, n);
+    else if (zkey && n == 0) z0_add(zkey);
   }
   int done = 0;
   for (int k = 0, i = 0; k < nr; k++) { /* the sites are in address order, and so are the ranges */
@@ -553,10 +638,33 @@ int fr_patch_map(u64 addr, u64 len, long fd, u64 off) {
 }
 
 // The compiler can call these for a copy or a clear of a larger object. The launcher has no libc.
-void *memset(void *d, int c, size_t n) { volatile unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
-void *memcpy(void *d, const void *s, size_t n) { volatile unsigned char *a = d; const unsigned char *b = s; while (n--) *a++ = *b++; return d; }
-void *memmove(void *d, const void *s, size_t n) {
-  volatile unsigned char *a = d; const unsigned char *b = s;
-  if (a <= b) while (n--) *a++ = *b++; else { a += n; b += n; while (n--) *--a = *--b; }
+void *__attribute__((used)) memset(void *d, int c, size_t n) {
+  unsigned char *p = d; unsigned char b = (unsigned char)c;
+  if (n >= 16) {
+    while ((uintptr_t)p & 7) { *p++ = b; n--; }
+    u64 w = (u64)b * 0x0101010101010101ULL;
+    while (n >= 8) { *(u64 *)p = w; p += 8; n -= 8; }
+  }
+  while (n--) *p++ = b;
+  return d;
+}
+void *__attribute__((used)) memcpy(void *d, const void *s, size_t n) {
+  unsigned char *a = d; const unsigned char *b = s;
+  if (n >= 16) {
+    while (n >= 8) { *(u64 *)a = *(const u64 *)b; a += 8; b += 8; n -= 8; }
+  }
+  while (n--) *a++ = *b++;
+  return d;
+}
+void *__attribute__((used)) memmove(void *d, const void *s, size_t n) {
+  unsigned char *a = d; const unsigned char *b = s;
+  if (a <= b) {
+    while (n >= 8) { *(u64 *)a = *(const u64 *)b; a += 8; b += 8; n -= 8; }
+    while (n--) *a++ = *b++;
+  } else {
+    a += n; b += n;
+    while (n >= 8) { a -= 8; b -= 8; *(u64 *)a = *(const u64 *)b; n -= 8; }
+    while (n--) *--a = *--b;
+  }
   return d;
 }

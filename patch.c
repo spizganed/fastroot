@@ -23,8 +23,8 @@
 
 extern char fr_stub_tmpl[], fr_stub_end[];
 extern void fr_common(void);
-extern unsigned long fr_pg; extern uint8_t fr_tab[512]; extern char fr_switch; /* translate.c */
-static int patched;
+extern unsigned long fr_pg; extern uint8_t fr_tab[512]; extern char fr_switch, fr_use_tpidr; /* translate.c */
+static int patched, main_sites;
 extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256]; extern int fr_nbind; extern long fr_uid;
 extern char fr_errs, fr_errs_file[300], fr_env_errs[320]; void fr_errlog(long nr, long res, long a0, const char *path);
 extern char fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
@@ -300,7 +300,7 @@ static void patch_obj_(struct dl_phdr_info *info) {
   }
   if (is_libc) fr_libc_lo = lo;
   if (!n) return;
-  if (!info->dlpi_name[0]) fr_switch = 1; /* a patched main program (Go, Bun) has small stacks: the hook gets a stack of its own */
+  if (!info->dlpi_name[0]) { fr_switch = 1; main_sites = n; } /* a patched main program (Go, Bun) has small stacks: the hook gets a stack of its own */
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %s: %d sites, text %lx-%lx\n", info->dlpi_name, n, (unsigned long)lo, (unsigned long)hi);
   size_t len = (32 + (size_t)n * STUB_SIZE + fr_pg - 1) & ~(fr_pg - 1);
   uint8_t *area = alloc_near(lo, hi, len);
@@ -408,7 +408,7 @@ __attribute__((visibility("default"))) int dlclose(void *handle) {
   if (!real) real = (int (*)(void *))dlsym(RTLD_NEXT, "dlclose");
   struct link_map *lm = 0;
   uintptr_t base = 0;
-  if (handle && fr_rootlen && dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm) base = lm->l_addr;
+  if (fr_rootlen && dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm) base = lm->l_addr;
   int r = real(handle);
   if (base) {
     patch_lock();
@@ -475,13 +475,19 @@ __attribute__((constructor)) static void fr_init(void) {
   snprintf(fr_env_shim, sizeof fr_env_shim, "FR_SHIM=%s", shim);
   snprintf(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=%s", lib);
   for (size_t i = 0; i < NPATH; i++) fr_tab[PATHNR[i]] = 1;
+  fr_tab[220] = fr_tab[435] = 2; /* clone, clone3 */
+  if (!fr_trace && !fr_errs) fr_tab[174] = fr_tab[175] = fr_tab[176] = fr_tab[177] = 6; /* getuid..getegid inline */
   fr_switch = !fr_errs || getenv("FR_SWITCH"); /* the hook on a stack of its own (translate.c); FR_SWITCH=1 keeps it with FR_ERRS */
   dl_iterate_phdr(cb, NULL);
   dl_iterate_phdr(cb_new, NULL); /* the objects of the start: done */
+  if (!main_sites) fr_use_tpidr = 1; /* glibc dynamic binary with no raw svc in main: unique tpidr_el0 per thread */
   /* FR_ERRS: every call goes through the hook, which logs the errors. Not with fr_switch (Go, Bun): a signal handler that makes a
      call while the hook waits in a call would get the same stack of the thread. Not clone, clone3 and rt_sigreturn: they
      return on another stack. Not exit and exit_group: no return. */
-  if (fr_errs && !fr_switch) for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) fr_tab[i] = 1;
+  if (fr_errs && !fr_switch) {
+    for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) fr_tab[i] = 1;
+    fr_tab[220] = fr_tab[435] = 2;
+  }
   if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %d sites patched\n", patched);
   /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now: the loader
      mapped the program and its libraries, and fr_auxv holds the auxv of the program. */

@@ -15,7 +15,7 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
   return x0;
 }
 void fr_log(const char *text); void fr_log_init(const char *v); void fr_log_sys(long nr, char *si); /* translate.c: FR_LOG */
-static void die(const char *m) {
+static void __attribute__((cold, noinline)) die(const char *m) {
   fr_log(m);
   u64 n = 0; while (m[n]) n++;
   sc(64, 2, (long)m, n, 0, 0, 0); sc(94, 127, 0, 0, 0, 0, 0);
@@ -23,7 +23,7 @@ static void die(const char *m) {
 
 extern void fr_static_setup(char **envp, int kexec);
 extern int fr_patch_map(u64 addr, u64 len, long fd, u64 off);
-extern char fr_switch, fr_errs;
+extern char fr_switch, fr_errs, fr_use_tpidr;
 extern unsigned char fr_tab[512];
 extern unsigned long *fr_auxv;
 extern void fr_exec_mark(void);
@@ -55,7 +55,7 @@ static void on_sys(int sig, char *si, char *uc) {
 
 // FR_DEBUG: on SIGILL, SIGSEGV or SIGBUS print the signal, the pc and the line of /proc/self/maps that holds the pc.
 static char altstack[65536];
-static void on_crash(int sig, char *si, char *uc) {
+static void __attribute__((cold, noinline)) on_crash(int sig, char *si, char *uc) {
   (void)si;
   u64 pc = *(u64 *)(uc + 184 + 31 * 8 + 8); /* regs[31] = sp, then pc */
   static char m[200]; const char *hd = "launch: signal "; u64 k = 0; while (hd[k]) { m[k] = hd[k]; k++; }
@@ -84,13 +84,10 @@ extern unsigned long fr_pg; /* translate.c: the page size */
 #define PROT_X 4
 
 static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
-static const char *genv(char **envp, const char *name) { /* "NAME=" */
-  for (; *envp; envp++) { const char *e = *envp, *n = name; while (*n && *e == *n) { e++; n++; } if (!*n) return e; }
-  return 0;
-}
+static int pre(const char *s, const char *p) { while (*p) if (*s++ != *p++) return 0; return 1; }
 
 /* One ELF image, mapped as the kernel maps it. */
-typedef struct { u64 base, entry, phdr, lo, hi; u16 phnum, phent; } Img;
+typedef struct { u64 base, entry, phdr, lo, hi; u16 phnum, phent; int sites; } Img;
 static char hdr[64 + 65536]; /* the file header, then the program headers (the kernel takes up to 64 KB of them, at any place of the file) */
 /* patch: 1 the main program (patch, and fr_switch when it has sites), 0 the loader (patch), -1 no patch (the old path). static_ok: ET_EXEC
    is allowed (a static program, or a program that is not PIE). */
@@ -154,23 +151,35 @@ static void map_elf(long fd, int patch, int static_ok, Img *im) {
     sites += d;
   }
   if (patch == 1 && sites) fr_switch = 1; /* a main program with sites (Go, Bun) has small stacks: the hook gets a stack of its own */
-  im->base = base; im->entry = base + eh->entry; im->phnum = eh->phnum; im->phent = eh->phentsize; im->lo = base + lo; im->hi = base + hi;
+  im->base = base; im->entry = base + eh->entry; im->phnum = eh->phnum; im->phent = eh->phentsize; im->lo = base + lo; im->hi = base + hi; im->sites = sites;
   im->phdr = 0;
   for (int i = 0; i < eh->phnum; i++) if (ph[i].type == 6 /* PT_PHDR */) im->phdr = base + ph[i].vaddr;
   for (int i = 0; i < eh->phnum && !im->phdr; i++) if (ph[i].type == 1 && eh->phoff >= ph[i].offset && eh->phoff < ph[i].offset + ph[i].filesz) im->phdr = base + ph[i].vaddr - ph[i].offset + eh->phoff;
 }
 
-void start_c(u64 *sp) {
+void __attribute__((used)) start_c(u64 *sp) {
   long argc = (long)sp[0];
   char **argv = (char **)(sp + 1);
   char **envp = argv + argc + 1;
-  char **ep = envp; while (*ep) ep++;
+  char **ep = envp;
+  const char *e_log = 0, *e_kexec = 0, *e_sw = 0, *e_comm = 0, *e_exe = 0, *e_trap = 0;
+  for (; *ep; ep++) {
+    const char *s = *ep;
+    if (s[0] != 'F' || s[1] != 'R' || s[2] != '_') continue;
+    const char *q = s + 3;
+    if (pre(q, "DE")) dbg_on = 1;
+    else if (pre(q, "LOG=")) e_log = q + 4;
+    else if (pre(q, "NOV")) novdso = 1;
+    else if (pre(q, "KEXEC=")) e_kexec = q + 6;
+    else if (pre(q, "SWITCH=")) e_sw = q + 7;
+    else if (pre(q, "COMM=")) e_comm = q + 5;
+    else if (pre(q, "EXE=")) e_exe = q + 4;
+    else if (pre(q, "TRAP=")) e_trap = q + 5;
+  }
   u64 *aux = (u64 *)(ep + 1);
   for (u64 *a = aux; a[0]; a += 2) if (a[0] == 6 /* AT_PAGESZ */ && a[1] >= 4096) fr_pg = a[1];
   if (argc < 2) die("usage: launch <ld.so> <args>\n");
-  if (genv(envp, "FR_DE")) dbg_on = 1;
-  fr_log_init(genv(envp, "FR_LOG="));
-  if (genv(envp, "FR_NOV")) novdso = 1; /* FR_NOVDSO */
+  fr_log_init(e_log);
   { u64 act[4] = {(u64)on_sys, 4 | 0x40000000, 0, 0}; sc(134, 31, (long)act, 0, 8, 0, 0); } /* rt_sigaction(SIGSYS) */
   if (dbg_on) { u64 ss[3] = {(u64)altstack, 0, sizeof altstack}; sc(132, (long)ss, 0, 0, 0, 0, 0); /* sigaltstack: a stack overflow can still be reported */
     u64 act[4] = {(u64)on_crash, 4 | 0x40000000 | 0x08000000, 0, 0}; sc(134, 4, (long)act, 0, 8, 0, 0); sc(134, 11, (long)act, 0, 8, 0, 0); sc(134, 7, (long)act, 0, 8, 0, 0); }
@@ -182,8 +191,7 @@ void start_c(u64 *sp) {
      process of the app starts this way). */
   const char *st = argv[1], *loader = 0, *prog;
   long pargc; char **pargv;
-  int kexec = 0;
-  { const char *kv = genv(envp, "FR_KEXEC="); kexec = !(kv && kv[0] == '0'); } /* on by default; FR_KEXEC=0: the old path */
+  int kexec = !(e_kexec && e_kexec[0] == '0'); /* on by default; FR_KEXEC=0: the old path */
   if (argc >= 4 && streq(st, "--static")) { prog = argv[2]; pargc = argc - 3; pargv = argv + 3; }
   else if (argc >= 5 && streq(st, "--exec")) { loader = argv[2]; prog = argv[3]; pargc = argc - 4; pargv = argv + 4; kexec = 1; }
   else if (kexec) {
@@ -198,16 +206,16 @@ void start_c(u64 *sp) {
     pargc = argc - i; pargv = argv + i;
   } else { prog = argv[1]; pargc = argc - 1; pargv = argv + 1; }
   int engine = loader || prog != argv[1]; /* the launcher holds the hook: a static program, or kexec */
-  if (engine) { fr_static_setup(envp, kexec); fr_switch = !fr_errs || genv(envp, "FR_SWITCH="); } /* the hook on a stack of its own (translate.c) */
+  if (engine) { fr_static_setup(envp, kexec); fr_switch = !fr_errs || e_sw != 0; } /* the hook on a stack of its own (translate.c) */
   { /* the name of the process: FR_COMM (the file of execve, translate.c), else the last part of FR_EXE */
-    const char *cm = genv(envp, "FR_COMM="), *ex = genv(envp, "FR_EXE=");
+    const char *cm = e_comm, *ex = e_exe;
     execfn = ex;
     if (!cm && ex) { cm = ex; for (const char *q = ex; *q; q++) if (*q == '/' && q[1]) cm = q + 1; }
     if (cm && *cm) { char nm[16]; int k = 0; while (cm[k] && cm[k] != '/' && k < 15) { nm[k] = cm[k]; k++; } nm[k] = 0; sc(167, 15, (long)nm, 0, 0, 0, 0); } /* PR_SET_NAME */
   }
   long fd = sc(56, -100, (long)prog, 0x80000, 0, 0, 0); /* openat O_RDONLY|O_CLOEXEC */
   if (fd < 0) die("launch: cannot open the program\n");
-  Img pm, lm = {0, 0, 0, 0, 0, 0, 0};
+  Img pm, lm = {0, 0, 0, 0, 0, 0, 0, 0};
   map_elf(fd, engine ? 1 : -1, engine, &pm); /* the old path maps the loader as the program, with no patch (the shim patches) */
   sc(57, fd, 0, 0, 0, 0, 0);
   if (loader) {
@@ -215,8 +223,12 @@ void start_c(u64 *sp) {
     if (lf < 0) die("launch: cannot open the loader\n");
     map_elf(lf, 0, 0, &lm);
     sc(57, lf, 0, 0, 0, 0, 0);
+    if (engine && !pm.sites) fr_use_tpidr = 1; /* glibc dynamic binary with no raw svc in main: unique tpidr_el0 per thread */
   }
-  if (kexec && fr_errs && !fr_switch) for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) fr_tab[i] = 1;
+  if (kexec && fr_errs && !fr_switch) {
+    for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) fr_tab[i] = 1;
+    fr_tab[220] = fr_tab[435] = 2;
+  }
   /* The new stack goes below this one: argc, argv, env, auxv with the entries of the program (and its loader). */
   u64 na = 0; while (aux[2 * na]) na++;
   u64 words = 1 + pargc + 1 + (u64)(ep - envp) + 1 + 2 * (na + 8);
@@ -244,7 +256,7 @@ void start_c(u64 *sp) {
   if (engine) fr_auxv = nauxv; /* /proc/self/auxv shows this one */
   /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (translate.c do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now,
      with the program and its loader mapped and the auxv of the program in fr_auxv. On the old path the shim unblocks it. */
-  if (engine && genv(envp, "FR_TRAP=")) { u64 t = 1UL << 4; sc(135, 1 /* SIG_UNBLOCK */, (long)&t, 0, 8, 0, 0); }
+  if (engine && e_trap) { u64 t = 1UL << 4; sc(135, 1 /* SIG_UNBLOCK */, (long)&t, 0, 8, 0, 0); }
   if (engine) fr_exec_mark(); /* a tracer with PTRACE_O_TRACEEXEC gets the exec event here (translate.c trace_exec) */
   u64 entry = loader ? lm.entry : pm.entry;
   __asm__ volatile("mov sp, %0\n\tmov x0, xzr\n\tbr %1" : : "r"(nsp), "r"(entry) : "memory");
@@ -256,7 +268,7 @@ void start_c(u64 *sp) {
    runs in the app with no APK. It applies its own R_AARCH64_RELATIVE entries before other code runs. */
 extern u64 _DYNAMIC[] __attribute__((visibility("hidden")));
 extern char __ehdr_start[] __attribute__((visibility("hidden")));
-void fr_reloc(void) {
+void __attribute__((used)) fr_reloc(void) {
   u64 base = (u64)__ehdr_start, rela = 0, sz = 0;
   for (u64 *d = _DYNAMIC; d[0]; d += 2) { if (d[0] == 7) rela = d[1]; else if (d[0] == 8) sz = d[1]; }
   for (u64 *r = (u64 *)(base + rela); r < (u64 *)(base + rela + sz); r += 3) if ((u32)r[1] == 1027) *(u64 *)(base + r[0]) = base + r[2];
