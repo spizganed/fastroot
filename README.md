@@ -1,13 +1,27 @@
 # fastroot
 
-Lives in [github.com/spizganed/mtty](https://github.com/spizganed/mtty) under `packages/fastroot/`. The standalone repo is a read-only mirror; open issues and PRs at spizganed/mtty.
+[![Release](https://img.shields.io/github/v/release/spizganed/fastroot)](https://github.com/spizganed/fastroot/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Android arm64, no root](https://img.shields.io/badge/Android-arm64%2C%20no%20root-3ddc84)
 
-**A fast proot for Android phones. It needs no root.**
+**A fast proot for Android phones. Run Ubuntu, Debian, Arch or Fedora with no root.**
 
-On Android, a Linux system (Ubuntu, Debian, Arch, Fedora) lives in a normal app folder. Its programs look for `/usr`, `/etc` and `/bin`, not for that folder.
+On Android, a Linux system lives in a normal app folder. Its programs look for `/usr`, `/etc` and `/bin`, not for that folder.
 proot fixes this: it stops every system call with `ptrace` and changes the paths. That is slow when a program touches many files.
 fastroot does the same job with no `ptrace`. It patches the system calls inside each program, so a call costs almost nothing.
-On a phone, `find` runs 86 times faster than under proot, `du` 67 times, and git 4 to 8 times ([benchmarks](bench/README.md)).
+
+| On a Nothing Phone (3a) | proot | fastroot | |
+| --- | ---: | ---: | ---: |
+| `find` over a big tree | 91.8 s | 1.1 s | **86x** |
+| `rg` (search in code) | 3.0 s | 0.21 s | **15x** |
+| `git checkout` | 1.5 s | 0.19 s | **8x** |
+| `dpkg` (install packages) | 37.5 s | 6.5 s | **6x** |
+| `npm ci` | 8.9 s | 3.4 s | **2.6x** |
+| Compile C++ or Rust | 173 s, 83 s | 176 s, 79 s | 1x |
+
+File work is where it wins. A compiler spends its time in the CPU, so it gains almost nothing. [All 28 tasks](bench/README.md)
+
+**Three ways to use it:** [in Termux](#use-it-in-termux) with one command, [in your own Android app](docs/EMBED.md), or in [mtty](#use-it-in-mtty).
 
 ## Use it in Termux
 
@@ -40,6 +54,11 @@ PD_PROOT_BIN=$PREFIX/bin/fastroot-proot proot-distro login ubuntu
 - An arm64 phone (aarch64) and a glibc system: Ubuntu, Debian, Arch or Fedora.
 - Alpine (musl) has no glibc loader: it does not run. Log it in with `PD_PROOT_BIN=$PREFIX/bin/proot`.
 - At most 48 binds. proot-distro passes about 30.
+
+## Use it in your own app
+
+Two files and one command line give your app a full Linux system: a code editor with real compilers, a terminal, a local server, a home for coding agents.
+[docs/EMBED.md](docs/EMBED.md) explains each step and the traps, and [`example/`](example) is a small app that runs.
 
 ## Use it in mtty
 
@@ -92,6 +111,11 @@ fastroot is not a security boundary. A program can make raw system calls that th
 Use it to run your own tools, not to isolate code that you do not trust.
 `FR_GUARD` keeps a program from changing your other folders by accident (`docs/ARCHITECTURE.md`). It is no protection against a program that wants to get out.
 Report a security problem privately: see `SECURITY.md`.
+
+## Help and bugs
+
+Development happens in [github.com/spizganed/mtty](https://github.com/spizganed/mtty) under `packages/fastroot/`. The repo `fastroot` is a read-only mirror: open issues and pull requests at [mtty](https://github.com/spizganed/mtty/issues).
+Tell me the phone, the Android version, the Linux system and the command, and if it works with proot. More: `CONTRIBUTING.md`.
 
 ## Contributing
 

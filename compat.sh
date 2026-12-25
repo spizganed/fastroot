@@ -45,6 +45,7 @@ except termios.error as e: sys.stderr.write(str(e.args[0]) + chr(10))" > tz; tru
 # ls -la of a name after the first name of the hard link is gone. Without it: EINVAL (the hidden file was next to the first name).
 # link of a symbolic link with no follow (link(2), linkat without AT_SYMLINK_FOLLOW): a second name of the same inode, as on Linux.
 # Without it: a second symbolic link with the same text (Python test_os test_link_follow_symlinks)
+# Python before 3.14 ignores follow_symlinks=True of os.link: y4 is then a link of the symbolic link, and the counts differ.
 check hardlink-symlink python3 'echo a > hs; ln -s hs y1; python3 -c "
 import os
 n0 = len(os.listdir(\"/.l2s\"))
@@ -53,7 +54,7 @@ a, b, c = os.lstat(\"y1\"), os.lstat(\"y2\"), os.lstat(\"y3\")
 e = [x for x in os.scandir() if x.name == \"y2\"][0]
 print(a == b == c, b.st_nlink, os.readlink(\"y2\"), open(\"y3\").read().strip(), e.is_symlink(), e.inode() == a.st_ino, os.lstat(\"y4\") == os.lstat(\"hs\"), end=\" \")
 os.unlink(\"y1\"); print(os.lstat(\"y2\").st_nlink, os.readlink(\"y3\"), end=\" \")
-os.unlink(\"y2\"); os.unlink(\"y3\"); os.unlink(\"y4\"); os.unlink(\"hs\"); print(\"leak\", len(os.listdir(\"/.l2s\")) - n0)"' '^True 3 hs a True True True 2 hs leak 0'
+os.unlink(\"y2\"); os.unlink(\"y3\"); os.unlink(\"y4\"); os.unlink(\"hs\"); print(\"leak\", len(os.listdir(\"/.l2s\")) - n0)"' '^True (3 hs a True True True 2|4 hs a True True False 3) hs leak 0'
 # fstat of an O_PATH fd of a hard-linked symbolic link shows the count. Without it: 1 (only a regular file was asked).
 check hardlink-symlink-fstat python3 'echo a > ht; ln -s ht z1; ln -P z1 z2; python3 -c "
 import os
