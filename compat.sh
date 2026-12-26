@@ -602,6 +602,33 @@ EOF
 check hook-stack-spin gcc 'gcc -w -pthread -o hst hst.c && ./hst spin' '^bad 0'
 check hook-stack-jump gcc 'gcc -w -pthread -o hst hst.c && timeout 5 ./hst jump' '^eintr 1'
 check hook-stack-dead gcc 'gcc -w -pthread -o hst hst.c && timeout 60 ./hst dead' '^hung 0'
+# How far below its sp a path call of a new thread writes before the hook has a stack of its own. A goroutine stack can have 600 bytes left at a
+# syscall (a static program uses more here than this one). Without it: 464, and a Go program died with "unexpected return pc", about 1 run in 50.
+cat > use.c <<'EOF'
+#include <stdio.h>
+#include <pthread.h>
+#include <string.h>
+// How far below its sp a raw path call of a new thread writes (the hook must leave a small stack before it works).
+static long call(const char* p, char* mem, long n) {
+  register long x8 __asm__("x8") = 48, x0 __asm__("x0") = -100, x1 __asm__("x1") = (long)p, x2 __asm__("x2") = 0, x3 __asm__("x3") = 0;
+  char* top = mem + n; // the call runs on this stack
+  __asm__ volatile("mov x20, sp\n mov sp, %5\n svc #0\n mov sp, x20" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(top) : "x20", "memory", "cc");
+  return x0;
+}
+static long worst;
+static void* run(void* a) {
+  static __thread char m[32768] __attribute__((aligned(16)));
+  memset(m, 0x5a, sizeof m); call("/etc/hostname", m, sizeof m);
+  long i = 0; while (i < (long)sizeof m && m[i] == 0x5a) i++;
+  if ((long)sizeof m - i > worst) worst = sizeof m - i;
+  return a;
+}
+int main(void) {
+  for (int i = 0; i < 3000; i++) { pthread_t t; if (pthread_create(&t, 0, run, 0)) return 1; pthread_join(t, 0); }
+  printf("stack %ld\n", worst);
+}
+EOF
+check hook-stack-use gcc 'gcc -w -O1 -pthread -o use use.c && ./use' '^stack (3[0-9][0-9]|400) '
 # pthread_cancel wakes a thread that waits in read, recv or recvmsg. Without it: the kernel started the call again, and a join waited for ever.
 check cancel-blocked gcc 'cat > cb.c <<EOF
 #define _GNU_SOURCE

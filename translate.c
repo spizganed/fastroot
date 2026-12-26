@@ -115,8 +115,7 @@ static inline unsigned long stk_key(int *is_tp) {
 }
 /* The entries that own stacks. A new thread that finds no stack in its own entry takes the stacks of an entry whose thread is gone (a
    finished spawn) instead of mapping new ones: 64 KB of address space for each spawn stayed in the parent until the table was full
-   (Bun and Go spawn with a vfork child that has an id of its own). A thread is gone when /proc/<tid> does not exist: a tgkill needs
-   the group of the tid. */
+   (Bun and Go spawn with a vfork child that has an id of its own). A thread is gone when tkill does not find it. */
 #define RESERVED (~0UL)
 static int fr_alloc[NSTK]; static int fr_nalloc;
 static void COLD stacks_from_dead(int dst) {
@@ -834,17 +833,12 @@ static size_t runpath_dirs(long fd, const char *head, long n, const char *vprog,
 /* The work area of execve. A vfork child shares the memory of its parent: an mmap that only a failed exec frees stayed in the parent for each
    spawn (36 kB of address space and 19 kB of RSS; Python subprocess, make, Go, Java and Bun spawn this way). A table of areas, each owned by
    the tid that took it, gives the area back when the exec fails or the owner is gone, and then reuses it. The table lives in the shared memory,
-   so a parent sees the claims of its vfork children. A tid is alive when /proc/<tid> exists (a tgkill needs the group of the tid, and
-   a vfork child has a group of its own). No free entry: a plain mmap, as before. */
+   so a parent sees the claims of its vfork children. A tid is alive when tkill finds it. No free entry: a plain mmap, as before. */
 #define NEA 256
 static struct { unsigned long tid; char *area; unsigned long len; } fr_ea[NEA];
-static int tid_alive(unsigned long tid) {
-  char p[32] = "/proc/"; size_t k = 6; char d[24]; int dn = 0; unsigned long v = tid;
-  do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
-  while (dn) p[k++] = d[--dn];
-  p[k] = 0;
-  return sc(48, AT_FDCWD, (long)p, 0, 0, 0, 0) == 0; /* faccessat F_OK */
-}
+/* tkill, not a look at /proc/<tid>: fr_stack_for asks on the stack of the caller, which can be the end of a goroutine stack. Without it: the
+   text of the path went over the end of that stack, into the first frame of the goroutine below it (Go: "unexpected return pc"). */
+static int tid_alive(unsigned long tid) { return sc(130, (long)tid, 0, 0, 0, 0, 0) != -3; /* ESRCH */ }
 static long exec_area_get(unsigned long len, int *slot) {
   unsigned long me = (unsigned long)sc(178, 0, 0, 0, 0, 0, 0);
   *slot = -1;
