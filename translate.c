@@ -100,6 +100,7 @@ char fr_use_tpidr; /* 1 for glibc dynamic binaries with no raw svc in main: tpid
 #define NSTK 2048
 #define NLVL 8 /* stub.S has it too (FR_NLVL). Half of them can be dead (drop_dead); the others are for nested signal handlers */
 #define STKSZ (64UL << 10)
+#define STKGUARD (16UL << 10) /* one page at any page size */
 static struct { unsigned long key, tid, top[NLVL], sp[NLVL]; int depth; } fr_stk[NSTK]; /* sp[NLVL] MUST stay immediately before depth (stub.S) */
 typedef struct { unsigned long sp; int *depth; } stkres;
 static int tid_alive(unsigned long tid);
@@ -198,9 +199,12 @@ stkres __attribute__((used)) fr_stack_for(unsigned long sp) {
   if (unlikely(d >= NLVL)) { __atomic_fetch_sub(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL); return own; } /* too deep: never share a stack that is in use */
   __atomic_store_n(&fr_stk[slot].sp[d], sp, __ATOMIC_RELEASE);
   if (unlikely(!fr_stk[slot].top[d])) {
-    long m = sc(222, 0, STKSZ, 3, 0x22, -1, 0);
+    /* No access on both sides: without it the stack merges with the next R|W map of the program, and mprotect(PROT_EXEC) on that map fails
+       (SELinux execstack: the sp is inside it). Java did not start 2 times in 40. An overflow stops here too. */
+    long m = sc(222, 0, STKSZ + 2 * STKGUARD, 0, 0x22, -1, 0);
     if (m < 0 && m > -4096) { __atomic_fetch_sub(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL); return own; }
-    fr_stk[slot].top[d] = (unsigned long)m + STKSZ - 16;
+    if (sc(226, m + STKGUARD, STKSZ, 3, 0, 0, 0)) { sc(215, m, STKSZ + 2 * STKGUARD, 0, 0, 0, 0); __atomic_fetch_sub(&fr_stk[slot].depth, 1, __ATOMIC_ACQ_REL); return own; }
+    fr_stk[slot].top[d] = (unsigned long)m + STKGUARD + STKSZ - 16;
     if (d == 0) { int a = __atomic_fetch_add(&fr_nalloc, 1, __ATOMIC_ACQ_REL); if (a < NSTK) fr_alloc[a] = slot; }
   }
   stkres res = {fr_stk[slot].top[d], &fr_stk[slot].depth};
