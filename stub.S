@@ -10,6 +10,7 @@
 // fr_common: x17 = the return address into the stub, the stub frame at [sp].
 //  - A syscall that takes no path runs at once, with no stack use (clone, rt_sigreturn and futex are such calls).
 //  - mmap and mprotect (fr_tab with FR_KEXEC) go to the hook only when they can make a text: PROT_EXEC, or an mmap of a file.
+//  - fcntl goes to the hook only for F_DUPFD and F_DUPFD_CLOEXEC (a new fd: translate.c fd_note_dup).
 //  - A path call (fr_tab[x8]) gets a frame of 288 bytes on the stack of the caller: the flags, x17, x0..x15 for the hook, and x0..x15
 //    as the program gave them (they come back after the call: a real svc changes only x0). The hook runs on a stack
 //    of its own when fr_switch is set (a Go program has stacks of 2 KiB to 16 KiB: the scratch of the hook has 16 KiB) and on
@@ -54,6 +55,8 @@ fr_common:
 	cbz w30, 13f                // 4: mprotect
 	sub w30, w30, #1
 	cbz w30, 14f                // 5: write (fake netlink mask)
+	sub w30, w30, #1
+	cbnz w30, 16f               // 7: fcntl
 	adrp x30, fr_ids_multi      // 6: getuid/geteuid/getgid/getegid (174..177)
 	ldrb w30, [x30, :lo12:fr_ids_multi]
 	cbnz w30, 11f
@@ -81,6 +84,10 @@ fr_common:
 	add x30, x17, #12           // return to the clone tail of the stub ([6])
 	svc #0
 	ret
+16:	cbz w1, 11f                 // 7: fcntl F_DUPFD
+	sub w30, w1, #1030          // F_DUPFD_CLOEXEC
+	cbz w30, 11f
+	b 8b
 13:	tbnz x2, #2, 11f            // 4: mprotect with PROT_EXEC goes to the hook
 	b 8b
 10:	tbnz x2, #2, 11f            // 3: mmap with PROT_EXEC

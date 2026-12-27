@@ -477,6 +477,7 @@ __attribute__((constructor)) static void fr_init(void) {
   for (size_t i = 0; i < NPATH; i++) fr_tab[PATHNR[i]] = 1;
   fr_tab[220] = fr_tab[435] = 2; /* clone, clone3 */
   if (!fr_trace && !fr_errs) fr_tab[174] = fr_tab[175] = fr_tab[176] = fr_tab[177] = 6; /* getuid..getegid inline */
+  fr_tab[25] = 7; /* fcntl: only F_DUPFD */
   fr_switch = !fr_errs || getenv("FR_SWITCH"); /* the hook on a stack of its own (translate.c); FR_SWITCH=1 keeps it with FR_ERRS */
   dl_iterate_phdr(cb, NULL);
   dl_iterate_phdr(cb_new, NULL); /* the objects of the start: done */

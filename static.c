@@ -101,6 +101,7 @@ void fr_static_setup(char **envp, int kexec) {
   for (size_t i = 0; i < FR_NPATH; i++) fr_tab[FR_PATHNR[i]] = want[FR_PATHNR[i]] = 1;
   fr_tab[220] = fr_tab[435] = 2; /* clone, clone3 */
   if (!fr_trace && !fr_errs) fr_tab[174] = fr_tab[175] = fr_tab[176] = fr_tab[177] = 6; /* getuid..getegid inline */
+  fr_tab[25] = 7; /* fcntl: only F_DUPFD */
   fr_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); /* 0v: FR_VIA (do_execve) */
   if (vi && sl(vi) < sizeof fr_via) { put(fr_via, sizeof fr_via, vi); cat(fr_env_via, sizeof fr_env_via, "FR_VIA=", vi); }
   if (kexec) { /* the hook patches each text that a mmap or mprotect makes executable; write for the fake netlink socket, as the shim */

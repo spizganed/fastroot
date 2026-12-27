@@ -32,6 +32,26 @@ check hardlink-rename - 'mkdir -p hd/bin; echo a > hf; ln hf hd/t; echo s > hd/b
 check hardlink-rename-count - 'echo a > rf; ln rf rg; echo b > rh; mv rh rg; stat -c %h rf; n=$(ls -A /.l2s | wc -l); echo old > rx; ln rx ry; echo new > rz; mv rz rx; rm ry rx rf rg; test $(ls -A /.l2s | wc -l) -le $n && echo no-leak' '^1 no-leak'
 check hardlink-dtype - 'echo a > da; ln da db; find . -maxdepth 1 -name "d?" -type f | wc -l; python3 -c "import os; print(sum(e.is_symlink() for e in os.scandir(chr(46)) if e.name in [chr(100)+chr(97), chr(100)+chr(98)]))"' '^2 0'
 check hardlink-fstat - 'echo a > fa; ln fa fb; python3 -c "import os; fd=os.open(chr(102)+chr(97),os.O_RDONLY); print(os.fstat(fd).st_nlink)"' '^2'
+# The bits that name / and /dev for getdents64 follow the fd number when it is closed and used again: dup of a directory fd with fcntl
+# (Python listdir of an fd), and an fd from a socket. Without it: /.l2s shows in the list of /, null shows in the list of another folder.
+check dirfd-reuse python3 'python3 -c "import os, socket
+D = os.O_RDONLY | os.O_DIRECTORY; r = os.open(\"/\", D); e = os.open(\"/etc\", D)
+def used(p): os.close(os.open(p, D))
+used(\"/etc\"); print(\".l2s\" in os.listdir(r))
+used(\"/dev\"); print(\"null\" in os.listdir(e))
+a, b = socket.socketpair(); socket.send_fds(a, [b\"x\"], [r]); used(\"/etc\"); f = socket.recv_fds(b, 1, 1)[1][0]; used(\"/dev\"); print(\".l2s\" in os.listdir(f))"' '^False False False'
+# 8 threads open and list folders: the bits of 64 fds share a word. Without it: about 1 list of 150 was wrong.
+check dirfd-threads gcc 'cat > dt.c <<EOF
+#include <dirent.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+static int bad;
+static int has(const char *d, const char *n) { DIR *p = opendir(d); struct dirent *e; int k = 0; while ((e = readdir(p))) k += !strcmp(e->d_name, n); closedir(p); return k; }
+static void *run(void *a) { for (int i = 0; i < 2000; i++) if (has("/", ".l2s") || has("/etc/apt", "null") || !has("/dev", "null")) __atomic_fetch_add(&bad, 1, 5); return a; }
+int main(void) { pthread_t t[8]; for (int i = 0; i < 8; i++) pthread_create(t + i, 0, run, 0); for (int i = 0; i < 8; i++) pthread_join(t[i], 0); puts(bad ? "bad" : "ok"); return 0; }
+EOF
+gcc -O2 -pthread -o dt dt.c && ./dt' '^ok'
 # scandir: d_ino of a hard link is the inode that lstat shows. Without it: the inode of the symlink on disk (Python test_os TestScandir).
 check hardlink-dino python3 'echo a > ia; ln ia ib; python3 -c "import os; print(all(e.inode() == os.lstat(e.path).st_ino for e in os.scandir(chr(46)) if e.name in (chr(105)+chr(97), chr(105)+chr(98))))"' '^True'
 # A tty ioctl on a file gives ENOTTY. Without it: EACCES (SELinux), and Python get_terminal_size raised PermissionError.

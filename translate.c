@@ -2506,10 +2506,27 @@ static void peer_fix(char *sa, int *lp) {
     if (l != pl) { sa[2 + l] = 0; *lp = 2 + l + 1; }
   }
 }
+/* Track special directory fds (/, /dev, bind-parent) so getdents64 skips fstat/readlinkat on normal directories.
+   close is not hooked: each call that hands out a directory fd (openat, dup, fcntl F_DUPFD, recvmsg) writes the bits of its number again.
+   64 fds share a word, so the threads change it with atomics; the test first keeps the common case (no change) a plain load. */
+static uint64_t fd_known[16], fd_root[16], fd_dev[16], fd_bindp[16];
+#define FD_TST(a, f) ((__atomic_load_n(&(a)[(f) >> 6], __ATOMIC_RELAXED) >> ((f) & 63)) & 1ULL)
+#define FD_SET(a, f) do { if (!FD_TST(a, f)) __atomic_fetch_or(&(a)[(f) >> 6], 1ULL << ((f) & 63), __ATOMIC_RELAXED); } while (0)
+#define FD_CLR(a, f) do { if (FD_TST(a, f)) __atomic_fetch_and(&(a)[(f) >> 6], ~(1ULL << ((f) & 63)), __ATOMIC_RELAXED); } while (0)
+static void fd_clear_all(void) { for (int i = 0; i < 16; i++) __atomic_store_n(&fd_known[i], 0, __ATOMIC_RELAXED); } /* the others count only with fd_known */
+static void fd_note_dup(long o, long n) {
+  if (n < 0 || n >= 1024) return;
+  if (o < 0 || o >= 1024 || !FD_TST(fd_known, o)) { FD_CLR(fd_known, n); return; }
+  if (FD_TST(fd_root, o)) FD_SET(fd_root, n); else FD_CLR(fd_root, n);
+  if (FD_TST(fd_dev, o)) FD_SET(fd_dev, n); else FD_CLR(fd_dev, n);
+  if (FD_TST(fd_bindp, o)) FD_SET(fd_bindp, n); else FD_CLR(fd_bindp, n);
+  FD_SET(fd_known, n);
+}
 /* A SCM_CREDENTIALS control message in a msghdr [mh] holds a ucred {pid, uid, gid}. [recv]: fix the ids the kernel showed.
    Send: the fake uid 0 is not the real uid of the app, so the kernel refuses the message (EPERM). Put the real pid, uid and
    gid in, so the kernel accepts it. Receive: the kernel showed the real ids of the peer; show the fake ids, so D-Bus auth
-   EXTERNAL reads the fake uid of the peer (GDBus passes credentials for the session bus; xfconf fails without this). */
+   EXTERNAL reads the fake uid of the peer (GDBus passes credentials for the session bus; xfconf fails without this).
+   Receive of SCM_RIGHTS: the new fds are not known. */
 static void cred_fix(const long *mh, int recv) {
   unsigned char *c = (unsigned char *)mh[4];
   long clen = (long)mh[5];                                 /* msg_controllen; the kernel sets it on receive */
@@ -2518,6 +2535,9 @@ static void cred_fix(const long *mh, int recv) {
     unsigned long len = *(unsigned long *)(c + off);
     int level = *(int *)(c + off + 8), type = *(int *)(c + off + 12);
     if (len < 16 || off + (long)len > clen) break;
+    if (recv && level == 1 && type == 1) for (unsigned long k = 16; k + 4 <= len; k += 4) { /* SOL_SOCKET, SCM_RIGHTS */
+      int f = *(int *)(c + off + k); if (f >= 0 && f < 1024) FD_CLR(fd_known, f);
+    }
     if (level == 1 && type == 2 && len >= 16 + 12) {       /* SOL_SOCKET, SCM_CREDENTIALS */
       uint32_t *u = (uint32_t *)(c + off + 16);            /* pid, uid, gid */
       if (recv) fake_owner(u + 1);
@@ -2983,12 +3003,6 @@ static int is_bind_match(const char *p) {
   }
   return 0;
 }
-/* Track special directory fds (/, /dev, bind-parent) so getdents64 skips fstat/readlinkat on normal directories. */
-static uint64_t fd_known[16], fd_root[16], fd_dev[16], fd_bindp[16];
-#define FD_SET(a, f) ((a)[(f) >> 6] |= (1ULL << ((f) & 63)))
-#define FD_CLR(a, f) ((a)[(f) >> 6] &= ~(1ULL << ((f) & 63)))
-#define FD_TST(a, f) (((a)[(f) >> 6] >> ((f) & 63)) & 1ULL)
-static void fd_clear_all(void) { for (int i = 0; i < 16; i++) fd_known[i] = fd_root[i] = fd_dev[i] = fd_bindp[i] = 0; }
 static int is_bind_parent_comp(const char *name) {
   size_t nl = slen(name);
   for (int i = 0; i < fr_nbind; i++) {
@@ -3072,17 +3086,12 @@ static int hook(long *r, char *scr) {
     if (!nofollow && self_exe((const char *)r[1])) r[1] = (long)fr_exe;
   }
   switch (nr) {
+  case 25:                                                      /* fcntl: only F_DUPFD and F_DUPFD_CLOEXEC (stub.S) */
+    if ((uint32_t)r[1] != 0 && (uint32_t)r[1] != 1030) return 0; /* FR_ERRS sends the others too */
+    /* fall through */
   case 23: case 24: {                                           /* dup dup3: propagate special-dir fd bits */
     long n = sc(nr, r[0], r[1], r[2], 0, 0, 0);
-    if (n >= 0 && n < 1024) {
-      long o = r[0];
-      if (o >= 0 && o < 1024 && FD_TST(fd_known, o)) {
-        if (FD_TST(fd_root, o)) FD_SET(fd_root, n); else FD_CLR(fd_root, n);
-        if (FD_TST(fd_dev, o)) FD_SET(fd_dev, n); else FD_CLR(fd_dev, n);
-        if (FD_TST(fd_bindp, o)) FD_SET(fd_bindp, n); else FD_CLR(fd_bindp, n);
-        FD_SET(fd_known, n);
-      } else { FD_CLR(fd_known, n); FD_CLR(fd_root, n); FD_CLR(fd_dev, n); FD_CLR(fd_bindp, n); }
-    }
+    fd_note_dup(r[0], n);
     r[0] = n; return 1;
   }
   case 93: case 94:                                              /* exit exit_group: SEM_UNDO, and the trace */
