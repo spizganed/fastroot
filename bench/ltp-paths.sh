@@ -1,5 +1,5 @@
 #!/bin/bash
-# LTP tests of the path calls under fastroot: build them in the Linux system, run each test, write a summary.
+# LTP tests of the path calls under sidepod: build them in the Linux system, run each test, write a summary.
 # Usage: bash ltp-paths.sh [folder for the LTP tree, default /root/ltp] [result file, default /tmp/ltp-paths.txt]
 # Each line of the result: the test, its exit code, the counts; then up to 5 TFAIL or TBROK lines.
 # Expect TBROK for the tests that need a loop device or a mount: an app cannot have them.

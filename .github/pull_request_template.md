@@ -22,7 +22,7 @@ Level:
 - Phone and Android version:
 - Runs in: mtty app / Termux with proot-distro
 - Distribution(s):
-- fastroot commit:
+- sidepod commit:
 
 <details><summary>compat.sh before and after</summary>
 

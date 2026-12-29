@@ -1,24 +1,35 @@
 # Benchmarks
 
-fastroot against proot, on the same Linux system of the mtty Dev app, through `adb run-as`. 28 tasks: file work (tree, find,
-du, unpack, rm, rg), packages (dpkg, npm ci), program starts (true, python3, node, agent CLIs), git, Firefox, ffmpeg (control),
-and builds in C, C++, Rust, Go, Java, TypeScript, Python, C# and Kotlin/Android. No task uses the network.
+sidepod against proot, on the same Linux system. 28 tasks: file work (tree, find, du, untar, rm, rg), packages (dpkg, npm ci), program starts (true, python3, node, agent CLIs), git, Firefox, ffmpeg (control), and builds in C, C++, Rust, Go, Java, TypeScript, Python, C# and Kotlin/Android. No timed task uses the network.
 
-1. `bash bench/bench.sh setup` once (network; tools and sources at fixed versions). Only the Gradle step is heavy.
-2. `bash bench/bench.sh [-n 3] [-m proot,fastroot] [task...]`: a Markdown table, the median of each task. Raw times go to `bench/results/`.
-3. `-s libfastroot.so` tests a new build of the shim without an app build.
+## The night comparison
 
-Run it only when the phone is free: the builds use all cores, and Gradle uses up to 1 GB.
-`python3 bench/merge.py 'bench/results/*.tsv'` joins several runs into one table.
+`bash bench/night.sh` does the whole comparison with no question: a pre-check of the phone, software (install, start, one real thing), `compat.sh`, and the timed tasks, each under proot and under sidepod. It runs on the phone, detached, with the screen off, ends by itself (`HOURS=6`) and goes on where a stopped run ended. `bash bench/night.sh fetch` writes `results/night/report.md`. The other commands are at the top of the script.
 
-## Results (clean run, 2026-11-07)
+- **Build:** `sidepod-launch` and `libsidepod.so` of this folder's parent (`make`), or `BUILD=<folder>`.
+- **proot:** the package of Termux at a pinned version and SHA-256 (`get-proot.sh`), with the flags of `proot-distro login`. It gets none of the binds of Android and Termux folders: fewer binds is faster for proot.
+- **The Linux systems:** two, from one Ubuntu base tarball with a pinned SHA-256, unpacked by the tar of Android. Each engine then makes the hard links of the tarball itself and installs its own software, so neither runs on files that the other shaped: the hard link emulations of the two do not read each other.
+- **Order:** proot, sidepod, sidepod, proot. It waits while the phone is hot. A run during which the phone slept is left out.
+- **Not measured:** the seccomp filter of an app. The programs run as `adb run-as` starts them, which has none.
 
-Nothing Phone 3a, mtty Dev app, Ubuntu 26.04, fastroot at the commit `e3e0f0b`. The median of 5 runs for each task, run in 2 hours with the
-screen off and no other work on the phone. Raw runs and conditions: `bench/data/2026-11-07-clean.tsv`.
-The Gradle build (`kotlin-android`) did not finish: the phone got hot and the run stopped after 2 proot runs (419 s and 470 s).
-The earlier preliminary run (2026-11-06, a video played) had it at 487 s for proot and 471 s for fastroot, about 1.0x.
+## Run single tasks
 
-| Task | proot | fastroot | Speed-up |
+It runs in a debug build of an app with the folders of mtty (default: `com.spizganed.mtty.dev`), through `adb run-as`.
+
+1. `bash bench/bench.sh setup` once, on an Ubuntu 26.04 system. It uses the network and installs the software and sources at fixed versions (`setup.sh`).
+2. `bash bench/bench.sh [-n 3] [-m proot,sidepod] [-b <folder of a build>] [task...]` prints a Markdown table with the median of each task. Raw times go to `bench/results/`.
+
+- Both modes here use one system, so hard links that one engine made look like symbolic links to the other. For a fair comparison use `night.sh`.
+- Run it only when the phone is free: the builds use all cores.
+- `python3 bench/merge.py 'bench/results/*.tsv'` joins several runs into one table.
+
+## Results of 2026-11-07
+
+Nothing Phone (3a), Ubuntu 26.04, sidepod at the commit `e3e0f0b`: **before release 0.1.0**. The raw data has its old name, fastroot. Later versions start programs faster (below) and have a faster path for `open` and `stat`; the table does not show that.
+The median of 5 runs for each task, with the screen off and no other work on the phone. Raw runs: [2026-11-07-clean.tsv](data/2026-11-07-clean.tsv).
+The Gradle build (`kotlin-android`, no longer a task) did not finish: the phone got hot. In a run of the day before, with a video playing, it was about equal (487 s and 471 s).
+
+| Task | proot | sidepod | Speed-up |
 |---|---:|---:|---:|
 | tree | 136.4 s | 6.4 s | 21.3x |
 | find | 91.8 s | 1.1 s | 85.9x |
@@ -50,17 +61,15 @@ The earlier preliminary run (2026-11-06, a video played) had it at 487 s for pro
 | kotlin-android | not finished | not run |  |
 
 How to read it:
-- **File work is where fastroot wins** (find 86x, du 67x, tree 21x, rg 15x, git 4 to 8x, dpkg 6x): proot stops at each file call.
-- **Compilers hide the gain** (C, C++, Rust, the Gradle build, about 1.0x to 1.4x): their time is the CPU, not the file calls.
-- **Starting programs is the weak point**: `/bin/true` 200 times 1.2x, an agent CLI start 1.1x, `node` 1.4x. The launcher and
-  the patch of each new program cost time on every `exec`. This is the first speed target.
-- **Firefox needs two settings.** Android's SELinux denies reopening a memfd through `/proc/self/fd`, so Firefox 157 and later crash their
-  content processes with "Shared memory PlatformHandle is not safe to map" (proot and fastroot alike). With `MOZ_SHM_NO_SEALS=1` and the
-  `MOZ_DISABLE_*_SANDBOX` variables, the headless screenshot works: proot 3.6 s, fastroot 1.6 s. The benchmark sets them; the desktop does too.
 
-### Program starts with the shared images (2026-12-22)
+- **File work is where sidepod wins** (find 86x, du 67x, tree 21x, rg 15x, git 4 to 8x, dpkg 6x): proot stops at each file call. Small unpacks and deletes win less (about 2x).
+- **Compilers hide the gain** (C, C++, Rust: 1.0x to 1.5x): their time is the CPU, not the file calls.
+- **Program starts gain little** (1.1x to 2.4x): each `exec` needs the launcher and the patch.
+- **Firefox needs `MOZ_SHM_NO_SEALS=1`** and the `MOZ_DISABLE_*_SANDBOX` variables, under proot and sidepod ([why](../docs/GAPS.md#limits-of-android)). The benchmark sets them.
 
-Nothing Phone 3a, the test launcher (`FR_VIA`, `setarch -R`), one fast core, old and new in turns, the median of 5 batches. The table above is older than this change.
+## Program starts, 2026-12-22
+
+The [shared images](../docs/ARCHITECTURE.md#the-patch-cache) of release 0.2.0, against the version before them. Nothing Phone (3a), the test launcher (`POD_VIA`, `setarch -R`), one fast core, the median of 5 batches.
 
 | Program | before | after |
 |---|---:|---:|
@@ -71,6 +80,10 @@ Nothing Phone 3a, the test launcher (`FR_VIA`, `setarch -R`), one fast core, old
 
 A static program with no libc takes 0.3 ms: that is the floor of `execve` and the launcher.
 
-## Borrowed tests
+## Other tests in this folder
 
-- `ltp-paths.sh`: builds the LTP tests of 43 path calls in the Linux system and runs them (about 200 tests, 20 min on the phone). Run it with the shim under test (`FR_SHIM`, `FR_VIA`). docs/GAPS.md item 2 lists the results that stay.
+| File | What it does |
+| --- | --- |
+| `suspects.py`, `errs.py` | The hunt for gaps ([docs/GAPS.md](../docs/GAPS.md#how-to-find-gaps)) |
+| `ltp-paths.sh` | Builds the LTP tests of 43 path calls in the Linux system and runs them (about 200 tests, 20 minutes). [Results](../docs/GAPS.md#borrowed-test-suites) |
+| `guard-test.py`, `sysv-test.py` | The guard and SysV IPC; `compat.sh` runs them |

@@ -1,4 +1,4 @@
-# Each push: builds the hook, the launcher and the probes on arm64 Linux. The tests run inside a Linux system under fastroot
+# Each push: builds the hook, the launcher and the probes on arm64 Linux. The tests run inside a Linux system under sidepod
 # on a phone (TESTING.md), not here. A tag v* also makes the GitHub release that termux/install.sh downloads.
 name: build
 on:
@@ -15,11 +15,11 @@ jobs:
       - run: make CC=gcc
       - run: make CC=gcc debug
       - run: |
-          mkdir out && cp libfastroot.so fastroot-launch termux/fastroot-proot out/
-          (cd out && sha256sum libfastroot.so fastroot-launch fastroot-proot > SHA256SUMS)
+          mkdir out && cp libsidepod.so sidepod-launch termux/sidepod-proot out/
+          (cd out && sha256sum libsidepod.so sidepod-launch sidepod-proot > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: fastroot-arm64
+          name: sidepod-arm64
           path: out/*
 
   release:
@@ -29,6 +29,6 @@ jobs:
     permissions: { contents: write }
     steps:
       - uses: actions/download-artifact@v4
-        with: { name: fastroot-arm64, path: out }
-      - run: gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "fastroot $GITHUB_REF_NAME" --generate-notes out/*
+        with: { name: sidepod-arm64, path: out }
+      - run: gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "sidepod $GITHUB_REF_NAME" --generate-notes out/*
         env: { GH_TOKEN: "${{ github.token }}" }

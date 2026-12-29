@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Tests the SysV IPC of fastroot (sysv.c) with ctypes: shared memory, semaphores and message queues across processes.
+# Tests the SysV IPC of sidepod (sysv.c) with ctypes: shared memory, semaphores and message queues across processes.
 # Licence: Apache-2.0. Prints one line for each test: PASS or FAIL, the name.
 import ctypes, os, time, struct, signal, resource
 l = ctypes.CDLL(None, use_errno=True)

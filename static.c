@@ -1,24 +1,25 @@
-// fastroot: what the launcher needs to run a static program (Go, busybox). No libc. Licence: Apache-2.0.
+// sidepod: what the launcher needs to run a static program (Go, busybox). No libc. Licence: Apache-2.0.
 // A static program has no loader and no LD_PRELOAD shim. So the launcher maps it, patches its "svc #0" sites in memory
-// (as patch.c does for libc) and runs it. fr_static_setup reads the environment like the shim does; fr_patch_text patches.
+// (as patch.c does for libc) and runs it. pod_static_setup reads the environment like the shim does; pod_patch_text patches.
 #include <stddef.h>
 #include <stdint.h>
 #include "sys.h"
+#include "env.h"
 #include "scan.h"
 #include "pathnr.h"
 
 typedef unsigned long u64;
 typedef uint32_t u32;
 
-extern char fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096], fr_env_trace[320], fr_errs, fr_errs_file[300], fr_env_errs[320];
-extern char fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256], fr_exe[512], fr_trace_file[300];
-extern char fr_trace, fr_switch, fr_cache[300]; void fr_cache_init(const char *);
-extern size_t fr_rootlen;
-extern int fr_nbind;
-extern long fr_uid;
-extern unsigned long fr_pg; extern uint8_t fr_tab[512];
-extern char fr_stub_tmpl[], fr_stub_end[];
-extern void fr_common(void);
+extern char pod_root[256], pod_env_root[300], pod_env_shim[600], pod_env_lib[4200], pod_shim[600], pod_libpath[4096], pod_env_trace[320], pod_errs, pod_errs_file[300], pod_env_errs[320];
+extern char pod_launch[300], pod_env_launch[320], pod_env_binds[8192], pod_bind_v[48][128], pod_bind_h[48][256], pod_exe[512], pod_trace_file[300];
+extern char pod_trace, pod_switch, pod_cache[300]; void pod_cache_init(const char *);
+extern size_t pod_rootlen;
+extern int pod_nbind;
+extern long pod_uid;
+extern unsigned long pod_pg; extern uint8_t pod_tab[512];
+extern char pod_stub_tmpl[], pod_stub_end[];
+extern void pod_common(void);
 
 static size_t sl(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static int has(const char *s, const char *p) { while (*p) if (*s++ != *p++) return 0; return 1; }
@@ -31,22 +32,23 @@ static void cat(char *dst, size_t size, const char *a, const char *b) {
 }
 static void put(char *dst, size_t size, const char *v) { size_t i = 0; while (v[i] && i + 1 < size) { dst[i] = v[i]; i++; } dst[i] = 0; }
 
-int dbg; /* FR_DEBUG */
+void pod_put_lib(char *d, size_t size, const char *list); /* translate.c */
+
+int dbg; /* POD_DEBUG */
 static uint8_t want[512];
 static char want_all;
-static u64 fnv_want, fnv_img; /* precomputed FNV bases of want[] and want[]+fr_stub_tmpl */
-extern char fr_kexec, fr_via[300], fr_env_via[320];
-extern int (*fr_exec_map)(u64, u64, long, u64), (*fr_exec_same)(u64, u64, long, u64);
-int fr_patch_map(u64 addr, u64 len, long fd, u64 off); int fr_patched(u64 addr, u64 len, long fd, u64 off);
+static u64 fnv_want, fnv_img; /* precomputed FNV bases of want[] and want[]+pod_stub_tmpl */
+extern char pod_kexec, pod_via[300], pod_env_via[320];
+extern int (*pod_exec_map)(u64, u64, long, u64), (*pod_exec_same)(u64, u64, long, u64);
+int pod_patch_map(u64 addr, u64 len, long fd, u64 off); int pod_patched(u64 addr, u64 len, long fd, u64 off);
 static u64 fnv(u64 h, const void *p, u64 n);
-/* kexec: the launcher maps the program and its loader (--exec), and the hook patches each new text (FR_KEXEC). */
-void fr_static_setup(char **envp, int kexec) {
+/* kexec: the launcher maps the program and its loader (--exec), and the hook patches each new text (POD_KEXEC). */
+void pod_static_setup(char **envp, int kexec) {
   const char *root = 0, *shim = 0, *lib = 0, *tv = 0, *ev = 0, *bi = 0, *ca = 0, *la = 0, *exe = 0;
   const char *ids = 0, *grd = 0, *grdr = 0, *dv = 0, *kv = 0, *vi = 0, *sw = 0, *nosw = 0;
-  for (char **ep = envp; *ep; ep++) {
-    const char *s = *ep;
-    if (s[0] != 'F' || s[1] != 'R' || s[2] != '_') continue;
-    const char *q = s + 3;
+  for (int old = 1; old >= 0; old--) for (char **ep = envp; *ep; ep++) { /* the old names first: a new one wins (env.h) */
+    const char *q = pod_var(*ep, old);
+    if (!q) continue;
     if (has(q, "ROOT=")) root = q + 5;
     else if (has(q, "SHIM=")) shim = q + 5;
     else if (has(q, "LIBPATH=")) lib = q + 8;
@@ -67,53 +69,53 @@ void fr_static_setup(char **envp, int kexec) {
     else if (has(q, "NOSWITCH=")) nosw = q + 9;
   }
   if (!root || !shim || !lib) return;
-  fr_rootlen = sl(root);
-  while (fr_rootlen > 1 && root[fr_rootlen - 1] == '/') fr_rootlen--;
-  if (fr_rootlen >= sizeof fr_root || sl(shim) >= sizeof fr_shim || sl(lib) >= sizeof fr_libpath) return;
-  for (size_t i = 0; i < fr_rootlen; i++) fr_root[i] = root[i];
-  put(fr_shim, sizeof fr_shim, shim); put(fr_libpath, sizeof fr_libpath, lib);
-  cat(fr_env_root, sizeof fr_env_root, "FR_ROOT=", fr_root);
-  cat(fr_env_shim, sizeof fr_env_shim, "FR_SHIM=", shim);
-  cat(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=", lib);
-  if (tv) { fr_trace = 1; cat(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=", tv); if (tv[0] == '/' && sl(tv) < sizeof fr_trace_file) put(fr_trace_file, sizeof fr_trace_file, tv); }
-  if (ev) { fr_errs = 1; cat(fr_env_errs, sizeof fr_env_errs, "FR_ERRS=", ev); if (ev[0] == '/' && sl(ev) < sizeof fr_errs_file) put(fr_errs_file, sizeof fr_errs_file, ev); }
-  if (bi && sl(bi) < 8000) cat(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=", bi);
-  while (bi && *bi && fr_nbind < 48) { /* "virt=host;virt=host" */
+  pod_rootlen = sl(root);
+  while (pod_rootlen > 1 && root[pod_rootlen - 1] == '/') pod_rootlen--;
+  if (pod_rootlen >= sizeof pod_root || sl(shim) >= sizeof pod_shim) return;
+  for (size_t i = 0; i < pod_rootlen; i++) pod_root[i] = root[i];
+  put(pod_shim, sizeof pod_shim, shim); pod_put_lib(pod_libpath, sizeof pod_libpath, lib);
+  cat(pod_env_root, sizeof pod_env_root, "POD_ROOT=", pod_root);
+  cat(pod_env_shim, sizeof pod_env_shim, "POD_SHIM=", shim);
+  cat(pod_env_lib, sizeof pod_env_lib, "POD_LIBPATH=", pod_libpath);
+  if (tv) { pod_trace = 1; cat(pod_env_trace, sizeof pod_env_trace, "POD_TRACE=", tv); if (tv[0] == '/' && sl(tv) < sizeof pod_trace_file) put(pod_trace_file, sizeof pod_trace_file, tv); }
+  if (ev) { pod_errs = 1; cat(pod_env_errs, sizeof pod_env_errs, "POD_ERRS=", ev); if (ev[0] == '/' && sl(ev) < sizeof pod_errs_file) put(pod_errs_file, sizeof pod_errs_file, ev); }
+  if (bi && sl(bi) < 8000) cat(pod_env_binds, sizeof pod_env_binds, "POD_BINDS=", bi);
+  while (bi && *bi && pod_nbind < 48) { /* "virt=host;virt=host" */
     const char *eq = bi, *end = bi;
     while (*eq && *eq != '=' && *eq != ';') eq++;
     while (*end && *end != ';') end++;
-    if (*eq == '=' && eq < end && (size_t)(eq - bi) < sizeof fr_bind_v[0] && (size_t)(end - eq - 1) < sizeof fr_bind_h[0]) {
-      for (const char *q = bi; q < eq; q++) fr_bind_v[fr_nbind][q - bi] = *q;
-      fr_bind_v[fr_nbind][eq - bi] = 0;
-      for (const char *q = eq + 1; q < end; q++) fr_bind_h[fr_nbind][q - eq - 1] = *q;
-      fr_bind_h[fr_nbind][end - eq - 1] = 0;
-      fr_nbind++;
+    if (*eq == '=' && eq < end && (size_t)(eq - bi) < sizeof pod_bind_v[0] && (size_t)(end - eq - 1) < sizeof pod_bind_h[0]) {
+      for (const char *q = bi; q < eq; q++) pod_bind_v[pod_nbind][q - bi] = *q;
+      pod_bind_v[pod_nbind][eq - bi] = 0;
+      for (const char *q = eq + 1; q < end; q++) pod_bind_h[pod_nbind][q - eq - 1] = *q;
+      pod_bind_h[pod_nbind][end - eq - 1] = 0;
+      pod_nbind++;
     }
     bi = *end ? end + 1 : end;
   }
-  fr_cache_init(ca);
-  if (la && sl(la) < sizeof fr_launch) { put(fr_launch, sizeof fr_launch, la); cat(fr_env_launch, sizeof fr_env_launch, "FR_LAUNCH=", la); }
-  if (exe && sl(exe) < sizeof fr_exe) put(fr_exe, sizeof fr_exe, exe);
-  fr_uid = sc(174, 0, 0, 0, 0, 0, 0);
-  { extern void fr_ids_init(const char *); fr_ids_init(ids); }
-  { void fr_guard_init(const char *, const char *); fr_guard_init(grd, grdr); }
-  { extern char fr_dac; fr_dac = dv && dv[0] == '1'; }
-  for (size_t i = 0; i < FR_NPATH; i++) fr_tab[FR_PATHNR[i]] = want[FR_PATHNR[i]] = 1;
-  fr_tab[220] = fr_tab[435] = 2; /* clone, clone3 */
-  if (!fr_trace && !fr_errs) fr_tab[174] = fr_tab[175] = fr_tab[176] = fr_tab[177] = 6; /* getuid..getegid inline */
-  fr_tab[25] = 7; /* fcntl: only F_DUPFD */
-  fr_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); /* 0v: FR_VIA (do_execve) */
-  if (vi && sl(vi) < sizeof fr_via) { put(fr_via, sizeof fr_via, vi); cat(fr_env_via, sizeof fr_env_via, "FR_VIA=", vi); }
+  pod_cache_init(ca);
+  if (la && sl(la) < sizeof pod_launch) { put(pod_launch, sizeof pod_launch, la); cat(pod_env_launch, sizeof pod_env_launch, "POD_LAUNCH=", la); }
+  if (exe && sl(exe) < sizeof pod_exe) put(pod_exe, sizeof pod_exe, exe);
+  pod_uid = sc(174, 0, 0, 0, 0, 0, 0);
+  { extern void pod_ids_init(const char *); pod_ids_init(ids); }
+  { void pod_guard_init(const char *, const char *); pod_guard_init(grd, grdr); }
+  { extern char pod_dac; pod_dac = dv && dv[0] == '1'; }
+  for (size_t i = 0; i < POD_NPATH; i++) pod_tab[POD_PATHNR[i]] = want[POD_PATHNR[i]] = 1;
+  pod_tab[220] = pod_tab[435] = 2; /* clone, clone3 */
+  if (!pod_trace && !pod_errs) pod_tab[174] = pod_tab[175] = pod_tab[176] = pod_tab[177] = 6; /* getuid..getegid inline */
+  pod_tab[25] = 7; /* fcntl: only F_DUPFD */
+  pod_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); /* 0v: POD_VIA (do_execve) */
+  if (vi && sl(vi) < sizeof pod_via) { put(pod_via, sizeof pod_via, vi); cat(pod_env_via, sizeof pod_env_via, "POD_VIA=", vi); }
   if (kexec) { /* the hook patches each text that a mmap or mprotect makes executable; write for the fake netlink socket, as the shim */
     want[64] = want[222] = want[226] = 1;
-    fr_tab[222] = 3; fr_tab[226] = 4;
-    want_all = fr_errs;
-    fr_exec_map = fr_patch_map; fr_exec_same = fr_patched;
-    fr_switch = sw ? 1 : 0; /* the launcher sets it when the main program has sites (Go with cgo, Bun) */
+    pod_tab[222] = 3; pod_tab[226] = 4;
+    want_all = pod_errs;
+    pod_exec_map = pod_patch_map; pod_exec_same = pod_patched;
+    pod_switch = sw ? 1 : 0; /* the launcher sets it when the main program has sites (Go with cgo, Bun) */
   } else
-  fr_switch = nosw ? 0 : 1; /* Go has stacks of 2 KiB to 16 KiB: the hook needs a stack of its own */
+  pod_switch = nosw ? 0 : 1; /* Go has stacks of 2 KiB to 16 KiB: the hook needs a stack of its own */
   fnv_want = fnv(0xcbf29ce484222325ULL, want, sizeof want);
-  fnv_img = fnv(fnv_want, fr_stub_tmpl, (u64)(fr_stub_end - fr_stub_tmpl));
+  fnv_img = fnv(fnv_want, pod_stub_tmpl, (u64)(pod_stub_end - pod_stub_tmpl));
 }
 
 static void flush(u64 a, u64 n) { /* the instruction cache sees what the program wrote */
@@ -138,7 +140,7 @@ static u32 br(u32 op, const void *from, const void *to) { return op | ((u32)(((l
 #define REACH (120UL << 20)
 // A stub area and a text copy are mapped R|W|X and then made R|X. Without it: R|W, then mprotect to R|X. A new anonymous mapping can merge with
 // the stack mapping of the thread (a hook stack, a pthread stack): SELinux then checks execstack for that mprotect and refuses it (EACCES),
-// and the text stayed unpatched (gh died 2 times in 15 with FR_KEXEC). The removal of W adds no exec right, so SELinux checks nothing.
+// and the text stayed unpatched (gh died 2 times in 15 with POD_KEXEC). The removal of W adds no exec right, so SELinux checks nothing.
 #define PROT_RWX 7
 static u64 map_area(u64 at, u64 len) {
   long p = sc(222, at, len, PROT_RWX, 0x22 | 0x100000 /* PRIVATE|ANON|FIXED_NOREPLACE */, -1, 0);
@@ -147,14 +149,14 @@ static u64 map_area(u64 at, u64 len) {
   return 0;
 }
 static u64 area_above(u64 hi, u64 len) {
-  for (int k = 1; k < 90; k++) { u64 a = map_area(((hi + fr_pg - 1) & ~(fr_pg - 1)) + ((u64)k << 20), len); if (a) return a; }
+  for (int k = 1; k < 90; k++) { u64 a = map_area(((hi + pod_pg - 1) & ~(pod_pg - 1)) + ((u64)k << 20), len); if (a) return a; }
   return 0;
 }
 static u64 area_below(u64 lo, u64 len) {
   for (int k = 1; k < 90; k++) {
     u64 d = len + ((u64)k << 20);
     if (lo < d + 0x20000) break;
-    u64 a = map_area((lo - d) & ~(fr_pg - 1), len);
+    u64 a = map_area((lo - d) & ~(pod_pg - 1), len);
     if (a) return a;
   }
   return 0;
@@ -178,7 +180,7 @@ static u64 __attribute__((cold, noinline)) area_gap(u64 lo, u64 hi, u64 len) {
     u64 e = hexnum(&l);
     u64 g0 = prev > min ? prev : min, g1 = a < max ? a : max; /* the gap [prev, a), inside [min, max] */
     if (g1 > g0 && g1 - g0 >= len) {
-      u64 c = g1 <= lo ? ((g1 - len) & ~(fr_pg - 1)) : ((g0 + fr_pg - 1) & ~(fr_pg - 1));
+      u64 c = g1 <= lo ? ((g1 - len) & ~(pod_pg - 1)) : ((g0 + pod_pg - 1) & ~(pod_pg - 1));
       u64 d = c < lo ? lo - c : c - hi;
       if (c >= g0 && c + len <= g1 && d < bestd) { best = c; bestd = d; }
     }
@@ -193,16 +195,16 @@ static u64 __attribute__((cold, noinline)) area_gap(u64 lo, u64 hi, u64 len) {
 #define MAXSITES 16384
 static u32 *sites[MAXSITES];
 static u64 stub_of[MAXSITES];
-/* want[nr]: the call numbers whose sites get a stub. The path calls; with FR_KEXEC also write (64: fr_tab[64] turns on with a fake netlink
+/* want[nr]: the call numbers whose sites get a stub. The path calls; with POD_KEXEC also write (64: pod_tab[64] turns on with a fake netlink
    socket), mmap and mprotect (222, 226: a new text gets patched). A number that the scan cannot know (a generic wrapper) gets one too.
-   want_all: FR_ERRS with FR_KEXEC, every site (the hook logs the errors). */
+   want_all: POD_ERRS with POD_KEXEC, every site (the hook logs the errors). */
 static int want_nr(long nr) { return nr < 0 || (nr < 512 && (want_all || want[nr])); }
 
 /* The run of neighbour pages with sites that starts at site i: its address, its length, and the first site after it (next). */
 static u64 run_of(u32 **S, u64 *SO, int i, int n, int *next, u64 *len) {
-  u64 a = (u64)S[i] & ~(fr_pg - 1), e = a + fr_pg;
+  u64 a = (u64)S[i] & ~(pod_pg - 1), e = a + pod_pg;
   int j = i + 1;
-  while (j < n && ((u64)S[j] & ~(fr_pg - 1)) <= e) { if (SO[j]) e = ((u64)S[j] & ~(fr_pg - 1)) + fr_pg; j++; }
+  while (j < n && ((u64)S[j] & ~(pod_pg - 1)) <= e) { if (SO[j]) e = ((u64)S[j] & ~(pod_pg - 1)) + pod_pg; j++; }
   *next = j; *len = e - a;
   return a;
 }
@@ -214,9 +216,9 @@ static u64 run_of(u32 **S, u64 *SO, int i, int n, int *next, u64 *len) {
 static int patch_words(u32 **W, u64 *TO, int n) {
   int done = 0;
   u64 pages = 0, last = ~0UL, t = 0;
-  for (int i = 0; i < n; i++) if (TO[i] && ((u64)W[i] & ~(fr_pg - 1)) != last) { last = (u64)W[i] & ~(fr_pg - 1); pages++; }
+  for (int i = 0; i < n; i++) if (TO[i] && ((u64)W[i] & ~(pod_pg - 1)) != last) { last = (u64)W[i] & ~(pod_pg - 1); pages++; }
   if (!pages) return 0;
-  long m = sc(222, 0, pages * fr_pg, PROT_RWX, 0x22 | 0x8000 /* PRIVATE|ANON|POPULATE */, -1, 0);
+  long m = sc(222, 0, pages * pod_pg, PROT_RWX, 0x22 | 0x8000 /* PRIVATE|ANON|POPULATE */, -1, 0);
   if (m < 0 && m > -4096) return -1;
   t = (u64)m;
   for (int i = 0; i < n;) {
@@ -228,8 +230,8 @@ static int patch_words(u32 **W, u64 *TO, int n) {
     t += tl; i = j;
   }
   t = (u64)m;
-  if (sc(226, t, pages * fr_pg, 5 /* R|X */, 0, 0, 0)) return -1;
-  flush(t, pages * fr_pg);
+  if (sc(226, t, pages * pod_pg, 5 /* R|X */, 0, 0, 0)) return -1;
+  flush(t, pages * pod_pg);
   for (int i = 0; i < n;) {
     if (!TO[i]) { i++; continue; }
     u64 tl, a = run_of(W, TO, i, n, &i, &tl);
@@ -249,7 +251,7 @@ static const u32 *next_hop(const u32 *c, const u32 *lo, const u32 *end) {
   for (; c < end; c++) {
     if (*c != NOP || c < lo + 2 || c[-1] != NOP) continue;
     const u32 *f = c - 1; while (f > lo && *f == NOP) f--;
-    if (fr_no_fall(*f)) return c;
+    if (pod_dead_after(*f)) return c;
   }
   return 0;
 }
@@ -270,11 +272,11 @@ static int __attribute__((cold, noinline)) hop_sites(u32 **S, u64 *SO, int n, u6
   return k;
 }
 // The sites [first, first + n) of the text [lo, hi) become "b stub". Returns the number of sites patched, -1 when a call fails. A site that no
-// stub area reaches stays as it is (FR_DEBUG tells how many).
+// stub area reaches stays as it is (POD_DEBUG tells how many).
 static u64 img_len, img_at; /* patch_sites puts the stubs here when it can (the image of map_patch); 0 after it when it could not */
 static int patch_sites(int first, int n, u64 lo, u64 hi) {
   u32 **S = sites + first; u64 *SO = stub_of + first;
-  u64 stub = (u64)(fr_stub_end - fr_stub_tmpl), len = (32 + (u64)n * stub + fr_pg - 1) & ~(fr_pg - 1);
+  u64 stub = (u64)(pod_stub_end - pod_stub_tmpl), len = (32 + (u64)n * stub + pod_pg - 1) & ~(pod_pg - 1);
   u64 at = img_at ? map_area(img_at - len, len) : 0; if (!at) img_at = 0; else img_len = len;
   u64 ar[3] = {at ? 0 : area_above(hi, len), at, 0}, al[3] = {len, len, 0}; /* [0]: above the text, [1]: below it, [2]: see below */
   if (!at && (!ar[0] || ar[0] - (u64)S[0] >= REACH)) ar[1] = area_below(lo, len); /* the sites are in address order: S[0] is the farthest one */
@@ -292,7 +294,7 @@ static int patch_sites(int first, int n, u64 lo, u64 hi) {
   /* The sites that neither area reaches get a small area in a free gap in range of all of them. agy has a text of 164 MB and 103 MB of
      data right above it: the area above went past the data, out of reach (90 sites unpatched; they made native path calls). */
   if (far) {
-    al[2] = (32 + (u64)far * stub + fr_pg - 1) & ~(fr_pg - 1);
+    al[2] = (32 + (u64)far * stub + pod_pg - 1) & ~(pod_pg - 1);
     ar[2] = area_gap(flo, fhi, al[2]);
     if (ar[2]) for (int i = 0; i < n; i++) if (!SO[i]) { SO[i] = ar[2] + 32 + (u64)used[2]++ * stub; far--; }
   }
@@ -304,13 +306,13 @@ static int patch_sites(int first, int n, u64 lo, u64 hi) {
     if (!used[w]) { sc(215, ar[w], al[w], 0, 0, 0, 0); ar[w] = 0; continue; }
     u32 *v = (u32 *)ar[w];
     v[0] = 0x58000051; v[1] = 0xd61f0220; /* ldr x17, #8; br x17 */
-    *(u64 *)(ar[w] + 8) = (u64)fr_common;
+    *(u64 *)(ar[w] + 8) = (u64)pod_common;
   }
   for (int i = 0; i < n; i++) {
     if (!SO[i]) continue;
     int w = 0; while (w < 2 && !(ar[w] && SO[i] >= ar[w] && SO[i] < ar[w] + al[w])) w++;
     u32 *st = (u32 *)SO[i];
-    for (u64 k = 0; k < stub / 4; k++) st[k] = ((u32 *)fr_stub_tmpl)[k];
+    for (u64 k = 0; k < stub / 4; k++) st[k] = ((u32 *)pod_stub_tmpl)[k];
     st[2] = br(0x94000000, &st[2], (u32 *)ar[w]);
     st[5] = br(0x14000000, &st[5], S[i] + 1);
     st[7] = br(0x14000000, &st[7], S[i] + 1);
@@ -337,21 +339,21 @@ static int patch_sites(int first, int n, u64 lo, u64 hi) {
 static int scan(u64 lo, u64 hi, int n) {
   u32 *code = (u32 *)lo;
   for (u64 j = 0; j < (hi - lo) / 4 && n < MAXSITES; j++)
-    if (code[j] == FR_SVC0) { long nr = fr_site_nr(code, j); if (want_nr(nr) || fr_site_merged(code, (hi - lo) / 4, j, nr)) sites[n++] = &code[j]; }
+    if (code[j] == POD_SVC0) { long nr = pod_site_nr(code, j); if (want_nr(nr) || pod_site_merged(code, (hi - lo) / 4, j, nr)) sites[n++] = &code[j]; }
   if (n >= MAXSITES && dbg) { static const char m[] = "launch: more call sites than MAXSITES, the rest is not patched\n"; sc(64, 2, (long)m, sizeof m - 1, 0, 0, 0); }
   return n;
 }
-int fr_patch_text(u64 lo, u64 hi) { int n = scan(lo, hi, 0); return n ? patch_sites(0, n, lo, hi) : 0; }
+int pod_patch_text(u64 lo, u64 hi) { int n = scan(lo, hi, 0); return n ? patch_sites(0, n, lo, hi) : 0; }
 
-// ---- the patch of a file mapping: the launcher (program and loader) and, with FR_KEXEC, each mmap with PROT_EXEC (translate.c) ----
-// The site cache: one file for each mapping of a text that is 128 KB or more (with 1 MB, curl starts 2 ms slower), in <root>/var/cache/fastroot/m<key>. The key is the file
+// ---- the patch of a file mapping: the launcher (program and loader) and, with POD_KEXEC, each mmap with PROT_EXEC (translate.c) ----
+// The site cache: one file for each mapping of a text that is 128 KB or more (with 1 MB, curl starts 2 ms slower), in <root>/var/cache/sidepod/m<key>. The key is the file
 // (device, inode, size, mtime), the mapped range and the table of call numbers: a 100 MB library costs one open and one read, not a scan.
 // A site that is no longer a "svc #0" drops the cache, and the scan runs.
 #define CACHE_MAGIC 0x34435246u /* "FRC4": in the keys too. Change it when scan.h finds other sites */
 static u64 fnv(u64 h, const void *p, u64 n) { const unsigned char *b = p; for (u64 i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ULL; return h; }
 static u32 cbuf[2 + MAXSITES];
 static int cache_name(char *path, char kind, u64 key) {
-  if (fr_cache[0]) cat(path, 380, fr_cache, "/"); else cat(path, 380, fr_root, "/var/cache/fastroot/");
+  if (pod_cache[0]) cat(path, 380, pod_cache, "/"); else cat(path, 380, pod_root, "/var/cache/sidepod/");
   u64 k = sl(path);
   if (k >= 379) return 0;
   path[k++] = kind;
@@ -394,18 +396,34 @@ static int cache_load(const char *path, u64 base, const u64 *rlo, const u64 *rhi
   for (u32 i = 0; i < cbuf[1]; i++) {
     u64 a = base + cbuf[2 + i]; int ok = 0;
     for (int k = 0; k < nr && !ok; k++) ok = a >= rlo[k] && a + 4 <= rhi[k] && !(a & 3);
-    if (!ok || *(u32 *)a != FR_SVC0) return -1;
+    if (!ok || *(u32 *)a != POD_SVC0) return -1;
     sites[i] = (u32 *)a;
   }
   return (int)cbuf[1];
 }
-/* A new cache file: tmp gets its name. cache_done gives it the real name: the file appears whole or not. */
-static long cache_new(const char *path, char *tmp) {
+/* The cache of the versions before 0.3 (fastroot): nothing reads it any more, so its files go. A process that has one mapped keeps it.
+   Not under a test launcher (POD_VIA): the system can still run on the old engine. */
+static void __attribute__((cold, noinline)) old_cache(void) {
+  static u64 ents[1024]; char dir[420]; long n;
+  if (pod_via[0]) return;
+  cat(dir, sizeof dir, pod_root, "/var/cache/fastroot");
+  long d = sc(56, -100, (long)dir, 040000 | 0100000 | 0x80000 /* O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC */, 0, 0, 0);
+  if (d < 0) return;
+  while ((n = sc(61, d, (long)ents, sizeof ents, 0, 0, 0)) > 0)
+    for (long o = 0; o < n; o += *(uint16_t *)((char *)ents + o + 16)) sc(35, d, (long)((char *)ents + o + 19), 0, 0, 0, 0); /* . and .. stay: EISDIR */
+  sc(57, d, 0, 0, 0, 0, 0);
+  sc(35, -100, (long)dir, 0x200 /* AT_REMOVEDIR */, 0, 0, 0);
+}
+static void cache_dir(void) {
   char dir[420];
-  if (fr_cache[0]) put(dir, sizeof dir, fr_cache);
-  else { cat(dir, sizeof dir, fr_root, "/var/cache"); sc(34, -100, (long)dir, 0755, 0, 0, 0); cat(dir, sizeof dir, fr_root, "/var/cache/fastroot"); }
+  if (pod_cache[0]) put(dir, sizeof dir, pod_cache);
+  else { cat(dir, sizeof dir, pod_root, "/var/cache"); sc(34, -100, (long)dir, 0755, 0, 0, 0); old_cache(); cat(dir, sizeof dir, pod_root, "/var/cache/sidepod"); }
   sc(34, -100, (long)dir, 0755, 0, 0, 0);
   cache_sweep(dir);
+}
+/* A new cache file: tmp gets its name. cache_done gives it the real name: the file appears whole or not. */
+static long cache_new(const char *path, char *tmp) {
+  cache_dir();
   u64 pl = sl(path);
   for (u64 i = 0; i < pl; i++) tmp[i] = path[i];
   long tid = sc(178, 0, 0, 0, 0, 0, 0); tmp[pl++] = '.';
@@ -426,10 +444,10 @@ static void __attribute__((cold, noinline)) cache_save(const char *path, u64 bas
   long fd = cache_new(path, tmp), total = 8 + 4 * (long)n;
   if (fd >= 0) cache_done(fd, tmp, path, sc(64, fd, (long)cbuf, total, 0, 0, 0) == total);
 }
-// The image: a copy of a small text with many patched pages (libc, ld.so, bash), patched, with its stubs, in <root>/var/cache/fastroot/t<key>.
+// The image: a copy of a small text with many patched pages (libc, ld.so, bash), patched, with its stubs, in <root>/var/cache/sidepod/t<key>.
 // A start maps it over the text: two mmaps, and all processes share the pages. Without it: 40 private pages and 18 mremap calls for libc in
 // each process, 0.4 ms. The text has the file offset of the original; the stubs follow it in the file and lie IMG_GAP below the text in
-// memory, so each branch fits at any address. The launcher has a fixed address, so the pointer to fr_common is right too (it is in the key).
+// memory, so each branch fits at any address. The launcher has a fixed address, so the pointer to pod_common is right too (it is in the key).
 // After the stubs come 256 bytes: the offset of the stubs, then the path of the original in the root for /proc/<pid>/maps (translate.c).
 #define IMG_MAGIC 0x31495246u /* "FRI1" */
 #define IMG_GAP (1UL << 20)
@@ -440,7 +458,7 @@ static int img_load(const char *path, u64 tlo, u64 tlen, u64 off) {
   long fd = sc(56, -100, (long)path, 0x80000, 0, 0, 0);
   if (fd < 0) return -1;
   imghead h; int n = -1;
-  if (sc(67, fd, (long)&h, sizeof h, (long)(off + tlen), 0, 0) == sizeof h && h.magic == IMG_MAGIC && h.common == (u64)fr_common && tlo > h.len + IMG_GAP + 0x20000) {
+  if (sc(67, fd, (long)&h, sizeof h, (long)(off + tlen), 0, 0) == sizeof h && h.magic == IMG_MAGIC && h.common == (u64)pod_common && tlo > h.len + IMG_GAP + 0x20000) {
     u64 at = tlo - IMG_GAP - h.len;
     long p = sc(222, (long)at, h.len, 5, 2 | 0x100000 /* PRIVATE|FIXED_NOREPLACE */, fd, (long)(off + tlen));
     if (p == (long)at) {
@@ -463,9 +481,9 @@ static void __attribute__((cold, noinline)) img_save(const char *path, long src,
   do { d[dn++] = '0' + src % 10; src /= 10; } while (src);
   while (dn) ln[k++] = d[--dn];
   long l = sc(78, -100, (long)ln, (long)t.path, sizeof t.path - 1, 0, 0);
-  if (l <= (long)fr_rootlen || l >= (long)sizeof t.path - 1 || l - (long)fr_rootlen > (long)sl(path) || !has(t.path, fr_root) || t.path[fr_rootlen] != '/') return;
-  for (long i = fr_rootlen; i < l; i++) t.path[i - fr_rootlen] = t.path[i];
-  for (long i = l - fr_rootlen; i < l; i++) t.path[i] = 0;
+  if (l <= (long)pod_rootlen || l >= (long)sizeof t.path - 1 || l - (long)pod_rootlen > (long)sl(path) || !has(t.path, pod_root) || t.path[pod_rootlen] != '/') return;
+  for (long i = pod_rootlen; i < l; i++) t.path[i - pod_rootlen] = t.path[i];
+  for (long i = l - pod_rootlen; i < l; i++) t.path[i] = 0;
   u64 at = tlo - IMG_GAP - img_len;
   imghead h = *(imghead *)at; h.magic = IMG_MAGIC; h.len = (u32)img_len; h.sites = (u32)n;
   char tmp[440];
@@ -476,13 +494,14 @@ static void __attribute__((cold, noinline)) img_save(const char *path, long src,
 }
 /* The test build has a random address: no image, unless the address is fixed (setarch -R). */
 static int img_ok(void) {
-#ifdef FR_PIE
+#ifdef POD_PIE
   return sc(92, 0xffffffff, 0, 0, 0, 0, 0) & 0x0040000; /* personality: ADDR_NO_RANDOMIZE */
 #else
   return 1;
 #endif
 }
-/* One patch at a time (dlopen in two threads). The lock holds the thread id: a fork child of a thread that held it takes it over. */
+/* One patch at a time (dlopen in two threads), with the signals blocked. The lock holds the thread id: a fork child of a process where another
+   thread held it takes it over. [z == me]: a dead thread had this id. Without the block: a handler that mapped a text used the same tables, and unlocked. */
 static volatile long map_lk;
 static int task_alive(long tid) {
   char p[40] = "/proc/self/task/"; u64 k = 16; char d[24]; int dn = 0;
@@ -491,23 +510,28 @@ static int task_alive(long tid) {
   p[k] = 0;
   return sc(48, -100, (long)p, 0, 0, 0, 0) == 0;
 }
-static void map_lock(void) {
+static uint64_t map_lock(void) {
+  uint64_t m = block();
   long me = sc(178, 0, 0, 0, 0, 0, 0);
   for (int n = 1;; n++) {
     long z = 0;
-    if (__atomic_compare_exchange_n(&map_lk, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-    if (z == me || (n % 256 == 0 && !task_alive(z) && __atomic_compare_exchange_n(&map_lk, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) return;
+    if (__atomic_compare_exchange_n(&map_lk, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return m;
+    if (z == me || (n % 256 == 0 && !task_alive(z) && __atomic_compare_exchange_n(&map_lk, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) return m;
     sc(124, 0, 0, 0, 0, 0, 0); /* sched_yield */
   }
 }
-static void map_unlock(void) { __atomic_store_n(&map_lk, 0, __ATOMIC_RELEASE); }
+static void map_unlock(uint64_t m) { __atomic_store_n(&map_lk, 0, __ATOMIC_RELEASE); restore(m); }
 
-/* Compact index of < 128 KB texts with 0 syscall sites: one 4 KB read per process avoids scanning small .so files. */
-#define Z0_CAP 512
+/* The keys of the texts under 128 KB with no syscall site: one small read for each process, and no scan of small .so files. A new key goes into
+   its place in the file with one write of 8 bytes, so the file is good at any moment. Two starts can take the same place: the key that is lost
+   comes again with the next start. A key with no free place takes the place of another one: the keys of files that are gone leave only this way.
+   Without it: the file was emptied, and a start at the same time wrote its key behind a hole, where no lookup finds it. */
+#define Z0_CAP 4096
+#define Z0_RUN 16
 static u64 z0_tab[Z0_CAP];
 static int z0_loaded;
 static int z0_path(char *p) {
-  if (fr_cache[0]) cat(p, 380, fr_cache, "/z0"); else cat(p, 380, fr_root, "/var/cache/fastroot/z0");
+  if (pod_cache[0]) cat(p, 380, pod_cache, "/z1"); else cat(p, 380, pod_root, "/var/cache/sidepod/z1");
   return p[0] != 0;
 }
 static int z0_has(u64 key) {
@@ -521,12 +545,12 @@ static int z0_has(u64 key) {
         long got = sc(63, fd, (long)z0_tab, sizeof z0_tab, 0, 0, 0);
         cache_used(fd);
         sc(57, fd, 0, 0, 0, 0, 0);
-        if (got != (long)sizeof z0_tab) for (int i = 0; i < Z0_CAP; i++) z0_tab[i] = 0;
+        if (got < 0 || got % 8) for (int i = 0; i < Z0_CAP; i++) z0_tab[i] = 0;
       }
     }
   }
   u64 idx = key & (Z0_CAP - 1);
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < Z0_RUN; i++) {
     u64 v = z0_tab[(idx + i) & (Z0_CAP - 1)];
     if (v == key) return 1;
     if (!v) return 0;
@@ -535,27 +559,31 @@ static int z0_has(u64 key) {
 }
 static void __attribute__((cold, noinline)) z0_add(u64 key) {
   if (!key) return;
-  u64 idx = key & (Z0_CAP - 1);
-  int slot = (int)idx;
-  for (int i = 0; i < 8; i++) {
-    int s = (int)((idx + i) & (Z0_CAP - 1));
-    if (z0_tab[s] == key) return;
-    if (!z0_tab[s]) { slot = s; break; }
-  }
-  z0_tab[slot] = key;
-  char p[400], tmp[440];
+  char p[400];
   if (!z0_path(p)) return;
-  long fd = cache_new(p, tmp);
-  if (fd >= 0) cache_done(fd, tmp, p, sc(64, fd, (long)z0_tab, sizeof z0_tab, 0, 0, 0) == (long)sizeof z0_tab);
+  long fd = sc(56, -100, (long)p, 02 | 0100 | 0x80000 /* O_RDWR|O_CREAT|O_CLOEXEC */, 0644, 0, 0);
+  if (fd == -2) { cache_dir(); fd = sc(56, -100, (long)p, 02 | 0100 | 0x80000, 0644, 0, 0); }
+  if (fd < 0) return;
+  u64 run[Z0_RUN], idx = key & (Z0_CAP - 1), slot = Z0_CAP;
+  for (int i = 0; i < Z0_RUN; i++) run[i] = 0;
+  /* The file as it is now: another start can have added keys. The part of the run after the end of the table is at its start. */
+  u64 n1 = Z0_CAP - idx < Z0_RUN ? Z0_CAP - idx : Z0_RUN;
+  if (sc(67, fd, (long)run, (long)(n1 * 8), (long)(idx * 8), 0, 0) >= 0 && (n1 == Z0_RUN || sc(67, fd, (long)(run + n1), (long)((Z0_RUN - n1) * 8), 0, 0, 0) >= 0)) {
+    for (int i = 0; i < Z0_RUN && slot == Z0_CAP; i++) if (!run[i] || run[i] == key) slot = (idx + (u64)i) & (Z0_CAP - 1);
+    if (slot == Z0_CAP) { u64 any; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(any)); slot = (idx + (any ^ any >> 7) % Z0_RUN) & (Z0_CAP - 1); }
+    z0_tab[slot] = key;
+    sc(68, fd, (long)&key, 8, (long)(slot * 8), 0, 0); /* pwrite64 */
+  }
+  sc(57, fd, 0, 0, 0, 0, 0);
 }
 
 static unsigned char hb[64 + 64 * 56];
 static struct { u64 lo, hi, base, dev, ino; } lastp; /* the last file mapping that map_patch patched; base = addr - off */
 static int map_sites(u64 addr, u64 len, long fd, u64 off);
 static int map_patch(u64 addr, u64 len, long fd, u64 off) {
-  lastp.hi = 0;
+  lastp.hi = 0; lastp.ino = 0;
   int n = map_sites(addr, len, fd, off);
-  if (n > 0) { lastp.lo = addr; lastp.hi = addr + len; lastp.base = addr - off; }
+  if (n >= 0 && lastp.ino) { lastp.lo = addr; lastp.hi = addr + len; lastp.base = addr - off; }
   return n;
 }
 static int map_sites(u64 addr, u64 len, long fd, u64 off) {
@@ -579,27 +607,27 @@ static int map_sites(u64 addr, u64 len, long fd, u64 off) {
   if (!nr) return 0;
   lastp.dev = st.dev; lastp.ino = st.ino;
   char path[400], ip[400]; int use = 0, n = -1;
-  u64 tlo = rlo[0] & ~(fr_pg - 1), tlen = ((rhi[0] + fr_pg - 1) & ~(fr_pg - 1)) - tlo;
+  u64 tlo = rlo[0] & ~(pod_pg - 1), tlen = ((rhi[0] + pod_pg - 1) & ~(pod_pg - 1)) - tlo;
+  u64 zkey = 0;
+  if (!want_all && total < (128UL << 10)) {
+    u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, off, len};
+    zkey = fnv(fnv_want, v, sizeof v);
+    if (z0_has(zkey)) return 0;
+  }
   ip[0] = 0; img_at = 0;
   if (nr == 1 && total >= (64UL << 10) && total <= IMG_MAX && !want_all && tlo > 2 * IMG_GAP && img_ok()) {
-    u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, (u64)st.ct, (u64)st.ctn, off, len, (u64)fr_common};
+    u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, (u64)st.ct, (u64)st.ctn, off, len, (u64)pod_common};
     u64 key = fnv(fnv_img, v, sizeof v);
     if (cache_name(ip, 't', key)) {
       if ((n = img_load(ip, tlo, tlen, off + (tlo - addr))) >= 0) return n;
       img_at = tlo - IMG_GAP; /* patch_sites puts the stubs where the image has them */
     }
   }
-  u64 zkey = 0;
-  if (!want_all) {
+  if (!want_all && total >= (128UL << 10)) {
     u64 v[] = {CACHE_MAGIC, st.dev, st.ino, (u64)st.size, (u64)st.mt, (u64)st.mtn, off, len};
     u64 key = fnv(fnv_want, v, sizeof v);
-    if (total >= (128UL << 10)) {
-      use = cache_name(path, 'm', key);
-      if (use) n = cache_load(path, addr, rlo, rhi, nr);
-    } else {
-      zkey = key;
-      if (z0_has(zkey)) return 0;
-    }
+    use = cache_name(path, 'm', key);
+    if (use) n = cache_load(path, addr, rlo, rhi, nr);
   }
   if (n < 0) {
     n = 0;
@@ -615,57 +643,25 @@ static int map_sites(u64 addr, u64 len, long fd, u64 off) {
   }
   if (ip[0] && img_at) {
     u64 pages = 0, last = 0;
-    for (int i = 0; i < n; i++) if (((u64)sites[i] & ~(fr_pg - 1)) != last) { last = (u64)sites[i] & ~(fr_pg - 1); pages++; }
+    for (int i = 0; i < n; i++) if (((u64)sites[i] & ~(pod_pg - 1)) != last) { last = (u64)sites[i] & ~(pod_pg - 1); pages++; }
     if (pages >= IMG_PAGES) img_save(ip, fd, tlo, tlen, off + (tlo - addr), done);
   }
   return done;
 }
 /* glibc maps the text of a library with BTI a second time, over the first mapping, with PROT_BTI. True when [addr, addr + len) is the text
    that the last call patched: an mprotect then does the same. Without it: libc is patched twice in each process. */
-int fr_patched(u64 addr, u64 len, long fd, u64 off) {
+int pod_patched(u64 addr, u64 len, long fd, u64 off) {
   fst st;
-  map_lock();
+  uint64_t m = map_lock();
   int y = lastp.hi && addr >= lastp.lo && addr + len <= lastp.hi && addr - off == lastp.base && !sc(80, fd, (long)&st, 0, 0, 0, 0)
     && st.dev == lastp.dev && st.ino == lastp.ino;
-  map_unlock();
+  map_unlock(m);
   return y;
 }
 /* Patch the text that the file mapping [addr, addr + len) at file offset off holds. Returns the number of sites patched, -1 for an error. */
-int fr_patch_map(u64 addr, u64 len, long fd, u64 off) {
-  map_lock();
+int pod_patch_map(u64 addr, u64 len, long fd, u64 off) {
+  uint64_t m = map_lock();
   int d = map_patch(addr, len, fd, off);
-  map_unlock();
-  return d;
-}
-
-// The compiler can call these for a copy or a clear of a larger object. The launcher has no libc.
-void *__attribute__((used)) memset(void *d, int c, size_t n) {
-  unsigned char *p = d; unsigned char b = (unsigned char)c;
-  if (n >= 16) {
-    while ((uintptr_t)p & 7) { *p++ = b; n--; }
-    u64 w = (u64)b * 0x0101010101010101ULL;
-    while (n >= 8) { *(u64 *)p = w; p += 8; n -= 8; }
-  }
-  while (n--) *p++ = b;
-  return d;
-}
-void *__attribute__((used)) memcpy(void *d, const void *s, size_t n) {
-  unsigned char *a = d; const unsigned char *b = s;
-  if (n >= 16) {
-    while (n >= 8) { *(u64 *)a = *(const u64 *)b; a += 8; b += 8; n -= 8; }
-  }
-  while (n--) *a++ = *b++;
-  return d;
-}
-void *__attribute__((used)) memmove(void *d, const void *s, size_t n) {
-  unsigned char *a = d; const unsigned char *b = s;
-  if (a <= b) {
-    while (n >= 8) { *(u64 *)a = *(const u64 *)b; a += 8; b += 8; n -= 8; }
-    while (n--) *a++ = *b++;
-  } else {
-    a += n; b += n;
-    while (n >= 8) { a -= 8; b -= 8; *(u64 *)a = *(const u64 *)b; n -= 8; }
-    while (n--) *--a = *--b;
-  }
+  map_unlock(m);
   return d;
 }

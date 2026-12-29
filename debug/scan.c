@@ -1,4 +1,4 @@
-// fastroot scanner: finds the "svc #0" sites in an aarch64 ELF and reads the syscall number
+// sidepod scanner: finds the "svc #0" sites in an aarch64 ELF and reads the syscall number
 // from the "mov x8, #nr" (or "mov w8, #nr") before each site. No glibc offset table is needed.
 // Build: make debug. Run: debug/scan <elf> (on an arm64 machine, or with qemu-aarch64-static on a PC).
 // Licence: Apache-2.0.
@@ -28,9 +28,9 @@ int main(int argc, char **argv) {
     uint32_t *code = (uint32_t *)(m + ph[i].p_offset);
     size_t n = ph[i].p_filesz / 4;
     for (size_t j = 0; j < n; j++) {
-      if (code[j] != FR_SVC0) continue;
+      if (code[j] != POD_SVC0) continue;
       total++;
-      long nr = fr_site_nr(code, j);
+      long nr = pod_site_nr(code, j);
       if (nr >= 0) known++;
       printf("0x%lx %ld\n", (unsigned long)(ph[i].p_vaddr + j * 4), nr);
     }

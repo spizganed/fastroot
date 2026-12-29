@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# The known suspects of the gap hunt: calls where fastroot and proot can give different answers. Licence: Apache-2.0.
-# Run it under proot and under fastroot, then compare the two outputs (bench/run-in.sh runs one command under either):
+# The known suspects of the gap hunt: calls where sidepod and proot can give different answers. Licence: Apache-2.0.
+# Run it under proot and under sidepod, then compare the two outputs (bench/run-in.sh runs one command under either):
 #   python3 suspects.py    one line for each probe: "name: answer". An answer that differs is a gap or a fix.
 import ctypes, errno, os, socket, struct, subprocess, sys, tempfile
 
@@ -69,7 +69,7 @@ probe('proc-self-root', lambda: os.readlink('/proc/self/root'))
 probe('proc-mounts-root', lambda: [l.split()[1] for l in open('/proc/self/mounts')][:3])
 probe('proc-mountinfo', lambda: len(open('/proc/self/mountinfo').read()) > 0)
 probe('proc-cmdline-python', lambda: open('/proc/self/cmdline').read().split('\0')[:2])
-probe('proc-environ-fr', lambda: [x.split('=')[0] for x in open('/proc/self/environ').read().split('\0') if x.startswith(('FR_', 'LD_', 'PROOT'))])
+probe('proc-environ-pod', lambda: [x.split('=')[0] for x in open('/proc/self/environ').read().split('\0') if x.startswith(('POD_', 'FR_', 'LD_', 'PROOT'))])
 probe('ps', lambda: sh('ps -o pid,comm | head -3'))
 probe('df-root', lambda: sh('df -h / | tail -1 | awk "{print \\$6}"'))
 

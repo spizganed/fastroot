@@ -1,4 +1,4 @@
-package com.example.fastroot;
+package com.example.sidepod;
 
 import android.app.Activity;
 import android.os.Bundle;
@@ -28,7 +28,7 @@ public class MainActivity extends Activity {
     /** One command at a time. */
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private TextView out;
-    private Fastroot linux;
+    private Sidepod linux;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -54,7 +54,7 @@ public class MainActivity extends Activity {
         setContentView(page);
         worker.execute(() -> {
             try {
-                linux = new Fastroot(this);
+                linux = new Sidepod(this);
                 if (!linux.root.exists()) install();
             } catch (Exception e) { print("install failed: " + e); }
         });
@@ -101,7 +101,7 @@ public class MainActivity extends Activity {
     }
 
     private void print(String line) {
-        Log.i("fastroot-example", line);
+        Log.i("sidepod-example", line);
         runOnUiThread(() -> out.append(line + "\n"));
     }
 

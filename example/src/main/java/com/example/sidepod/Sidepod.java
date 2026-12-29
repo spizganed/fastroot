@@ -1,4 +1,4 @@
-package com.example.fastroot;
+package com.example.sidepod;
 
 import android.content.Context;
 import java.io.File;
@@ -7,15 +7,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-/** Runs programs of a Linux system in the app folder under fastroot. */
-final class Fastroot {
+/** Runs programs of a Linux system in the app folder under sidepod. */
+final class Sidepod {
     /** The Linux system, unpacked. */
     final File root;
     private final File shm;
     private final String libs;
 
-    Fastroot(Context c) throws IOException {
-        // Canonical paths only: the kernel shows /data/data/..., not /data/user/0/..., and fastroot compares strings.
+    Sidepod(Context c) throws IOException {
+        // Canonical paths only: the kernel shows /data/data/..., not /data/user/0/..., and sidepod compares strings.
         File files = c.getFilesDir().getCanonicalFile();
         root = new File(files, "linux");
         shm = new File(files, "shm");
@@ -25,7 +25,7 @@ final class Fastroot {
     /** Runs [cmd] with a clean environment. stderr goes to stdout. */
     Process start(String... cmd) throws IOException {
         shm.mkdirs();
-        String shim = libs + "/libfastroot.so", launch = libs + "/libfastroot-launch.so", path = libraryPath();
+        String shim = libs + "/libsidepod.so", launch = libs + "/libsidepod-launch.so", path = libraryPath();
         List<String> args = new ArrayList<>(Arrays.asList(
             launch, loader().getPath(), "--library-path", path, "--preload", shim,
             root + "/usr/bin/env", "-i", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
@@ -34,12 +34,12 @@ final class Fastroot {
         ProcessBuilder b = new ProcessBuilder(args).directory(new File(root, "root")).redirectErrorStream(true);
         b.environment().remove("LD_PRELOAD");
         b.environment().remove("LD_LIBRARY_PATH");
-        b.environment().put("FR_ROOT", root.getPath());
-        b.environment().put("FR_SHIM", shim);
-        b.environment().put("FR_LAUNCH", launch);
-        b.environment().put("FR_LIBPATH", path);
-        b.environment().put("FR_EXE", "/usr/bin/env");
-        b.environment().put("FR_BINDS", "/dev/shm=" + shm + ";/dev/fd=/proc/self/fd"
+        b.environment().put("POD_ROOT", root.getPath());
+        b.environment().put("POD_SHIM", shim);
+        b.environment().put("POD_LAUNCH", launch);
+        b.environment().put("POD_LIBPATH", path);
+        b.environment().put("POD_EXE", "/usr/bin/env");
+        b.environment().put("POD_BINDS", "/dev/shm=" + shm + ";/dev/fd=/proc/self/fd"
             + ";/dev/stdin=/proc/self/fd/0;/dev/stdout=/proc/self/fd/1;/dev/stderr=/proc/self/fd/2");
         return b.start();
     }

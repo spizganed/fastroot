@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Counts the lines of FR_ERRS logs: each call that got ENOSYS, EPERM or EACCES under fastroot. Licence: Apache-2.0.
+# Counts the lines of POD_ERRS logs: each call that got ENOSYS, EPERM or EACCES under sidepod. Licence: Apache-2.0.
 #   python3 bench/errs.py errs.txt [more files]
 # A line of the log: "E <program> <pid> <nr> <errno> <a0> <path or ->". Digits in a path become N (pids, fd numbers).
 import collections, re, sys

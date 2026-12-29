@@ -1,6 +1,6 @@
-# fastroot: an unwinder for gdb. Licence: Apache-2.0.
-# fastroot puts a branch to a stub at each svc of a program (stub.S). A thread that waits in a system call, or runs in the hook, has
-# its pc in the code of fastroot. gdb has no unwind data for that code: the launcher (kexec) is no object that gdb knows, and fr_common
+# sidepod: an unwinder for gdb. Licence: Apache-2.0.
+# sidepod puts a branch to a stub at each svc of a program (stub.S). A thread that waits in a system call, or runs in the hook, has
+# its pc in the code of sidepod. gdb has no unwind data for that code: the launcher (kexec) is no object that gdb knows, and pod_common
 # has no CFI. This unwinder goes from there back to the svc site of the program, with the registers that the program had there.
 # The hook gives this file to gdb as an auto-load script that the system does not have (translate.c, gdb_script). It runs once.
 import gdb
@@ -10,7 +10,7 @@ SVC, RET, MOV_X30_X17, LDR_X2_SP8, MOV_X16_X0 = 0xD4000001, 0xD65F03C0, 0xAA1103
 STUB0, STUB1 = 0xA9BE47F0, 0xF9000BFE  # stp x16, x17, [sp, #-32]!; str x30, [sp, #16]
 
 
-_BAD = (gdb.MemoryError, OverflowError, ValueError)  # an address that is no address: not a frame of fastroot
+_BAD = (gdb.MemoryError, OverflowError, ValueError)  # an address that is no address: not a frame of sidepod
 
 
 class _Id:
@@ -67,9 +67,9 @@ def _known(pc):
     return gdb.solib_name(pc) is not None or ps.block_for_pc(pc) is not None
 
 
-class FastrootStub(Unwinder):
+class SidepodStub(Unwinder):
     def __init__(self):
-        super().__init__("fastroot")
+        super().__init__("sidepod")
 
     def __call__(self, pf):
         pc = int(pf.read_register("pc"))
@@ -82,11 +82,11 @@ class FastrootStub(Unwinder):
                 prev, cur, nxt = int.from_bytes(w[0:4], "little"), prev, cur
             sp = int(pf.read_register("sp"))
             if cur == SVC and prev == MOV_X30_X17 and nxt == RET:
-                s = sp  # a call with no path, in fr_common: the stub frame (x16, x17, x30) is at sp, x17 is the return into the stub
+                s = sp  # a call with no path, in pod_common: the stub frame (x16, x17, x30) is at sp, x17 is the return into the stub
                 site = _site(inf, int(pf.read_register("x17")))
             else:
                 if (cur == SVC and nxt == LDR_X2_SP8) or (cur == MOV_X16_X0 and prev >> 26 == 0x25):
-                    f = _u(inf, sp)  # the svc of a path call, or the return from fr_hook: [sp] points to the hook frame
+                    f = _u(inf, sp)  # the svc of a path call, or the return from pod_hook: [sp] points to the hook frame
                 elif _known(pc):
                     return None
                 else:
@@ -114,6 +114,6 @@ class FastrootStub(Unwinder):
         return ui
 
 
-if not getattr(gdb, "_fastroot_unwinder", False):
-    gdb._fastroot_unwinder = True
-    register_unwinder(None, FastrootStub(), replace=True)
+if not getattr(gdb, "_sidepod_unwinder", False):
+    gdb._sidepod_unwinder = True
+    register_unwinder(None, SidepodStub(), replace=True)

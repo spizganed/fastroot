@@ -1,38 +1,49 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# fastroot for Termux in one line:
-#   curl -fsSL https://raw.githubusercontent.com/spizganed/fastroot/main/termux/install.sh | sh
-# It puts libfastroot.so and fastroot-launch in $PREFIX/lib/fastroot and fastroot-proot in $PREFIX/bin, and sets
-# PD_PROOT_BIN in the shell start files: proot-distro then runs fastroot in place of proot. proot stays installed.
+# sidepod for Termux in one line:
+#   curl -fsSL https://raw.githubusercontent.com/spizganed/sidepod/main/termux/install.sh | sh
+# It puts libsidepod.so and sidepod-launch in $PREFIX/lib/sidepod and sidepod-proot in $PREFIX/bin, and sets
+# PD_PROOT_BIN in the shell start files: proot-distro then runs sidepod in place of proot. proot stays installed.
 # Undo: sh install.sh --remove
+# Until 0.2 the name was fastroot. An old install moves to the new names; the Linux systems stay as they are.
 set -eu
-URL=${FASTROOT_URL:-https://github.com/spizganed/fastroot/releases/latest/download}
+URL=${SIDEPOD_URL:-https://github.com/spizganed/sidepod/releases/latest/download}
 P=${PREFIX:?run this in Termux}
-LINE='export PD_PROOT_BIN=$PREFIX/bin/fastroot-proot'
+LINE='export PD_PROOT_BIN=$PREFIX/bin/sidepod-proot'
 RCS="$HOME/.bashrc $HOME/.zshrc"
-FISH="$HOME/.config/fish/conf.d/fastroot.fish"
+FISH="$HOME/.config/fish/conf.d/sidepod.fish"
 
 if [ "${1:-}" = --remove ]; then
-  rm -rf "$P/lib/fastroot" "$P/bin/fastroot-proot" "$FISH"
-  for f in $RCS; do [ -f "$f" ] && sed -i '/PD_PROOT_BIN=.*fastroot-proot/d' "$f"; done
-  echo "fastroot removed. proot-distro uses proot again (open a new shell)."
+  rm -rf "$P/lib/sidepod" "$P/bin/sidepod-proot" "$FISH" "$P/lib/fastroot" "$P/bin/fastroot-proot" "${FISH%/*}/fastroot.fish"
+  for f in $RCS; do [ -f "$f" ] && sed -i --follow-symlinks -E '/PD_PROOT_BIN=.*(sidepod|fastroot)-proot/d' "$f"; done
+  echo "sidepod removed. proot-distro uses proot again (open a new shell)."
   exit
 fi
 
-[ "$(uname -m)" = aarch64 ] || { echo "fastroot needs an arm64 phone (aarch64)." >&2; exit 1; }
+[ "$(uname -m)" = aarch64 ] || { echo "sidepod needs an arm64 phone (aarch64)." >&2; exit 1; }
 command -v proot-distro >/dev/null || pkg install -y proot-distro
-mkdir -p "$P/lib/fastroot"
+mkdir -p "$P/lib/sidepod"
 # The files of the release, checked against its SHA256SUMS before any of them is put in place.
 T=$(mktemp -d)
-for f in libfastroot.so fastroot-launch fastroot-proot SHA256SUMS; do curl -fsSL -o "$T/$f" "$URL/$f"; done
-(cd "$T" && sha256sum -c --quiet SHA256SUMS) || { echo "fastroot: a download does not match SHA256SUMS. Nothing changed." >&2; rm -rf "$T"; exit 1; }
-mv "$T/libfastroot.so" "$T/fastroot-launch" "$P/lib/fastroot/"
-mv "$T/fastroot-proot" "$P/bin/fastroot-proot"
+for f in libsidepod.so sidepod-launch sidepod-proot SHA256SUMS; do curl -fsSL -o "$T/$f" "$URL/$f"; done
+(cd "$T" && sha256sum -c --quiet SHA256SUMS) || { echo "sidepod: a download does not match SHA256SUMS. Nothing changed." >&2; rm -rf "$T"; exit 1; }
+mv "$T/libsidepod.so" "$T/sidepod-launch" "$P/lib/sidepod/"
+mv "$T/sidepod-proot" "$P/bin/sidepod-proot"
 rm -rf "$T"
-chmod 700 "$P/lib/fastroot/fastroot-launch" "$P/bin/fastroot-proot"
+chmod 700 "$P/lib/sidepod/sidepod-launch" "$P/bin/sidepod-proot"
+# The old install. A shell that is open and scripts of the user name fastroot-proot: it stays as a link. The programs of a system that runs
+# start each new program with the old launcher: links lead them to the new one (it reads the old variables), and the next install deletes them.
+if [ -e "$P/bin/fastroot-proot" ]; then ln -sf sidepod-proot "$P/bin/fastroot-proot"; fi
+if [ -d "$P/lib/fastroot" ]; then
+  if ls -l /proc/[0-9]*/exe 2>/dev/null | grep -Eq '/(fastroot|sidepod)-launch'; then
+    ln -sf ../sidepod/sidepod-launch "$P/lib/fastroot/fastroot-launch"; ln -sf ../sidepod/libsidepod.so "$P/lib/fastroot/libfastroot.so"
+  else rm -rf "$P/lib/fastroot"; fi
+fi
+rm -f "${FISH%/*}/fastroot.fish"
+for f in $RCS; do [ -f "$f" ] && sed -i --follow-symlinks '/PD_PROOT_BIN=/s/fastroot-proot/sidepod-proot/' "$f"; done
 for f in $RCS; do
   [ -f "$f" ] || [ "$f" = "$HOME/.bashrc" ] || continue
-  grep -q 'fastroot-proot' "$f" 2>/dev/null || echo "$LINE" >> "$f"
+  grep -q 'sidepod-proot' "$f" 2>/dev/null || echo "$LINE" >> "$f"
 done
-if command -v fish >/dev/null; then mkdir -p "${FISH%/*}"; echo 'set -gx PD_PROOT_BIN $PREFIX/bin/fastroot-proot' > "$FISH"; fi
-echo "fastroot installed. Open a new shell, then: proot-distro login ubuntu"
-echo "Ubuntu, Debian, Arch and Fedora run under fastroot. Alpine (musl) does not run."
+if command -v fish >/dev/null; then mkdir -p "${FISH%/*}"; echo 'set -gx PD_PROOT_BIN $PREFIX/bin/sidepod-proot' > "$FISH"; fi
+echo "sidepod installed. Open a new shell, then: proot-distro login ubuntu"
+echo "Ubuntu, Debian, Arch and Fedora run under sidepod. Alpine (musl) does not run."

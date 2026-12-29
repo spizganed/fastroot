@@ -1,10 +1,10 @@
 plugins { id("com.android.application") version "9.4.0" }
 
 android {
-    namespace = "com.example.fastroot"
+    namespace = "com.example.sidepod"
     compileSdk = 37
     defaultConfig {
-        applicationId = "com.example.fastroot"
+        applicationId = "com.example.sidepod"
         minSdk = 28
         targetSdk = 37
         ndk { abiFilters += "arm64-v8a" }

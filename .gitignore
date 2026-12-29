@@ -1,6 +1,6 @@
-libfastroot.so
-fastroot-launch
-fastroot-launch-pie
+libsidepod.so
+sidepod-launch
+sidepod-launch-pie
 *.o
 debug/*
 !debug/*.c

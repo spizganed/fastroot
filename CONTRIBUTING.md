@@ -1,7 +1,9 @@
 # Contributing
 
-fastroot breaks easily. A single wrong line in the hook can break every program of a Linux system, or corrupt files in a way that nobody sees at once.
+sidepod breaks easily. A single wrong line in the hook can break every program of a Linux system, or corrupt files in a way that nobody sees at once.
 So the rules here are strict. A pull request or an issue that does not follow them is closed with no review.
+
+sidepod is developed in [mtty](https://github.com/spizganed/mtty), in the folder `packages/sidepod`. The repo `sidepod` is a read-only mirror. Open pull requests and issues at mtty.
 
 ## Tell us which AI you used
 
@@ -21,7 +23,7 @@ In this code, such a mistake is very expensive. When we know the model, we know 
 1. **Open an issue first** for anything bigger than a small bug fix. Agree on the way before you write the code.
 2. **One change for each pull request.** No formatting changes, renames or cleanups of other code in the same pull request.
 3. **Keep it small.** A risky change (`TESTING.md`, Level 2) of more than about 200 lines must be split.
-4. **Run the tests of your level** on a real arm64 phone and paste the results into the pull request: the phone, the Android version, the distribution, the fastroot commit, the whole `compat.sh` output, and the output of your real work.
+4. **Run the tests of your level** on a real arm64 phone and paste the results into the pull request: the phone, the Android version, the distribution, the sidepod commit, the whole `compat.sh` output, and the output of your real work.
 5. **Say what can break.** Name the system calls and the programs that your change can reach, and why they still work.
 6. **Update the docs** in the same pull request: `docs/ARCHITECTURE.md` for a change of a part or a flow, `docs/GAPS.md` for a gap that you close or find, a `compat.sh` check for a bug that you fix.
 7. **Explain each change of behavior** in the commit message: what the code did, what it does now.
@@ -36,19 +38,21 @@ We do not merge:
 
 A bug report must have:
 - the phone model and the Android version;
-- how you run fastroot: the mtty app (its version) or Termux with proot-distro (both versions);
-- the distribution and its version, and the fastroot commit or release;
+- how you run sidepod: the mtty app (its version) or Termux with proot-distro (both versions);
+- the distribution and its version, and the sidepod commit or release;
 - the exact command, what you expected and what happened;
 - the same command under proot: does it fail there too?
-- the output of `FR_ERRS=<file>` (and `FR_TRACE=<file>` if you can);
+- the output of `POD_ERRS=<file>` (and `POD_TRACE=<file>` if you can);
 - which AI wrote any part of the report, or "no AI".
 
+`POD_ERRS` and `POD_TRACE` take a path of the phone, not of the Linux system ([environment variables](docs/ARCHITECTURE.md#environment-variables)).
 A report with no phone, no command or no proot result is closed.
 
 ## Style
 
-- C with no libc in the hook: raw system calls through `sys.h` only. The hook runs inside libc calls.
-- No FP registers, no large buffers on the stack in the hook (a `posix_spawn` child has about 36 KiB).
+- No libc in the hook: raw system calls through `sys.h` only. The hook runs inside libc calls.
+- No FP registers in the hook (`-mgeneral-regs-only`), and no `x28` (`-ffixed-x28`).
+- Keep big buffers off the stack. The hook has a small stack of its own, and sometimes only the stack of the caller.
 - Comments and docs in short, plain English: one idea in each sentence, present tense, active voice.
 
 ## License

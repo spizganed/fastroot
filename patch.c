@@ -1,5 +1,5 @@
-// fastroot patcher: an LD_PRELOAD shim. At load time it patches the path syscall sites of libc: each
-// "svc #0" with a known path syscall number becomes "b stub". The stub calls fr_hook. Licence: Apache-2.0.
+// sidepod patcher: an LD_PRELOAD shim. At load time it patches the path syscall sites of libc: each
+// "svc #0" with a known path syscall number becomes "b stub". The stub calls pod_hook. Licence: Apache-2.0.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <link.h>
@@ -15,32 +15,39 @@
 
 // aarch64 syscalls that take a path: pathnr.h. Add the calls that the translator handles.
 #include "pathnr.h"
-#define PATHNR FR_PATHNR
-#define NPATH FR_NPATH
+#define PATHNR POD_PATHNR
+#define NPATH POD_NPATH
 #define MAXSITES 16384 /* a big program (Bun) has many sites; sites above the limit stay unpatched with no message */
 #define STUB_SIZE 32
 #define RANGE (100u << 20) /* a "b" reaches 128 MiB; keep a margin */
 
-extern char fr_stub_tmpl[], fr_stub_end[];
-extern void fr_common(void);
-extern unsigned long fr_pg; extern uint8_t fr_tab[512]; extern char fr_switch, fr_use_tpidr; /* translate.c */
+extern char pod_stub_tmpl[], pod_stub_end[];
+extern void pod_common(void);
+extern unsigned long pod_pg; extern uint8_t pod_tab[512]; extern char pod_switch, pod_use_tpidr; /* translate.c */
 static int patched, main_sites;
-extern char fr_trace_file[300]; extern unsigned long fr_libc_lo; extern const char *(*fr_where)(unsigned long, char *, int); extern char fr_env_trace[320], fr_launch[300], fr_env_launch[320], fr_env_binds[8192], fr_bind_v[48][128], fr_bind_h[48][256]; extern int fr_nbind; extern long fr_uid;
-extern char fr_errs, fr_errs_file[300], fr_env_errs[320]; void fr_errlog(long nr, long res, long a0, const char *path);
-extern char fr_trace, fr_exe[512], fr_root[256], fr_env_root[300], fr_env_shim[600], fr_env_lib[4200], fr_shim[600], fr_libpath[4096];
-extern size_t fr_rootlen; void fr_exec_mark(void);
+extern char pod_trace_file[300]; extern unsigned long pod_libc_lo; extern const char *(*pod_where)(unsigned long, char *, int); extern char pod_env_trace[320], pod_launch[300], pod_env_launch[320], pod_env_binds[8192], pod_bind_v[48][128], pod_bind_h[48][256]; extern int pod_nbind; extern long pod_uid;
+extern char pod_errs, pod_errs_file[300], pod_env_errs[320]; void pod_errlog(long nr, long res, long a0, const char *path);
+extern void pod_put_lib(char *d, size_t size, const char *list); /* translate.c */
+extern char pod_trace, pod_exe[512], pod_root[256], pod_env_root[300], pod_env_shim[600], pod_env_lib[4200], pod_shim[600], pod_libpath[4096];
+extern size_t pod_rootlen; void pod_exec_mark(void);
 
-// A site is patched when its number is a path call, or unknown (a generic wrapper; fr_common checks x8).
-static int is_path(long nr) {
-  if (nr < 0) return !getenv("FR_NOUNK");
-  if (nr == 64) return 1; /* write: the stub passes it on until fr_tab[64] is set (a fake netlink socket exists) */
-  if (getenv("FR_ALL") || getenv("FR_ERRS")) return 1; /* debug: hook every site, FR_TRACE then shows the call before a crash */
-  { const char *ad = getenv("FR_ADD"); if (ad) { long a = atol(ad); const char *m = strchr(ad, '-'); long b = m ? atol(m + 1) : a; if (nr >= a && nr <= b) return 1; } } /* debug: also hook the numbers a-b */
-  const char *only = getenv("FR_ONLY");
-  if (only && atoi(only) != nr) return 0;
-  for (size_t i = 0; i < NPATH; i++) if (PATHNR[i] == nr) return 1;
-  return 0;
+// A site is patched when its number is a path call, or unknown (a generic wrapper; pod_common checks x8).
+static char want[512], want_unk;
+static char *podenv(const char *name) { /* POD_<name>, else the old FR_<name> (env.h) */
+  char b[32]; snprintf(b, sizeof b, "POD_%s", name); char *v = getenv(b);
+  if (!v) { snprintf(b, sizeof b, "FR_%s", name); v = getenv(b); }
+  return v;
 }
+static void want_init(void) {
+  const char *ad = podenv("ADD"), *only = podenv("ONLY"), *m = ad ? strchr(ad, '-') : 0; /* debug: also hook the numbers a-b; only one number */
+  const long a = ad ? atol(ad) : 1, b = m ? atol(m + 1) : ad ? a : 0;
+  const int all = podenv("ALL") || podenv("ERRS"); /* debug: hook every site, POD_TRACE then shows the call before a crash */
+  want_unk = !podenv("NOUNK");
+  for (size_t i = 0; i < NPATH; i++) if (!only || atoi(only) == PATHNR[i]) want[PATHNR[i]] = 1;
+  for (long nr = 0; nr < 512; nr++) if (all || (nr >= a && nr <= b)) want[nr] = 1;
+  want[64] = 1; /* write: the stub passes it on until pod_tab[64] is set (a fake netlink socket exists) */
+}
+static int is_path(long nr) { return nr < 0 ? want_unk : nr < 512 && want[nr]; }
 
 // A page range near lo..hi that the "b" of every site reaches.
 // k = 0 first: the gap of page alignment next to the text. Without it: k = 1. Bun (a text of 112 MB, data above it) then got its
@@ -67,7 +74,7 @@ static uint8_t *alloc_gap(uintptr_t lo, uintptr_t hi, size_t len) {
     /* the gap [prev, a): the end next to the text, inside [min, max] */
     uintptr_t g0 = prev > min ? prev : min, g1 = a < max ? a : max;
     if (g1 > g0 && g1 - g0 >= len) {
-      uintptr_t c = g1 <= lo ? ((g1 - len) & ~(fr_pg - 1)) : ((g0 + fr_pg - 1) & ~(fr_pg - 1));
+      uintptr_t c = g1 <= lo ? ((g1 - len) & ~(pod_pg - 1)) : ((g0 + pod_pg - 1) & ~(pod_pg - 1));
       uintptr_t d = c < lo ? lo - c : c - hi;
       if (c >= g0 && c + len <= g1 && d < bestd) { best = c; bestd = d; }
     }
@@ -77,16 +84,16 @@ static uint8_t *alloc_gap(uintptr_t lo, uintptr_t hi, size_t len) {
   }
   munmap(b, cap);
   if (!best) return NULL;
-  void *p = mmap((void *)best, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  void *p = mmap((void *)best, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
   if (p == (void *)best) return p;
   if (p != MAP_FAILED) munmap(p, len);
   return NULL;
 }
 static uint8_t *alloc_near(uintptr_t lo, uintptr_t hi, size_t len) {
   for (int k = 0; k < 90; k++) {
-    uintptr_t c[2] = {((lo - len) & ~(fr_pg - 1)) - ((uintptr_t)k << 20), ((hi + fr_pg - 1) & ~(fr_pg - 1)) + ((uintptr_t)k << 20)};
+    uintptr_t c[2] = {((lo - len) & ~(pod_pg - 1)) - ((uintptr_t)k << 20), ((hi + pod_pg - 1) & ~(pod_pg - 1)) + ((uintptr_t)k << 20)};
     for (int s = 0; s < 2; s++) {
-      void *p = mmap((void *)c[s], len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      void *p = mmap((void *)c[s], len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
       if (p == (void *)c[s]) return p;
       if (p != MAP_FAILED) munmap(p, len);
     }
@@ -107,36 +114,36 @@ static long raw_sc(long n, long a, long b, long c, long d, long e, long f) {
   return x0;
 }
 
-static void dbg(const char *m) { if (!getenv("FR_DEBUG")) return; size_t n = 0; while (m[n]) n++; register long x0 __asm__("x0") = 2, x1 __asm__("x1") = (long)m, x2 __asm__("x2") = n, x8 __asm__("x8") = 64; __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory"); }
+static void dbg(const char *m) { if (!podenv("DEBUG")) return; size_t n = 0; while (m[n]) n++; register long x0 __asm__("x0") = 2, x1 __asm__("x1") = (long)m, x2 __asm__("x2") = n, x8 __asm__("x8") = 64; __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory"); }
 
 // The seccomp filter of an app kills a program that uses a call it does not allow (SIGSYS). proot answers ENOSYS for them. So does this.
-extern void fr_tw(const char *m, size_t n);
-extern void fr_tw(const char *m, size_t n);
+extern void pod_tw(const char *m, size_t n);
+extern void pod_tw(const char *m, size_t n);
 static int sys_debug;
-extern int fr_sys_chain(int sig, char *si, char *uc); /* translate.c: the SIGSYS of a filter of the program goes to its handler */
+extern int pod_sys_chain(int sig, char *si, char *uc); /* translate.c: the SIGSYS of a filter of the program goes to its handler */
 static void on_sigsys(int sig, siginfo_t *si, void *uc_) {
   ucontext_t *uc = uc_;
-  if (fr_sys_chain(sig, (char *)si, (char *)uc_)) return;
+  if (pod_sys_chain(sig, (char *)si, (char *)uc_)) return;
   if (sys_debug) {
-    char m[40] = "fastroot: ENOSYS for syscall "; size_t k = 29; int v = si->si_syscall; char d[12]; int dn = 0;
+    char m[40] = "sidepod: ENOSYS for syscall "; size_t k = 28; int v = si->si_syscall; char d[12]; int dn = 0;
     do { d[dn++] = '0' + v % 10; v /= 10; } while (v);
     while (dn) m[k++] = d[--dn];
     m[k++] = '\n';
-    fr_tw(m, k);
+    pod_tw(m, k);
   }
-  { void fr_log_sys(long nr, char *si); fr_log_sys(si->si_syscall, (char *)si); }
-  fr_errlog(si->si_syscall, -38, uc->uc_mcontext.regs[0], 0);
+  { void pod_log_sys(long nr, char *si); pod_log_sys(si->si_syscall, (char *)si); }
+  pod_errlog(si->si_syscall, -38, uc->uc_mcontext.regs[0], 0);
   uc->uc_mcontext.regs[0] = -38; /* ENOSYS */
 }
 
 static void mcopy_str(char *m, size_t *k, const char *s) { while (*s) m[(*k)++] = *s++; }
-// FR_TRACE: print where a process crashes (pc and lr as offsets in libc, and the fault address).
+// POD_TRACE: print where a process crashes (pc and lr as offsets in libc, and the fault address).
 static void hex(char *m, size_t *k, unsigned long v) { for (int sh = 60; sh >= 0; sh -= 4) m[(*k)++] = "0123456789abcdef"[(v >> sh) & 15]; }
 static void on_segv(int sig, siginfo_t *si, void *uc_) {
   ucontext_t *uc = uc_;
   char m[200] = "SEGV pc="; size_t k = 8;
-  hex(m, &k, uc->uc_mcontext.pc); mcopy_str(m, &k, " pc-libc="); hex(m, &k, uc->uc_mcontext.pc - fr_libc_lo);
-  mcopy_str(m, &k, " lr-libc="); hex(m, &k, uc->uc_mcontext.regs[30] - fr_libc_lo);
+  hex(m, &k, uc->uc_mcontext.pc); mcopy_str(m, &k, " pc-libc="); hex(m, &k, uc->uc_mcontext.pc - pod_libc_lo);
+  mcopy_str(m, &k, " lr-libc="); hex(m, &k, uc->uc_mcontext.regs[30] - pod_libc_lo);
   mcopy_str(m, &k, " addr="); hex(m, &k, (unsigned long)si->si_addr); m[k++] = '\n';
   raw_sc(64, 2, (long)m, k, 0, 0, 0);
   raw_sc(94, 139, 0, 0, 0, 0, 0);
@@ -167,15 +174,15 @@ static uint32_t br(uint32_t op, const void *from, const void *to) {
 }
 
 // ---- the cache of the sites of the main program ----
-// One file for each program, in <root>/var/cache/fastroot. The key comes from the program itself, not from its path (the shim
+// One file for each program, in <root>/var/cache/sidepod. The key comes from the program itself, not from its path (the shim
 // does not know the real file): the layout of the text, the build id and 64 words spread over the text. All calls are raw:
 // the shim runs before libc is patched, and a call of libc here would go through its own hook.
 #define CACHE_MAGIC 0x33435246u /* "FRC3": in the key too. Change it when scan.h finds other sites */
-#define CACHE_DIR "/var/cache/fastroot"
+#define CACHE_DIR "/var/cache/sidepod"
 static uint64_t fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ULL; return h; }
 
 static int cache_key(struct dl_phdr_info *info, char *path, size_t len) {
-  if (getenv("FR_ALL") || getenv("FR_ERRS") || getenv("FR_ONLY") || getenv("FR_NOUNK") || getenv("FR_NOCACHE")) return 0;
+  if (podenv("ALL") || podenv("ERRS") || podenv("ONLY") || podenv("NOUNK") || podenv("NOCACHE")) return 0;
   uint64_t h = 0xcbf29ce484222325ULL;
   uint64_t table = NPATH + CACHE_MAGIC; for (size_t i = 0; i < NPATH; i++) table = table * 131 + (uint64_t)PATHNR[i];
   h = fnv(h, &table, sizeof table);
@@ -204,7 +211,7 @@ static int cache_key(struct dl_phdr_info *info, char *path, size_t len) {
     for (int k = 0; k < 64; k++) h = fnv(h, &code[(words - 1) * (size_t)k / 63], 4);
   }
   const char *hx = "0123456789abcdef";
-  extern char fr_cache[300]; const char *root = fr_cache[0] ? fr_cache : fr_root, *sub = fr_cache[0] ? "" : CACHE_DIR;
+  extern char pod_cache[300]; const char *root = pod_cache[0] ? pod_cache : pod_root, *sub = pod_cache[0] ? "" : CACHE_DIR;
   size_t rl = strlen(root), cl = strlen(sub);
   if (rl + cl + 24 > len) return 0;
   memcpy(path, root, rl); memcpy(path + rl, sub, cl);
@@ -230,7 +237,7 @@ static int cache_load(struct dl_phdr_info *info, uint32_t **sites, int *n, char 
       const Elf64_Phdr *ph = &info->dlpi_phdr[k];
       if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) { uintptr_t b = info->dlpi_addr + ph->p_vaddr; ok = a >= b && a + 4 <= b + ph->p_filesz && !(a & 3); }
     }
-    if (!ok || *(uint32_t *)a != FR_SVC0) return 0;
+    if (!ok || *(uint32_t *)a != POD_SVC0) return 0;
     sites[i] = (uint32_t *)a;
   }
   *n = (int)buf[1];
@@ -245,11 +252,11 @@ static void cache_save(struct dl_phdr_info *info, uint32_t **sites, int n, const
     if (off > 0xffffffffUL) return;
     buf[2 + i] = (uint32_t)off;
   }
-  extern char fr_cache[300]; char dir[400]; size_t dl = fr_rootlen + sizeof "/var/cache" - 1;
-  memcpy(dir, fr_root, fr_rootlen); memcpy(dir + fr_rootlen, "/var/cache", sizeof "/var/cache");
-  if (!fr_cache[0]) raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
-  memcpy(dir + dl, "/fastroot", sizeof "/fastroot");
-  raw_sc(34, -100, (long)(fr_cache[0] ? fr_cache : dir), 0755, 0, 0, 0);
+  extern char pod_cache[300]; char dir[400]; size_t dl = pod_rootlen + sizeof "/var/cache" - 1;
+  memcpy(dir, pod_root, pod_rootlen); memcpy(dir + pod_rootlen, "/var/cache", sizeof "/var/cache");
+  if (!pod_cache[0]) raw_sc(34, -100, (long)dir, 0755, 0, 0, 0);
+  memcpy(dir + dl, "/sidepod", sizeof "/sidepod"); /* static.c deletes the old one (old_cache) */
+  raw_sc(34, -100, (long)(pod_cache[0] ? pod_cache : dir), 0755, 0, 0, 0);
   char tmp[420]; size_t pl = strlen(path);
   /* The temp file has the pid in its name: two starts of one binary on a cold cache do not touch each other's file. Both write the same
      content, so the last renameat wins. */
@@ -270,7 +277,7 @@ static void cache_save(struct dl_phdr_info *info, uint32_t **sites, int n, const
 #include <time.h>
 static long now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000L + t.tv_nsec / 1000; }
 static void patch_obj_(struct dl_phdr_info *info);
-static void patch_obj(struct dl_phdr_info *info) { long t0 = now_us(); patch_obj_(info); if (getenv("FR_TIME")) fprintf(stderr, "fastroot: %s: %ld us\n", info->dlpi_name[0] ? info->dlpi_name : "main", now_us() - t0); }
+static void patch_obj(struct dl_phdr_info *info) { long t0 = now_us(); patch_obj_(info); if (podenv("TIME")) fprintf(stderr, "sidepod: %s: %ld us\n", info->dlpi_name[0] ? info->dlpi_name : "main", now_us() - t0); }
 static void patch_obj_(struct dl_phdr_info *info) {
   int is_libc = strstr(info->dlpi_name, "libc.so") != NULL;
   static uint32_t *sites[MAXSITES];
@@ -293,20 +300,20 @@ static void patch_obj_(struct dl_phdr_info *info) {
       if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
       uint32_t *code = (uint32_t *)(info->dlpi_addr + ph->p_vaddr);
       for (size_t j = 0; j < ph->p_filesz / 4 && n < MAXSITES; j++)
-        if (code[j] == FR_SVC0) { long nr = fr_site_nr(code, j); if (is_path(nr) || fr_site_merged(code, ph->p_filesz / 4, j, nr)) sites[n++] = &code[j]; }
+        if (code[j] == POD_SVC0) { long nr = pod_site_nr(code, j); if (is_path(nr) || pod_site_merged(code, ph->p_filesz / 4, j, nr)) sites[n++] = &code[j]; }
     }
-    if (n >= MAXSITES) fprintf(stderr, "fastroot: %s: more than %d call sites, the rest is not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", MAXSITES);
+    if (n >= MAXSITES) fprintf(stderr, "sidepod: %s: more than %d call sites, the rest is not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", MAXSITES);
     if (cache_path[0] && n < MAXSITES) cache_save(info, sites, n, cache_path);
   }
-  if (is_libc) fr_libc_lo = lo;
+  if (is_libc) pod_libc_lo = lo;
   if (!n) return;
-  if (!info->dlpi_name[0]) { fr_switch = 1; main_sites = n; } /* a patched main program (Go, Bun) has small stacks: the hook gets a stack of its own */
-  if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %s: %d sites, text %lx-%lx\n", info->dlpi_name, n, (unsigned long)lo, (unsigned long)hi);
-  size_t len = (32 + (size_t)n * STUB_SIZE + fr_pg - 1) & ~(fr_pg - 1);
+  if (!info->dlpi_name[0]) { pod_switch = 1; main_sites = n; } /* a patched main program (Go, Bun) has small stacks: the hook gets a stack of its own */
+  if (podenv("DEBUG")) fprintf(stderr, "sidepod: %s: %d sites, text %lx-%lx\n", info->dlpi_name, n, (unsigned long)lo, (unsigned long)hi);
+  size_t len = (32 + (size_t)n * STUB_SIZE + pod_pg - 1) & ~(pod_pg - 1);
   uint8_t *area = alloc_near(lo, hi, len);
-  if (!area) { fprintf(stderr, "fastroot: %s: no free memory in branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program"); return; }
-  // The veneer: ldr x16, #8; br x16; the address of fr_common.
-  if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: stubs at %p\n", (void *)area);
+  if (!area) { fprintf(stderr, "sidepod: %s: no free memory in branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program"); return; }
+  // The veneer: ldr x16, #8; br x16; the address of pod_common.
+  if (podenv("DEBUG")) fprintf(stderr, "sidepod: stubs at %p\n", (void *)area);
   /* A branch reaches 128 MB. The sites that the first area does not reach get a second area near them (alloc_near of their range).
      agy has a text of 164 MB with 103 MB of data right above it: with one area, 90 sites kept native path calls. A site that no area
      reaches stays as it is (its call is not translated) and never gets a cut branch. */
@@ -319,9 +326,9 @@ static void patch_obj_(struct dl_phdr_info *info) {
     else { so[i] = st; used[0]++; }
   }
   if (far) {
-    al[1] = (32 + (size_t)far * STUB_SIZE + fr_pg - 1) & ~(fr_pg - 1);
+    al[1] = (32 + (size_t)far * STUB_SIZE + pod_pg - 1) & ~(pod_pg - 1);
     ar[1] = alloc_near(flo, fhi, al[1]);
-    if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %d sites far, second area at %p\n", far, (void *)ar[1]);
+    if (podenv("DEBUG")) fprintf(stderr, "sidepod: %d sites far, second area at %p\n", far, (void *)ar[1]);
     if (ar[1]) for (int i = 0; i < n; i++) {
       if (so[i]) continue;
       uintptr_t st = (uintptr_t)ar[1] + 32 + (size_t)used[1] * STUB_SIZE; intptr_t d = (intptr_t)st - (intptr_t)sites[i];
@@ -329,17 +336,17 @@ static void patch_obj_(struct dl_phdr_info *info) {
     }
     if (ar[1] && !used[1]) { munmap(ar[1], al[1]); ar[1] = NULL; }
   }
-  if (far) fprintf(stderr, "fastroot: %s: %d sites out of branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", far);
+  if (far) fprintf(stderr, "sidepod: %s: %d sites out of branch range, not patched\n", info->dlpi_name[0] ? info->dlpi_name : "main program", far);
   for (int w = 0; w < 2; w++) {
     if (!ar[w]) continue;
     uint32_t *v = (uint32_t *)ar[w];
     v[0] = 0x58000051; v[1] = 0xd61f0220; /* ldr x17, #8; br x17 */
-    *(uintptr_t *)(ar[w] + 8) = (uintptr_t)fr_common;
+    *(uintptr_t *)(ar[w] + 8) = (uintptr_t)pod_common;
   }
   for (int i = 0; i < n; i++) {
     if (!so[i]) continue;
     uint32_t *st = (uint32_t *)so[i], *v = (uint32_t *)(ar[1] && so[i] >= (uintptr_t)ar[1] && so[i] < (uintptr_t)ar[1] + al[1] ? ar[1] : ar[0]);
-    memcpy(st, fr_stub_tmpl, STUB_SIZE);
+    memcpy(st, pod_stub_tmpl, STUB_SIZE);
     st[2] = br(0x94000000, &st[2], v);
     st[5] = br(0x14000000, &st[5], sites[i] + 1);
     st[7] = br(0x14000000, &st[7], sites[i] + 1);
@@ -357,17 +364,17 @@ static void patch_obj_(struct dl_phdr_info *info) {
   int done = 0;
   for (int i = 0; i < n;) {
     if (!so[i]) { i++; continue; }
-    uintptr_t a = (uintptr_t)sites[i] & ~(fr_pg - 1), e = a + fr_pg;
+    uintptr_t a = (uintptr_t)sites[i] & ~(pod_pg - 1), e = a + pod_pg;
     int j = i + 1;
-    while (j < n && ((uintptr_t)sites[j] & ~(fr_pg - 1)) <= e) { if (so[j]) e = ((uintptr_t)sites[j] & ~(fr_pg - 1)) + fr_pg; j++; }
+    while (j < n && ((uintptr_t)sites[j] & ~(pod_pg - 1)) <= e) { if (so[j]) e = ((uintptr_t)sites[j] & ~(pod_pg - 1)) + pod_pg; j++; }
     size_t tl = e - a;
-    long t = raw_sc(222, 0, tl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    long t = raw_sc(222, 0, tl, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (t < 0 && t > -4096) { dbg("no memory for the text copy\n"); return; }
     memcpy((void *)t, (void *)a, tl);
     for (int k = i; k < j; k++) if (so[k] && (uintptr_t)sites[k] < e) { *(uint32_t *)(t + ((uintptr_t)sites[k] - a)) = br(0x14000000, sites[k], (void *)so[k]); done++; }
-    if (raw_mprotect((void *)t, tl, PROT_READ | PROT_EXEC)) { dbg("copy rx failed\n"); return; }
+    if (raw_mprotect((void *)t, tl, PROT_READ | PROT_EXEC)) { dbg("copy rx failed\n"); raw_sc(215, t, tl, 0, 0, 0, 0); return; }
     __builtin___clear_cache((char *)t, (char *)t + tl);
-    if (raw_sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) { dbg("mremap failed\n"); return; }
+    if (raw_sc(216, t, tl, tl, 3 /* MAYMOVE|FIXED */, a, 0) != (long)a) { dbg("mremap failed\n"); raw_sc(215, t, tl, 0, 0, 0, 0); return; }
     i = j;
   }
   patched += done;
@@ -386,7 +393,7 @@ static uintptr_t seen[1024];
 static int nseen;
 static volatile int patch_lk; /* dlopen in two threads: the list of sites and [seen] are shared */
 static int cb_new(struct dl_phdr_info *info, size_t size, void *later) {
-  if (!info->dlpi_name[0] || strstr(info->dlpi_name, "libfastroot")) return 0;
+  if (!info->dlpi_name[0] || strstr(info->dlpi_name, "libsidepod")) return 0;
   for (int i = 0; i < nseen; i++) if (seen[i] == info->dlpi_addr) return 0;
   if (nseen < (int)(sizeof seen / sizeof seen[0])) seen[nseen++] = info->dlpi_addr;
   if (later) patch_obj(info);
@@ -398,7 +405,7 @@ __attribute__((visibility("default"))) void *dlopen(const char *file, int flags)
   static void *(*real)(const char *, int);
   if (!real) real = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
   void *h = real(file, flags);
-  if (h && fr_rootlen) { patch_lock(); dl_iterate_phdr(cb_new, (void *)1); patch_unlock(); }
+  if (h && pod_rootlen) { patch_lock(); dl_iterate_phdr(cb_new, (void *)1); patch_unlock(); }
   return h;
 }
 /* A library that is unloaded and loaded again (at the same address, or another one there) is a new object with no patch. */
@@ -408,7 +415,7 @@ __attribute__((visibility("default"))) int dlclose(void *handle) {
   if (!real) real = (int (*)(void *))dlsym(RTLD_NEXT, "dlclose");
   struct link_map *lm = 0;
   uintptr_t base = 0;
-  if (fr_rootlen && dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm) base = lm->l_addr;
+  if (pod_rootlen && dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm) base = lm->l_addr;
   int r = real(handle);
   if (base) {
     patch_lock();
@@ -421,77 +428,79 @@ __attribute__((visibility("default"))) int dlclose(void *handle) {
   return r;
 }
 
-__attribute__((constructor)) static void fr_init(void) {
-  const char *root = getenv("FR_ROOT"), *shim = getenv("FR_SHIM"), *lib = getenv("FR_LIBPATH");
+__attribute__((constructor)) static void pod_init(void) {
+  const char *root = podenv("ROOT"), *shim = podenv("SHIM"), *lib = podenv("LIBPATH");
   if (!root || !shim || !lib) return; /* no root: the shim does nothing */
-  fr_rootlen = strlen(root);
-  while (fr_rootlen > 1 && root[fr_rootlen - 1] == '/') fr_rootlen--;
-  if (fr_rootlen >= sizeof fr_root || strlen(shim) >= sizeof fr_shim || strlen(lib) >= sizeof fr_libpath) return;
-  memcpy(fr_root, root, fr_rootlen);
-  strcpy(fr_shim, shim); strcpy(fr_libpath, lib);
-  fr_trace = getenv("FR_TRACE") != NULL;
-  if (fr_trace) { const char *tv = getenv("FR_TRACE"); snprintf(fr_env_trace, sizeof fr_env_trace, "FR_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof fr_trace_file) strcpy(fr_trace_file, tv); }
-  sys_debug = getenv("FR_DEBUG") != NULL;
-  { void fr_log_init(const char *v); fr_log_init(getenv("FR_LOG")); }
-  { void fr_cache_init(const char *); fr_cache_init(getenv("FR_CACHE")); }
-  const char *ev = getenv("FR_ERRS");
-  if (ev) { fr_errs = 1; snprintf(fr_env_errs, sizeof fr_env_errs, "FR_ERRS=%s", ev); if (ev[0] == '/' && strlen(ev) < sizeof fr_errs_file) strcpy(fr_errs_file, ev); }
+  want_init();
+  pod_rootlen = strlen(root);
+  while (pod_rootlen > 1 && root[pod_rootlen - 1] == '/') pod_rootlen--;
+  if (pod_rootlen >= sizeof pod_root || strlen(shim) >= sizeof pod_shim) return;
+  memcpy(pod_root, root, pod_rootlen);
+  strcpy(pod_shim, shim); pod_put_lib(pod_libpath, sizeof pod_libpath, lib);
+  pod_trace = podenv("TRACE") != NULL;
+  if (pod_trace) { const char *tv = podenv("TRACE"); snprintf(pod_env_trace, sizeof pod_env_trace, "POD_TRACE=%s", tv); if (tv[0] == '/' && strlen(tv) < sizeof pod_trace_file) strcpy(pod_trace_file, tv); }
+  sys_debug = podenv("DEBUG") != NULL;
+  { void pod_log_init(const char *v); pod_log_init(podenv("LOG")); }
+  { void pod_cache_init(const char *); pod_cache_init(podenv("CACHE")); }
+  const char *ev = podenv("ERRS");
+  if (ev) { pod_errs = 1; snprintf(pod_env_errs, sizeof pod_env_errs, "POD_ERRS=%s", ev); if (ev[0] == '/' && strlen(ev) < sizeof pod_errs_file) strcpy(pod_errs_file, ev); }
   struct sigaction sa; memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = on_sigsys; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
   sigaction(SIGSYS, &sa, NULL);
-  if (getenv("FR_TRACE")) { fr_where = where; struct sigaction sg; memset(&sg, 0, sizeof sg); sg.sa_sigaction = on_segv; sg.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sg, NULL); sigaction(SIGBUS, &sg, NULL); sigaction(SIGILL, &sg, NULL); }
-  { /* LD_PRELOAD and LD_LIBRARY_PATH of the program came as FR_LD_* (execve of translate.c): the loader must not read them. Put them back
-       in the array itself: a program that gets main(argc, argv, envp) reads that array, not a copy that setenv makes. "FR_" + name:
-       the string one step on is the variable. */
+  if (podenv("TRACE")) { pod_where = where; struct sigaction sg; memset(&sg, 0, sizeof sg); sg.sa_sigaction = on_segv; sg.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sg, NULL); sigaction(SIGBUS, &sg, NULL); sigaction(SIGILL, &sg, NULL); }
+  { /* LD_PRELOAD and LD_LIBRARY_PATH of the program came as POD_LD_* (execve of translate.c): the loader must not read them. Put them back
+       in the array itself: a program that gets main(argc, argv, envp) reads that array, not a copy that setenv makes. "POD_" + name:
+       the string behind the prefix is the variable. */
     extern char **environ;
     for (char **ep = environ; ep && *ep; ep++)
-      if (!strncmp(*ep, "FR_LD_PRELOAD=", 14) || !strncmp(*ep, "FR_LD_LIBRARY_PATH=", 19)) *ep += 3;
+      if (!strncmp(*ep, "POD_LD_PRELOAD=", 15) || !strncmp(*ep, "POD_LD_LIBRARY_PATH=", 20)) *ep += 4;
   }
-  { long ps = sysconf(_SC_PAGESIZE); if (ps >= 4096) fr_pg = (unsigned long)ps; }
-  fr_uid = getuid();
-  { extern void fr_ids_init(const char *); fr_ids_init(getenv("FR_IDS")); }
-  { extern void fr_guard_init(const char *, const char *); fr_guard_init(getenv("FR_GUARD"), getenv("FR_GUARD_ROOT")); }
-  { extern char fr_dac; const char *dv = getenv("FR_DAC"); fr_dac = dv && dv[0] == '1'; }
-  const char *bi = getenv("FR_BINDS");
-  if (bi && strlen(bi) < 8000) snprintf(fr_env_binds, sizeof fr_env_binds, "FR_BINDS=%s", bi);
-  while (bi && *bi && fr_nbind < 48) { /* "virt=host;virt=host" */
+  { long ps = sysconf(_SC_PAGESIZE); if (ps >= 4096) pod_pg = (unsigned long)ps; }
+  pod_uid = getuid();
+  { extern void pod_ids_init(const char *); pod_ids_init(podenv("IDS")); }
+  { extern void pod_guard_init(const char *, const char *); pod_guard_init(podenv("GUARD"), podenv("GUARD_ROOT")); }
+  { extern char pod_dac; const char *dv = podenv("DAC"); pod_dac = dv && dv[0] == '1'; }
+  const char *bi = podenv("BINDS");
+  if (bi && strlen(bi) < 8000) snprintf(pod_env_binds, sizeof pod_env_binds, "POD_BINDS=%s", bi);
+  while (bi && *bi && pod_nbind < 48) { /* "virt=host;virt=host" */
     const char *eq = strchr(bi, '='), *end = strchr(bi, ';');
     if (!end) end = bi + strlen(bi);
-    if (eq && eq < end && (size_t)(eq - bi) < sizeof fr_bind_v[0] && (size_t)(end - eq - 1) < sizeof fr_bind_h[0]) {
-      memcpy(fr_bind_v[fr_nbind], bi, eq - bi); memcpy(fr_bind_h[fr_nbind], eq + 1, end - eq - 1); fr_nbind++;
+    if (eq && eq < end && (size_t)(eq - bi) < sizeof pod_bind_v[0] && (size_t)(end - eq - 1) < sizeof pod_bind_h[0]) {
+      memcpy(pod_bind_v[pod_nbind], bi, eq - bi); memcpy(pod_bind_h[pod_nbind], eq + 1, end - eq - 1); pod_nbind++;
     }
     bi = *end ? end + 1 : end;
   }
-  { extern char fr_kexec, fr_via[300], fr_env_via[320]; const char *kv = getenv("FR_KEXEC"), *vi = getenv("FR_VIA"); fr_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); /* 0v: FR_VIA (do_execve) */
-    if (vi && strlen(vi) < sizeof fr_via) { strcpy(fr_via, vi); snprintf(fr_env_via, sizeof fr_env_via, "FR_VIA=%s", vi); } } /* do_execve: the kexec path */
-  const char *la = getenv("FR_LAUNCH");
-  if (la && strlen(la) < sizeof fr_launch) { strcpy(fr_launch, la); snprintf(fr_env_launch, sizeof fr_env_launch, "FR_LAUNCH=%s", la); }
-  const char *exe = getenv("FR_EXE");
-  if (exe && strlen(exe) < sizeof fr_exe) strcpy(fr_exe, exe);
+  { extern char pod_kexec, pod_via[300], pod_env_via[320]; const char *kv = podenv("KEXEC"), *vi = podenv("VIA"); pod_kexec = !(kv && kv[0] == '0' && kv[1] != 'v'); /* 0v: POD_VIA (do_execve) */
+    if (vi && strlen(vi) < sizeof pod_via) { strcpy(pod_via, vi); snprintf(pod_env_via, sizeof pod_env_via, "POD_VIA=%s", vi); } } /* do_execve: the kexec path */
+  const char *la = podenv("LAUNCH");
+  if (la && strlen(la) < sizeof pod_launch) { strcpy(pod_launch, la); snprintf(pod_env_launch, sizeof pod_env_launch, "POD_LAUNCH=%s", la); }
+  const char *exe = podenv("EXE");
+  if (exe && strlen(exe) < sizeof pod_exe) strcpy(pod_exe, exe);
   /* AT_EXECFN: the loader of glibc sets it to the program path it ran, a phone path. getauxval reads the auxv on the stack. */
-  { extern char **environ; extern unsigned long *fr_auxv; char **e = environ; while (*e) e++; fr_auxv = (unsigned long *)(e + 1); /* /proc/self/auxv shows it */
-    if (fr_exe[0]) for (unsigned long *a = fr_auxv; a[0]; a += 2) if (a[0] == 31) a[1] = (unsigned long)fr_exe; }
-  snprintf(fr_env_root, sizeof fr_env_root, "FR_ROOT=%s", fr_root);
-  snprintf(fr_env_shim, sizeof fr_env_shim, "FR_SHIM=%s", shim);
-  snprintf(fr_env_lib, sizeof fr_env_lib, "FR_LIBPATH=%s", lib);
-  for (size_t i = 0; i < NPATH; i++) fr_tab[PATHNR[i]] = 1;
-  fr_tab[220] = fr_tab[435] = 2; /* clone, clone3 */
-  if (!fr_trace && !fr_errs) fr_tab[174] = fr_tab[175] = fr_tab[176] = fr_tab[177] = 6; /* getuid..getegid inline */
-  fr_tab[25] = 7; /* fcntl: only F_DUPFD */
-  fr_switch = !fr_errs || getenv("FR_SWITCH"); /* the hook on a stack of its own (translate.c); FR_SWITCH=1 keeps it with FR_ERRS */
+  { extern char **environ; extern unsigned long *pod_auxv; char **e = environ; while (*e) e++; pod_auxv = (unsigned long *)(e + 1); /* /proc/self/auxv shows it */
+    const char *fn = podenv("FN"); if (!fn) fn = pod_exe; /* the path of the execve (do_execve) */
+    if (fn[0]) for (unsigned long *a = pod_auxv; a[0]; a += 2) if (a[0] == 31) a[1] = (unsigned long)fn; }
+  snprintf(pod_env_root, sizeof pod_env_root, "POD_ROOT=%s", pod_root);
+  snprintf(pod_env_shim, sizeof pod_env_shim, "POD_SHIM=%s", shim);
+  snprintf(pod_env_lib, sizeof pod_env_lib, "POD_LIBPATH=%s", pod_libpath);
+  for (size_t i = 0; i < NPATH; i++) pod_tab[PATHNR[i]] = 1;
+  pod_tab[220] = pod_tab[435] = 2; /* clone, clone3 */
+  if (!pod_trace && !pod_errs) pod_tab[174] = pod_tab[175] = pod_tab[176] = pod_tab[177] = 6; /* getuid..getegid inline */
+  pod_tab[25] = 7; /* fcntl: only F_DUPFD */
+  pod_switch = !pod_errs || podenv("SWITCH"); /* the hook on a stack of its own (translate.c); POD_SWITCH=1 keeps it with POD_ERRS */
   dl_iterate_phdr(cb, NULL);
   dl_iterate_phdr(cb_new, NULL); /* the objects of the start: done */
-  if (!main_sites) fr_use_tpidr = 1; /* glibc dynamic binary with no raw svc in main: unique tpidr_el0 per thread */
-  /* FR_ERRS: every call goes through the hook, which logs the errors. Not with fr_switch (Go, Bun): a signal handler that makes a
+  if (!main_sites) pod_use_tpidr = 1; /* glibc dynamic binary with no raw svc in main: unique tpidr_el0 per thread */
+  /* POD_ERRS: every call goes through the hook, which logs the errors. Not with pod_switch (Go, Bun): a signal handler that makes a
      call while the hook waits in a call would get the same stack of the thread. Not clone, clone3 and rt_sigreturn: they
      return on another stack. Not exit and exit_group: no return. */
-  if (fr_errs && !fr_switch) {
-    for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) fr_tab[i] = 1;
-    fr_tab[220] = fr_tab[435] = 2;
+  if (pod_errs && !pod_switch) {
+    for (int i = 0; i < 512; i++) if (i != 220 && i != 435 && i != 139 && i != 93 && i != 94) pod_tab[i] = 1;
+    pod_tab[220] = pod_tab[435] = 2;
   }
-  if (getenv("FR_DEBUG")) fprintf(stderr, "fastroot: %d sites patched\n", patched);
-  /* FR_TRAP=1: the hook blocked SIGTRAP for the exec (do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now: the loader
-     mapped the program and its libraries, and fr_auxv holds the auxv of the program. */
-  if (getenv("FR_TRAP")) { sigset_t t; sigemptyset(&t); sigaddset(&t, SIGTRAP); sigprocmask(SIG_UNBLOCK, &t, NULL); }
-  fr_exec_mark(); /* a tracer with PTRACE_O_TRACEEXEC gets the exec event here (translate.c trace_exec) */
+  if (podenv("DEBUG")) fprintf(stderr, "sidepod: %d sites patched\n", patched);
+  /* POD_TRAP=1: the hook blocked SIGTRAP for the exec (do_execve). The SIGTRAP of the exec for a tracer (gdb) comes now: the loader
+     mapped the program and its libraries, and pod_auxv holds the auxv of the program. */
+  if (podenv("TRAP")) { sigset_t t; sigemptyset(&t); sigaddset(&t, SIGTRAP); sigprocmask(SIG_UNBLOCK, &t, NULL); }
+  pod_exec_mark(); /* a tracer with PTRACE_O_TRACEEXEC gets the exec event here (translate.c trace_exec) */
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The guard (FR_GUARD, docs/ARCHITECTURE.md): what a guarded program may change. compat.sh runs it: guard-test.py <part>.
+"""The guard (POD_GUARD, docs/ARCHITECTURE.md): what a guarded program may change. compat.sh runs it: guard-test.py <part>.
 
-It works only in folders that it makes itself: ~/fr-guard-test-<pid> and /sdcard/fr-guard-test-<pid>. It starts itself again with FR_GUARD
+It works only in folders that it makes itself: ~/pod-guard-test-<pid> and /sdcard/pod-guard-test-<pid>. It starts itself again with POD_GUARD
 set to <folder>/ok, compares <folder>/no before and after, and removes both folders. Output: "ok <checks>", or the checks that failed."""
 import ctypes, errno, os, shutil, socket, subprocess, sys
 
@@ -160,7 +160,7 @@ def allowed(top, inherited):
     want("unlink-link", lambda: os.unlink("to-no"), 0)
     want("rmtree", lambda: shutil.rmtree("d"), 0)
     # The rest of the system: a file of its own in each folder.
-    n = f"fr-guard-test-{os.getpid()}"
+    n = f"pod-guard-test-{os.getpid()}"
     for d in ("/usr/lib", "/var/lib", "/etc", "/tmp", "/dev/shm", "/root/.cache"):
         os.makedirs(d, exist_ok=True)
         want(d, lambda: (write(f"{d}/{n}"), os.rename(f"{d}/{n}", f"{d}/{n}.2"), os.unlink(f"{d}/{n}.2")), 0)
@@ -186,8 +186,8 @@ def main():
         blocked(top, sd) if part == "blocked" else allowed(top, fd)
         print("; ".join(bad) if bad else f"ok {done}")
         return
-    top = f"/root/fr-guard-test-{os.getpid()}"
-    sd = f"/sdcard/fr-guard-test-{os.getpid()}"
+    top = f"/root/pod-guard-test-{os.getpid()}"
+    sd = f"/sdcard/pod-guard-test-{os.getpid()}"
     os.makedirs(f"{top}/no/empty")
     os.makedirs(f"{top}/ok/dir")
     try:
@@ -205,7 +205,7 @@ def main():
             os.symlink(b, f"{top}/ok/{a}")
         write(f"{top}/no/log", "")
         write(f"{top}/no/one-name")
-        env = dict(os.environ, FR_GUARD=f"/nowhere:{top}/ok/")
+        env = dict(os.environ, POD_GUARD=f"/nowhere:{top}/ok/")
         before = tree(f"{top}/no")
         if part in ("blocked", "allowed"):
             log = os.open(f"{top}/no/log", os.O_WRONLY | os.O_APPEND)

@@ -1,7 +1,7 @@
-// fastroot: System V IPC (shared memory, semaphores, message queues) for the programs of the root. Licence: Apache-2.0.
+// sidepod: System V IPC (shared memory, semaphores, message queues) for the programs of the root. Licence: Apache-2.0.
 //
 // An Android kernel has no SysV IPC (ENOSYS), and the app filter kills some of its calls. proot --sysvipc keeps the state in
-// its tracer; fastroot has no process of its own. So each object is a file in <the /dev/shm of the root>/.fr-sysv, and each
+// its tracer; sidepod has no process of its own. So each object is a file in <the /dev/shm of the root>/.fr-sysv, and each
 // process maps it with MAP_SHARED:
 //   shm.<id>   a page of header, then the data (shmat maps the data)
 //   sem.<id>   a header, then the semaphores
@@ -19,16 +19,16 @@
 #include "sys.h"
 #define AT_FDCWD (-100)
 
-extern char fr_root[256]; extern size_t fr_rootlen;
-extern char fr_bind_v[][128], fr_bind_h[][256]; extern int fr_nbind;
+extern char pod_root[256]; extern size_t pod_rootlen;
+extern char pod_bind_v[][128], pod_bind_h[][256]; extern int pod_nbind;
 
 #define E(x) (-(long)(x))
 enum { EPERM_ = 1, ENOENT_ = 2, EINTR_ = 4, E2BIG_S = 7, EAGAIN_ = 11, ENOMEM_ = 12, EFAULT_ = 14, EEXIST_ = 17, EINVAL_ = 22,
        EFBIG_ = 27, ENOSPC_ = 28, ERANGE_ = 34, ENOMSG_ = 42, EIDRM_ = 43, ETIMEDOUT_ = 110 };
 enum { IPC_CREAT = 01000, IPC_EXCL = 02000, IPC_NOWAIT = 04000, IPC_RMID = 0, IPC_SET = 1, IPC_STAT = 2, IPC_INFO = 3 };
 #define MAGIC 0x76737266u /* "frsv" */
-extern unsigned long fr_pg; /* translate.c */
-#define PG fr_pg
+extern unsigned long pod_pg; /* translate.c */
+#define PG pod_pg
 
 static size_t ln(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static void cp(void *d, const void *s, size_t n) { char *a = d; const char *b = s; if (a < b) for (size_t i = 0; i < n; i++) a[i] = b[i]; else while (n--) a[n] = b[n]; }
@@ -56,10 +56,6 @@ static int gone_pid(int p) { return p > 0 && sc(129, p, 0, 0, 0, 0, 0) == -3; }
    does not block the object for ever: a waiter checks the owner every second and takes the lock of a dead owner. Without it: 0, 1, 2 (no
    owner), and PostgreSQL hung on the old semaphores after a kill. Values 1 and 2 of an old version count as an owner that is gone. */
 #define WAITERS 0x80000000u
-/* Signals are blocked while a lock is held (not SIGSYS: the seccomp filter of Android sends it). A handler that called semop or
-   _exit inside the lock of its own thread waited for itself for ever. */
-static uint64_t block(void) { uint64_t all = ~(1ULL << (31 - 1)), old = 0; sc(135, 0 /* SIG_BLOCK */, (long)&all, (long)&old, 8, 0, 0); return old; }
-static void restore(uint64_t m) { sc(135, 2 /* SIG_SETMASK */, (long)&m, 0, 8, 0, 0); }
 /* Returns the signal mask for unlock. */
 static uint64_t lock(hdr *h) {
   uint64_t m = block(); uint32_t me = (uint32_t)pid(), c = 0;
@@ -103,10 +99,10 @@ static char dir[400]; static size_t dirlen;
 static int setdir(void) {
   if (dirlen) return 0;
   const char *h = 0;
-  for (int i = 0; i < fr_nbind; i++) { const char *v = fr_bind_v[i]; if (v[0] == '/' && v[1] == 'd' && v[2] == 'e' && v[3] == 'v' && v[4] == '/' && v[5] == 's' && v[6] == 'h' && v[7] == 'm' && !v[8]) h = fr_bind_h[i]; }
+  for (int i = 0; i < pod_nbind; i++) { const char *v = pod_bind_v[i]; if (v[0] == '/' && v[1] == 'd' && v[2] == 'e' && v[3] == 'v' && v[4] == '/' && v[5] == 's' && v[6] == 'h' && v[7] == 'm' && !v[8]) h = pod_bind_h[i]; }
   size_t n = 0;
   if (h) { size_t l = ln(h); if (l > 300) return -1; cp(dir, h, l); n = l; }
-  else { if (fr_rootlen > 300) return -1; cp(dir, fr_root, fr_rootlen); n = fr_rootlen; cp(dir + n, "/dev/shm", 8); n += 8; }
+  else { if (pod_rootlen > 300) return -1; cp(dir, pod_root, pod_rootlen); n = pod_rootlen; cp(dir + n, "/dev/shm", 8); n += 8; }
   cp(dir + n, "/.fr-sysv", 10); n += 9;
   sc(34, AT_FDCWD, (long)dir, 01777, 0, 0, 0); /* mkdirat; EEXIST is fine */
   dirlen = n;
@@ -477,7 +473,7 @@ static void undo_add(hdr *h, long id, int num, int op) {
   }
   if (free >= 0) { undo[free].id = id; undo[free].num = num; undo[free].adj = -op; undo[free].pid = me; undo[free].stamp = st; }
 }
-void fr_sysv_exit(void) {
+void pod_sysv_exit(void) {
   uint64_t sm;
   shm_exit();
   int me = (int)pid();
@@ -670,7 +666,7 @@ static void pad(char *m, size_t *k, long v, int w, int oct) {
   for (int i = n; i < w; i++) m[(*k)++] = ' ';
   while (n) m[(*k)++] = d[--n];
 }
-long fr_sysv_proc(int kind, long flags) {
+long pod_sysv_proc(int kind, long flags) {
   static const char *const head[3] = {
     "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
     "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
@@ -706,7 +702,7 @@ long fr_sysv_proc(int kind, long flags) {
 }
 
 /* The hook calls this for the numbers 186 to 197. r: the registers. */
-long fr_sysv(long nr, long *r) {
+long pod_sysv(long nr, long *r) {
   switch (nr) {
   case 186: return xget(2, (int32_t)r[0], 0, r[1]);                         /* msgget */
   case 187: return x_msgctl(r[0], r[1], (char *)r[2]);                      /* msgctl */
